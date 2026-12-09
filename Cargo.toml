@@ -3,6 +3,20 @@ name = "simple-pi-ide"
 version = "0.1.0"
 edition = "2024"
 
+[lib]
+name = "simple_pi_ide"
+path = "src/lib.rs"
+
+[[bin]]
+name = "simple-pi-ide"
+path = "src/main.rs"
+
+# SPI-002 dev-only spike binary: the disposable GPUI validation workspace.
+# Not part of the production app; see src/spike.rs.
+[[bin]]
+name = "spike"
+path = "src/bin/spike.rs"
+
 [dependencies]
 gpui = "0.3"
 # Platform facade. font-kit enables system-font text rendering on macOS
@@ -10,3 +24,9 @@ gpui = "0.3"
 # sources into the binary and compiles them with the Metal runtime at launch,
 # avoiding the optional offline Metal Toolchain build dependency.
 gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+
+[dev-dependencies]
+# Enables gpui's test-support (TestAppContext, scroll/click simulation, a11y
+# activation smoke) for test builds only. Production builds do not compile
+# dev-dependencies, so the shipped dependency graph is unchanged.
+gpui = { version = "0.3", features = ["test-support"] }
