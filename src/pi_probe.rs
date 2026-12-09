@@ -35,14 +35,33 @@ const PROMPT_COMMAND_ID: &str = "probe-prompt-1";
 // Discovery
 // ---------------------------------------------------------------------------
 
-/// Discover the `pi` executable by scanning `PATH` for the first executable
-/// file named `pi`. Returns `None` when Pi is unavailable — the same
-/// externally observable condition the IDE would face.
+/// Discover the `pi` executable by scanning `PATH` for the first file named
+/// `pi` that is both a regular file and has the executable bit set. Returns
+/// `None` when Pi is unavailable — the same externally observable condition
+/// the IDE would face.
 pub fn discover_pi() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
         .map(|dir| dir.join("pi"))
-        .find(|candidate| candidate.metadata().map(|m| m.is_file()).unwrap_or(false))
+        .find(|candidate| {
+            candidate
+                .metadata()
+                .map(|m| m.is_file() && is_executable(&m))
+                .unwrap_or(false)
+        })
+}
+
+/// Returns true when the file metadata indicates the executable bit is set
+/// (Unix) or the file is a regular file (non-Unix fallback).
+#[cfg(unix)]
+fn is_executable(metadata: &std::fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+#[cfg(not(unix))]
+fn is_executable(_metadata: &std::fs::Metadata) -> bool {
+    true
 }
 
 /// Run `<pi> --version` and return the trimmed version string.
@@ -412,9 +431,10 @@ pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeRepo
     report.elapsed = start.elapsed();
 
     // Orderly shutdown: dropping the child's stdin closes it (docs/rpc.md),
-    // then wait for the process to exit.
+    // then wait for the process to exit with a bounded timeout so a hung
+    // Pi cannot stall the probe indefinitely.
     drop(process.child.stdin.take());
-    let status = process.child.wait()?;
+    let status = wait_child_with_timeout(&mut process.child, Duration::from_secs(30))?;
     report.exit_code = status.code();
     report.stderr_tail = process.stderr_lines.try_collect_tail(20);
     Ok(report)
@@ -581,7 +601,7 @@ pub fn run_json_cli(
     }
 
     report.elapsed = start.elapsed();
-    let status = process.child.wait()?;
+    let status = wait_child_with_timeout(&mut process.child, Duration::from_secs(30))?;
     report.exit_code = status.code();
     report.stderr_tail = process.stderr_lines.try_collect_tail(20);
     Ok(report)
@@ -603,6 +623,27 @@ impl TryCollectTail for mpsc::Receiver<String> {
             }
         }
         lines
+    }
+}
+
+/// Waits for `child` to exit, polling with a bounded timeout. If the child
+/// does not exit within `timeout`, it is killed and its exit status returned.
+/// This prevents a hung Pi shutdown from blocking the probe indefinitely.
+fn wait_child_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+) -> std::io::Result<std::process::ExitStatus> {
+    let poll_interval = Duration::from_millis(50);
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            return Ok(status);
+        }
+        if start.elapsed() >= timeout {
+            child.kill()?;
+            return child.wait();
+        }
+        thread::sleep(poll_interval);
     }
 }
 

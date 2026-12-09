@@ -129,7 +129,7 @@ fn main() -> ExitCode {
             println!("cli final text:   {:?}", cli_out.trim());
             println!("texts identical: {identical}");
             println!("marker present in both: {marker}");
-            if rpc.settled && marker {
+            if rpc.settled && marker && identical {
                 ExitCode::from(EXIT_OK)
             } else {
                 ExitCode::from(EXIT_FAILED)
