@@ -7,3 +7,8 @@
 //! into the production app.
 
 pub mod spike;
+
+// The `pi_probe` module is the disposable SPI-003 validation probe: it is
+// exercised by the dev-only `pi-probe` binary (`src/bin/pi_probe.rs`).
+// Nothing in `pi_probe` is wired into the production app.
+pub mod pi_probe;

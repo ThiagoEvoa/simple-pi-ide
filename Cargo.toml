@@ -17,6 +17,13 @@ path = "src/main.rs"
 name = "spike"
 path = "src/bin/spike.rs"
 
+# SPI-003 dev-only probe: verifies installed Pi discovery and basic
+# streaming against the actual installed `pi` executable. Not part of the
+# production app; see src/pi_probe.rs and issue #4.
+[[bin]]
+name = "pi-probe"
+path = "src/bin/pi_probe.rs"
+
 [dependencies]
 gpui = "0.3"
 # Platform facade. font-kit enables system-font text rendering on macOS
@@ -24,6 +31,9 @@ gpui = "0.3"
 # sources into the binary and compiles them with the Metal runtime at launch,
 # avoiding the optional offline Metal Toolchain build dependency.
 gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
+# JSONL record parsing for the dev-only pi-probe binary (SPI-003). The
+# production app does not use serde_json.
+serde_json = "1"
 
 [dev-dependencies]
 # Enables gpui's test-support (TestAppContext, scroll/click simulation, a11y
