@@ -1,0 +1,12 @@
+[package]
+name = "simple-pi-ide"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.3"
+# Platform facade. font-kit enables system-font text rendering on macOS
+# (without it, no text is rendered). runtime_shaders stitches the Metal shader
+# sources into the binary and compiles them with the Metal runtime at launch,
+# avoiding the optional offline Metal Toolchain build dependency.
+gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
