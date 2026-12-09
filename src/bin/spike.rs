@@ -36,20 +36,16 @@ fn main() {
                     // immediately.
                     workspace.update(cx, |workspace, cx| {
                         for index in 0..INITIAL_EVENT_COUNT {
-                            workspace
-                                .transcript()
-                                .update(cx, |transcript, cx| {
-                                    transcript.push_scripted_event(SharedString::from(format!(
-                                        "event {index:04} — agent step completed (fixture payload)"
-                                    )));
-                                    cx.notify();
-                                });
-                        }
-                        workspace
-                            .transcript()
-                            .update(cx, |transcript, cx| {
-                                transcript.start_scripted_stream(cx);
+                            workspace.transcript().update(cx, |transcript, cx| {
+                                transcript.push_scripted_event(SharedString::from(format!(
+                                    "event {index:04} — agent step completed (fixture payload)"
+                                )));
+                                cx.notify();
                             });
+                        }
+                        workspace.transcript().update(cx, |transcript, cx| {
+                            transcript.start_scripted_stream(cx);
+                        });
                     });
                     let composer_handle = workspace.read_with(cx, |w, _| {
                         w.composer()

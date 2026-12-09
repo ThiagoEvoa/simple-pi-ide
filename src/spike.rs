@@ -59,12 +59,7 @@ impl Composer {
         std::mem::take(&mut self.draft)
     }
 
-    fn on_key_down(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus_handle.is_focused(window) {
             return;
         }
@@ -328,7 +323,11 @@ impl Render for DiffPanel {
                     .text_color(rgb(0xD7DADE));
                 line_div = with_debug_selector(
                     line_div,
-                    if index == 0 { Some("spike.diff.old.line.0") } else { None },
+                    if index == 0 {
+                        Some("spike.diff.old.line.0")
+                    } else {
+                        None
+                    },
                 );
                 if index % 3 == 0 {
                     line_div = line_div.bg(rgb(0x3A2B2E));
@@ -350,7 +349,11 @@ impl Render for DiffPanel {
                     .text_color(rgb(0xD7DADE));
                 line_div = with_debug_selector(
                     line_div,
-                    if index == 0 { Some("spike.diff.new.line.0") } else { None },
+                    if index == 0 {
+                        Some("spike.diff.new.line.0")
+                    } else {
+                        None
+                    },
                 );
                 if index % 3 == 0 {
                     line_div = line_div.bg(rgb(0x2B3A2E));
@@ -439,7 +442,9 @@ impl SpikeWorkspace {
     /// Send path: moves the composer draft into the transcript. Also used by
     /// the scripted checks through the Send button's click handler.
     fn on_send_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let draft = self.composer.update(cx, |composer, _| composer.take_draft());
+        let draft = self
+            .composer
+            .update(cx, |composer, _| composer.take_draft());
         if draft.is_empty() {
             return;
         }
@@ -602,14 +607,20 @@ mod tests {
         })
     }
 
-    fn transcript_selected(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> Option<usize> {
+    fn transcript_selected(
+        workspace: &Entity<SpikeWorkspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<usize> {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
                 .read_with(cx, |transcript, _| transcript.selected_line())
         })
     }
 
-    fn transcript_offset(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+    fn transcript_offset(
+        workspace: &Entity<SpikeWorkspace>,
+        cx: &mut VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
                 .read_with(cx, |transcript, _| transcript.scroll_handle().offset())
@@ -622,7 +633,10 @@ mod tests {
         })
     }
 
-    fn diff_new_offset(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> gpui::Point<gpui::Pixels> {
+    fn diff_new_offset(
+        workspace: &Entity<SpikeWorkspace>,
+        cx: &mut VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
         workspace.read_with(cx, |w, cx| {
             w.diff()
                 .read_with(cx, |diff, _| diff.new_scroll_handle().offset())
@@ -654,14 +668,12 @@ mod tests {
     ) {
         for index in 0..count {
             workspace.update(cx, |workspace, cx| {
-                workspace
-                    .transcript()
-                    .update(cx, |transcript, cx| {
-                        transcript.push_scripted_event(SharedString::from(format!(
-                            "event {index:04} — scripted fixture payload"
-                        )));
-                        cx.notify();
-                    });
+                workspace.transcript().update(cx, |transcript, cx| {
+                    transcript.push_scripted_event(SharedString::from(format!(
+                        "event {index:04} — scripted fixture payload"
+                    )));
+                    cx.notify();
+                });
             });
         }
     }
@@ -867,4 +879,3 @@ mod tests {
         );
     }
 }
-
