@@ -257,3 +257,163 @@ fn scripted_pi_boundary_failed_run_surfaces_failure() {
         Some("SPI-008 standalone failure")
     );
 }
+
+/// SPI-009: the sidebar "Add Project" action invokes the system folder
+/// picker for one existing directory, inserts the chosen directory's basename
+/// as a sidebar project entry and selects it, inserts nothing when the picker
+/// is cancelled, and selects the existing project when the same directory is
+/// picked again instead of creating an indistinguishable duplicate.
+///
+/// The picker is driven by gpui's test-platform path-prompt double
+/// ([`gpui::App::prompt_for_paths`] queued by the production action and
+/// answered with [`TestAppContext::simulate_path_prompt_response`]). The real
+/// macOS `NSOpenPanel` is not driven by this runner; see the honest-limits
+/// note at the top of this file. Project state is asserted through the public
+/// view API and the user-visible sidebar text through the debug a11y tree —
+/// not through private helpers.
+#[gpui::test]
+async fn add_project_inserts_selects_and_dedupes(cx: &mut TestAppContext) {
+    // A non-Git folder: a plain temp directory with no `.git`, created inside
+    // the disposable fixture so no personal state is touched.
+    let fixture = DisposableFixture::create();
+    let project_dir = fixture.root().join("non-git-project");
+    std::fs::create_dir_all(&project_dir).expect("create non-git project dir");
+    assert!(
+        !project_dir.join(".git").exists(),
+        "the test folder must be a non-Git directory"
+    );
+    let project_name = project_dir
+        .file_name()
+        .expect("directory has a basename")
+        .to_string_lossy()
+        .into_owned();
+
+    // Open through the production path and activate accessibility (as a
+    // screen reader connecting would) so the sidebar is observable.
+    let task = cx.update(app::open_main_window);
+    let window = task.await.expect("window should open");
+    cx.run_until_parked();
+    let window_entity = *window;
+    let mut vctx = VisualTestContext::from_window(window_entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    // Before any pick: the Add Project action and the empty state are
+    // visible, and no project entry exists.
+    let texts = read_a11y_texts(cx, window_entity);
+    assert!(
+        texts.iter().any(|text| text == "Add Project"),
+        "the Add Project action should be visible before any pick; observed: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|text| text == "No projects yet"),
+        "the empty state should be visible before any pick; observed: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == &project_name),
+        "no project entry should exist before any pick; observed: {texts:?}"
+    );
+
+    // Pick the non-Git folder through the production action.
+    window
+        .update(cx, |root, _window, cx| root.add_project(cx))
+        .expect("add_project should be callable");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "Add Project should invoke the system folder picker"
+    );
+    cx.simulate_path_prompt_response(|_options| Some(vec![project_dir.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+
+    // Exactly one project, named by the directory's basename, and selected.
+    let (count, selected) = read_project_state(cx, &window);
+    assert_eq!(count, 1, "one project should exist after one pick");
+    assert_eq!(
+        selected.as_deref(),
+        Some(project_name.as_str()),
+        "the picked project should be selected under its directory basename"
+    );
+    let texts = read_a11y_texts(cx, window_entity);
+    assert!(
+        texts.iter().any(|text| text == &project_name),
+        "the chosen project's basename should be a sidebar entry; observed: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text == "No projects yet"),
+        "the empty state should be replaced once a project exists; observed: {texts:?}"
+    );
+
+    // Cancel: open the picker again and cancel — no new project is inserted
+    // and the selection is unchanged.
+    window
+        .update(cx, |root, _window, cx| root.add_project(cx))
+        .expect("add_project should be callable");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "the picker should be invoked again on the second Add Project"
+    );
+    cx.simulate_path_prompt_response(|_options| None);
+    settle_for_a11y(cx, &mut vctx);
+    let (count, selected) = read_project_state(cx, &window);
+    assert_eq!(count, 1, "cancelling the picker must not insert a project");
+    assert_eq!(
+        selected.as_deref(),
+        Some(project_name.as_str()),
+        "cancelling must leave the selection unchanged"
+    );
+
+    // Re-pick the same folder: the existing project is selected instead of an
+    // indistinguishable duplicate being created.
+    window
+        .update(cx, |root, _window, cx| root.add_project(cx))
+        .expect("add_project should be callable");
+    cx.simulate_path_prompt_response(|_options| Some(vec![project_dir.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    let (count, selected) = read_project_state(cx, &window);
+    assert_eq!(
+        count, 1,
+        "re-picking the same folder must not create a duplicate"
+    );
+    assert_eq!(
+        selected.as_deref(),
+        Some(project_name.as_str()),
+        "re-picking the same folder should select the existing project"
+    );
+}
+
+/// Reads the project count and the selected project's name through the
+/// public view API (`RootView::projects` / `RootView::selected_project`).
+fn read_project_state(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<app::RootView>,
+) -> (usize, Option<String>) {
+    window
+        .update(cx, |root, _window, _cx| {
+            (
+                root.projects().len(),
+                root.selected_project()
+                    .map(|project| project.name().to_string()),
+            )
+        })
+        .expect("project state should be readable")
+}
+
+/// Drives the executor and refreshes the accessibility tree after a view
+/// state change so the next [`read_a11y_texts`] observes the updated sidebar.
+fn settle_for_a11y(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+    cx.run_until_parked();
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+}
+
+/// Reads the user-visible strings from the window's debug accessibility tree.
+fn read_a11y_texts(cx: &mut TestAppContext, window_entity: gpui::AnyWindowHandle) -> Vec<String> {
+    let json = cx
+        .update_window(window_entity, |_, w, _cx| w.debug_a11y_tree_json())
+        .expect("a11y tree readable")
+        .expect("a11y tree should be present after activation");
+    let tree: serde_json::Value = serde_json::from_str(&json).expect("a11y tree is valid JSON");
+    let mut texts = Vec::new();
+    collect_a11y_texts(&tree, &mut texts);
+    texts
+}
