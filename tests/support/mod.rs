@@ -13,6 +13,17 @@
 //!   module docs).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Per-process sequence counter for fixture roots.
+///
+/// Parallel tests in one process read the same clock value often enough
+/// (the system clock's distinct-value resolution is coarse) that a
+/// pid+nanosecond name alone can collide; two tests sharing a root would
+/// delete each other's fixture directories on drop. The counter keeps every
+/// root distinct within the process even when two tests create fixtures in
+/// the same nanosecond.
+static FIXTURE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// A disposable fixture directory for behavior tests.
 ///
@@ -24,17 +35,18 @@ pub struct DisposableFixture {
 }
 
 impl DisposableFixture {
-    /// Creates `<system-temp>/simple-pi-ide-spi008-<pid>-<nanos>` containing
-    /// a disposable `projects/disposable-project` folder with a marker
-    /// file. Panics if the filesystem operations fail.
+    /// Creates `<system-temp>/simple-pi-ide-spi008-<pid>-<nanos>-<seq>`
+    /// containing a disposable `projects/disposable-project` folder with a
+    /// marker file. Panics if the filesystem operations fail.
     pub fn create() -> Self {
         let unique = format!(
-            "simple-pi-ide-spi008-{}-{}",
+            "simple-pi-ide-spi008-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .expect("system time after epoch")
-                .as_nanos()
+                .as_nanos(),
+            FIXTURE_SEQ.fetch_add(1, Ordering::Relaxed),
         );
         let root = std::env::temp_dir().join(unique);
         std::fs::create_dir_all(root.join("projects").join("disposable-project"))

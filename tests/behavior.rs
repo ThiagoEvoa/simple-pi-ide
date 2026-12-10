@@ -9,12 +9,14 @@
 //!
 //! What it drives
 //! --------------
-//! - The production window open/close path: `simple_pi_ide::app::
-//!   open_main_window` (the same function the `simple-pi-ide` binary calls
-//!   at launch) executed under gpui's `TestAppContext`, then the window is
-//!   closed through the window-removal path. Assertions read externally
-//!   observable results — the user-visible text exposed by the window's
-//!   accessibility tree — not private helper calls.
+//! - The production window open/close path: the binary launches through
+//!   `simple_pi_ide::app::open_main_window`, which delegates to
+//!   `open_main_window_with_state_dir` (SPI-010); this runner drives that
+//!   open path with a disposable state directory under gpui's
+//!   `TestAppContext`, then the window is closed through the window-removal
+//!   path. Assertions read externally observable results — the user-visible
+//!   text exposed by the window's accessibility tree — not private helper
+//!   calls.
 //! - The disposable temp fixture (`tests/support/mod.rs`): created under the
 //!   system temp directory, verified to be isolated from personal projects
 //!   (`~/Projects`) and real `~/.pi` sessions, and removed on drop. No test
@@ -22,6 +24,13 @@
 //! - The scripted Pi boundary (`ScriptedPi`): controlled success and
 //!   failure event scripts rendered as the documented Pi JSONL records, so
 //!   event/failure handling can be exercised without a real Pi.
+//! - The SPI-010 restart scenarios: the project list is stored in a
+//!   disposable state directory and restored on relaunch with nothing
+//!   selected, and a fresh state directory starts with no projects. Every
+//!   window in this runner is opened through
+//!   `open_main_window_with_state_dir` with a directory inside the
+//!   disposable fixture, so no test reads or writes the real app-local
+//!   state.
 //!
 //! Demonstrating the empty-state assertion actually fails
 //! ------------------------------------------------------
@@ -48,6 +57,10 @@
 //!   use gpui's debug a11y tree, which is the same tree a screen reader
 //!   consumes, but they are not a substitute for a real assistive-technology
 //!   session.
+//! - The SPI-010 restart test closes the window and relaunches within one
+//!   test process. State crosses the restart because it is written to disk
+//!   on every insert, not on quit; a full process kill/relaunch of the
+//!   shipped binary is not exercised by these tests.
 
 use gpui::{AppContext, TestAppContext, VisualTestContext};
 use simple_pi_ide::app;
@@ -81,12 +94,17 @@ fn collect_a11y_texts(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Opens the window through the production path, asserts the user-visible
-/// empty state via the accessibility tree, then closes the window.
+/// Opens the window through the production open path with a disposable
+/// state directory (SPI-010), asserts the user-visible empty state via the
+/// accessibility tree, then closes the window.
 #[gpui::test]
 async fn window_opens_and_closes_through_the_production_path(cx: &mut TestAppContext) {
-    // Open through the same function the binary calls at launch.
-    let task = cx.update(app::open_main_window);
+    // Open through the same open path the binary's launch delegates to
+    // (SPI-010), with a disposable state directory so this runner never
+    // reads or writes the real app-local state.
+    let fixture = DisposableFixture::create();
+    let state_dir = fixture.root().join("state");
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
     let window = task.await.expect("window should open");
     cx.run_until_parked();
 
@@ -288,9 +306,11 @@ async fn add_project_inserts_selects_and_dedupes(cx: &mut TestAppContext) {
         .to_string_lossy()
         .into_owned();
 
-    // Open through the production path and activate accessibility (as a
-    // screen reader connecting would) so the sidebar is observable.
-    let task = cx.update(app::open_main_window);
+    // Open through the production open path with a disposable state
+    // directory (SPI-010), and activate accessibility (as a screen reader
+    // connecting would) so the sidebar is observable.
+    let state_dir = fixture.root().join("state");
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
     let window = task.await.expect("window should open");
     cx.run_until_parked();
     let window_entity = *window;
@@ -378,6 +398,184 @@ async fn add_project_inserts_selects_and_dedupes(cx: &mut TestAppContext) {
         selected.as_deref(),
         Some(project_name.as_str()),
         "re-picking the same folder should select the existing project"
+    );
+}
+
+/// SPI-010: the project list survives closing and relaunching the window,
+/// and the restored window selects nothing.
+///
+/// Two folders are added through the same production `add_project` action
+/// the sidebar button invokes; the window is then closed through the
+/// window-removal path (the binary quits when the last window closes) and a
+/// second window is opened through the same open path with the same state
+/// directory. The restored sidebar shows both entries, the workspace still
+/// shows "No chat selected", and the public API confirms nothing is
+/// selected. The persisted state file in the disposable state directory is
+/// read back as an externally observable artifact of "store the project
+/// directory and display metadata in app-local state".
+#[gpui::test]
+async fn project_list_persists_across_restart_without_selecting_a_chat(cx: &mut TestAppContext) {
+    // Two distinct non-Git folders and a disposable state directory, so the
+    // test never touches the real app state.
+    let fixture = DisposableFixture::create();
+    let first = fixture.root().join("first-project");
+    let second = fixture.root().join("second-project");
+    std::fs::create_dir_all(&first).expect("create first fixture project dir");
+    std::fs::create_dir_all(&second).expect("create second fixture project dir");
+    let state_dir = fixture.root().join("state");
+
+    // First run: add both folders through the production action.
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let window = task.await.expect("window should open");
+    cx.run_until_parked();
+    let window_entity = *window;
+    let mut vctx = VisualTestContext::from_window(window_entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    for dir in [&first, &second] {
+        window
+            .update(cx, |root, _window, cx| root.add_project(cx))
+            .expect("add_project should be callable");
+        cx.simulate_path_prompt_response(|_options| Some(vec![dir.clone()]));
+        cx.run_until_parked();
+    }
+    settle_for_a11y(cx, &mut vctx);
+
+    let (count, _) = read_project_state(cx, &window);
+    assert_eq!(
+        count, 2,
+        "both projects should be in the list before restart"
+    );
+
+    // The persisted state file is an observable artifact: it stores each
+    // chosen directory (canonicalized, in sidebar order) and its display
+    // name.
+    let state_file = state_dir.join("projects.json");
+    assert!(
+        state_file.is_file(),
+        "the persisted state file should exist in the state directory"
+    );
+    let persisted: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(&state_file).expect("state file should be readable"),
+    )
+    .expect("state file should be valid JSON");
+    let entries = persisted
+        .as_array()
+        .expect("state file should hold a JSON array");
+    let persisted_paths: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            entry["path"]
+                .as_str()
+                .expect("entry path is a string")
+                .to_string()
+        })
+        .collect();
+    let persisted_names: Vec<String> = entries
+        .iter()
+        .map(|entry| {
+            entry["name"]
+                .as_str()
+                .expect("entry name is a string")
+                .to_string()
+        })
+        .collect();
+    assert_eq!(
+        persisted_paths,
+        vec![
+            std::fs::canonicalize(&first)
+                .expect("first fixture dir canonicalizes")
+                .display()
+                .to_string(),
+            std::fs::canonicalize(&second)
+                .expect("second fixture dir canonicalizes")
+                .display()
+                .to_string(),
+        ],
+        "the state file should store the chosen directories in sidebar order"
+    );
+    assert_eq!(
+        persisted_names,
+        vec!["first-project".to_string(), "second-project".to_string()],
+        "the state file should store each project's display name"
+    );
+
+    // Close the window (the quit path of the binary) and relaunch through
+    // the same open path with the same state directory.
+    cx.update_window(window_entity, |_, w, _cx| w.remove_window())
+        .expect("window close callable");
+    cx.run_until_parked();
+    assert_eq!(
+        cx.windows().len(),
+        0,
+        "the window should be closed before relaunch"
+    );
+
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let window2 = task.await.expect("window should reopen");
+    cx.run_until_parked();
+    let window_entity2 = *window2;
+    let mut vctx2 = VisualTestContext::from_window(window_entity2, cx);
+    vctx2.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    let texts = read_a11y_texts(cx, window_entity2);
+    for expected in [
+        "first-project",
+        "second-project",
+        "No chat selected",
+        "Open a project to start a chat",
+    ] {
+        assert!(
+            texts.iter().any(|text| text == expected),
+            "the restored UI should contain {expected:?}; observed: {texts:?}"
+        );
+    }
+    assert!(
+        !texts.iter().any(|text| text == "No projects yet"),
+        "the restored list should not show the empty state; observed: {texts:?}"
+    );
+    let (count, selected) = read_project_state(cx, &window2);
+    assert_eq!(count, 2, "both persisted projects should be restored");
+    assert_eq!(
+        selected, None,
+        "relaunching must not select a project or reopen a chat"
+    );
+}
+
+/// SPI-010: a fresh test state directory starts with no projects.
+///
+/// Launching with a state directory that has never stored a project shows
+/// the empty state and selects nothing; the launch itself writes no state.
+#[gpui::test]
+async fn fresh_state_dir_starts_with_no_projects(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let state_dir = fixture.root().join("state");
+    assert!(
+        !state_dir.exists(),
+        "the fresh state directory should not exist yet"
+    );
+
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let window = task.await.expect("window should open");
+    cx.run_until_parked();
+    let window_entity = *window;
+    let mut vctx = VisualTestContext::from_window(window_entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    let texts = read_a11y_texts(cx, window_entity);
+    assert!(
+        texts.iter().any(|text| text == "No projects yet"),
+        "a fresh state directory should show the empty project state; observed: {texts:?}"
+    );
+    let (count, selected) = read_project_state(cx, &window);
+    assert_eq!(count, 0, "a fresh state directory should have no projects");
+    assert_eq!(selected, None, "nothing should be selected at launch");
+    assert!(
+        !state_dir.join("projects.json").exists(),
+        "launching with no projects should not write a state file"
     );
 }
 
