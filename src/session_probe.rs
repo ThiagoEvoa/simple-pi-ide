@@ -420,6 +420,12 @@ fn candidates_from_data(data: Option<&Value>) -> Vec<Value> {
     }
 }
 
+/// Extracts the `data` field from an RPC response (`get_state` and friends
+/// nest their observable fields under `data`).
+fn response_data(response: &Value) -> Option<&Value> {
+    response.get("data")
+}
+
 /// Picks a `(provider, modelId)` pair from a `get_available_models`
 /// response, preferring a model different from the one in `state` when the
 /// state names one. Model entries are read tolerantly (`id` or `modelId`).
@@ -514,7 +520,8 @@ pub fn run_settings_scenario(
 
     let models = session.send(&RpcCommand::new("models", "get_available_models"))?;
     let levels = session.send(&RpcCommand::new("levels", "get_available_thinking_levels"))?;
-    let state0 = session.send(&RpcCommand::new("state-0", "get_state"))?;
+    let state0_resp = session.send(&RpcCommand::new("state-0", "get_state"))?;
+    let state0 = response_data(&state0_resp).cloned().unwrap_or(Value::Null);
 
     report.notes.push(format!(
         "get_available_models data: {}",
@@ -526,7 +533,7 @@ pub fn run_settings_scenario(
     ));
     report.notes.push(format!(
         "initial get_state: {}",
-        truncate(&state0.to_string(), 2000)
+        truncate(&state0_resp.to_string(), 2000)
     ));
 
     let model_count = candidates_from_data(models.get("data")).len();
@@ -583,6 +590,20 @@ pub fn run_settings_scenario(
     };
     let name = format!("{PROBE_SESSION_NAME} (settings)");
 
+    // Run one harmless turn on the default model first: observed Pi only
+    // writes the session JSONL once the session gains content, so the
+    // on-disk entry checks below require a recorded turn.
+    let turn = session.send(&RpcCommand::with_fields(
+        "prompt-turn",
+        "prompt",
+        json!({"message": turn_prompt(1)}),
+    ))?;
+    report.check(
+        "probe turn recorded before settings changes",
+        turn.get("success") == Some(&Value::Bool(true)) && session.settled,
+        format!("prompt success = {:?}", turn.get("success")),
+    );
+
     let set_model = session.send(&RpcCommand::with_fields(
         "set-model",
         "set_model",
@@ -625,10 +646,11 @@ pub fn run_settings_scenario(
         ),
     );
 
-    let state1 = session.send(&RpcCommand::new("state-1", "get_state"))?;
+    let state1_resp = session.send(&RpcCommand::new("state-1", "get_state"))?;
+    let state1 = response_data(&state1_resp).cloned().unwrap_or(Value::Null);
     report.notes.push(format!(
         "final get_state: {}",
-        truncate(&state1.to_string(), 2000)
+        truncate(&state1_resp.to_string(), 2000)
     ));
 
     let observed_model = state1.get("model");
@@ -692,8 +714,11 @@ pub fn run_settings_scenario(
             .map(String::from)
             .collect();
         report.notes.push(format!("jsonl entry types: {types:?}"));
+        // The session may hold an initial model_change for the default
+        // model; the set value is the latest matching entry.
         let model_change = entries
             .iter()
+            .rev()
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("model_change"));
         report.check(
             "jsonl records model_change",
@@ -711,7 +736,7 @@ pub fn run_settings_scenario(
                 truncate(&model_change.map(Value::to_string).unwrap_or_default(), 300)
             ),
         );
-        let level_change = entries.iter().find(|entry| {
+        let level_change = entries.iter().rev().find(|entry| {
             entry.get("type").and_then(Value::as_str) == Some("thinking_level_change")
         });
         report.check(
@@ -776,7 +801,12 @@ pub fn run_roundtrip_scenario(
     // Run 1: create the session, change settings, send turn 1.
     let mut first = RpcSession::spawn(pi_bin, &work, &launch, command_timeout)?;
     let models = first.send(&RpcCommand::new("models", "get_available_models"))?;
-    let state0 = first.send(&RpcCommand::new("state-0", "get_state"))?;
+    let state0_resp = first.send(&RpcCommand::new("state-0", "get_state"))?;
+    let state0 = response_data(&state0_resp).cloned().unwrap_or(Value::Null);
+    report.notes.push(format!(
+        "run 1 initial get_state: {}",
+        truncate(&state0_resp.to_string(), 2000)
+    ));
     let session_file = state0
         .get("sessionFile")
         .and_then(Value::as_str)
@@ -792,6 +822,21 @@ pub fn run_roundtrip_scenario(
             .map(|path| path.starts_with(&sessions))
             .unwrap_or(false),
         format!("sessionFile = {session_file:?}, sessionId = {session_id:?}"),
+    );
+
+    // Run turn 1 on the default model first: the observed Pi only writes the
+    // session JSONL once the session gains content, and switching to another
+    // provider's model before the turn would make the turn depend on that
+    // provider's credentials.
+    let turn1 = first.send(&RpcCommand::with_fields(
+        "prompt-1",
+        "prompt",
+        json!({"message": turn_prompt(1)}),
+    ))?;
+    report.check(
+        "run 1: prompt turn 1 accepted and settled",
+        turn1.get("success") == Some(&Value::Bool(true)) && first.settled,
+        format!("prompt-1 success = {:?}", turn1.get("success")),
     );
 
     let name = format!("{PROBE_SESSION_NAME} (roundtrip)");
@@ -836,17 +881,12 @@ pub fn run_roundtrip_scenario(
         );
     }
 
-    let turn1 = first.send(&RpcCommand::with_fields(
-        "prompt-1",
-        "prompt",
-        json!({"message": turn_prompt(1)}),
-    ))?;
-    report.check(
-        "run 1: prompt turn 1 accepted and settled",
-        turn1.get("success") == Some(&Value::Bool(true)) && first.settled,
-        format!("prompt-1 success = {:?}", turn1.get("success")),
-    );
-    let state1 = first.send(&RpcCommand::new("state-1", "get_state"))?;
+    let state1_resp = first.send(&RpcCommand::new("state-1", "get_state"))?;
+    let state1 = response_data(&state1_resp).cloned().unwrap_or(Value::Null);
+    report.notes.push(format!(
+        "run 1 final get_state: {}",
+        truncate(&state1_resp.to_string(), 2000)
+    ));
     let message_count_1 = state1.get("messageCount").and_then(Value::as_i64);
     report.check(
         "run 1: messageCount recorded after turn 1",
@@ -879,10 +919,11 @@ pub fn run_roundtrip_scenario(
         session_file.display().to_string(),
     ];
     let mut second = RpcSession::spawn(pi_bin, &work, &resume_launch, command_timeout)?;
-    let state_r = second.send(&RpcCommand::new("state-r", "get_state"))?;
+    let state_r_resp = second.send(&RpcCommand::new("state-r", "get_state"))?;
+    let state_r = response_data(&state_r_resp).cloned().unwrap_or(Value::Null);
     report.notes.push(format!(
         "resumed get_state: {}",
-        truncate(&state_r.to_string(), 2000)
+        truncate(&state_r_resp.to_string(), 2000)
     ));
     report.check(
         "run 2: resumed sessionId matches run 1",
@@ -938,6 +979,26 @@ pub fn run_roundtrip_scenario(
         ),
     );
 
+    // Switch back to the session's original (locally runnable) model so the
+    // resumed turn does not depend on another provider's credentials.
+    let original = state0.get("model");
+    if let (Some(provider), Some(model_id)) = (
+        original
+            .and_then(|m| m.get("provider"))
+            .and_then(Value::as_str),
+        original.and_then(|m| m.get("id")).and_then(Value::as_str),
+    ) {
+        let restore = second.send(&RpcCommand::with_fields(
+            "restore-model",
+            "set_model",
+            json!({"provider": provider, "modelId": model_id}),
+        ))?;
+        report.notes.push(format!(
+            "restored original model ({provider}, {model_id}) before the resumed turn: success = {:?}",
+            restore.get("success")
+        ));
+    }
+
     let turn2 = second.send(&RpcCommand::with_fields(
         "prompt-2",
         "prompt",
@@ -948,7 +1009,12 @@ pub fn run_roundtrip_scenario(
         turn2.get("success") == Some(&Value::Bool(true)) && second.settled,
         format!("prompt-2 success = {:?}", turn2.get("success")),
     );
-    let state_2 = second.send(&RpcCommand::new("state-2", "get_state"))?;
+    let state_2_resp = second.send(&RpcCommand::new("state-2", "get_state"))?;
+    let state_2 = response_data(&state_2_resp).cloned().unwrap_or(Value::Null);
+    report.notes.push(format!(
+        "run 2 post-turn get_state: {}",
+        truncate(&state_2_resp.to_string(), 2000)
+    ));
     let message_count_2 = state_2.get("messageCount").and_then(Value::as_i64);
     report.check(
         "run 2: messageCount grew after resumed turn",
@@ -1058,7 +1124,12 @@ pub fn run_isolation_scenario(
         ],
         command_timeout,
     )?;
-    let state = first.send(&RpcCommand::new("state", "get_state"))?;
+    let state_resp = first.send(&RpcCommand::new("state", "get_state"))?;
+    let state = response_data(&state_resp).cloned().unwrap_or(Value::Null);
+    report.notes.push(format!(
+        "part A get_state: {}",
+        truncate(&state_resp.to_string(), 2000)
+    ));
     let session_file = state
         .get("sessionFile")
         .and_then(Value::as_str)
@@ -1172,7 +1243,14 @@ pub fn run_isolation_scenario(
         ],
         command_timeout,
     )?;
-    let state_wt = second.send(&RpcCommand::new("state", "get_state"))?;
+    let state_wt_resp = second.send(&RpcCommand::new("state", "get_state"))?;
+    let state_wt = response_data(&state_wt_resp)
+        .cloned()
+        .unwrap_or(Value::Null);
+    report.notes.push(format!(
+        "part B get_state: {}",
+        truncate(&state_wt_resp.to_string(), 2000)
+    ));
     let session_file_wt = state_wt
         .get("sessionFile")
         .and_then(Value::as_str)
