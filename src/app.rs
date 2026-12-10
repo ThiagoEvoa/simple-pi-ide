@@ -52,9 +52,11 @@
 //! row keeps its own accessibility node.
 
 use gpui::{
-    App, Bounds, Context, ElementId, PathPromptOptions, Render, SharedString, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, text,
+    App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
+    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, text,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 /// Window title shown in the macOS titlebar.
@@ -248,18 +250,35 @@ pub struct RootView {
     projects: Vec<Project>,
     selected: Option<usize>,
     state_dir: PathBuf,
+    unsent_chats: HashMap<PathBuf, Vec<UnsentChat>>,
+    selected_chat: Option<(PathBuf, u64)>,
+    next_chat_id: u64,
+    composer_focus: gpui::FocusHandle,
+    composer_cursor: usize,
+}
+
+/// A new chat remains an in-memory draft until a later feature defines
+/// persistence and sending. Its project path is the owning context.
+struct UnsentChat {
+    id: u64,
+    message: String,
 }
 
 impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
-    fn new(state_dir: PathBuf) -> Self {
+    fn new(state_dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let projects = load_projects(&state_dir);
         Self {
             projects,
             selected: None,
             state_dir,
+            unsent_chats: HashMap::new(),
+            selected_chat: None,
+            next_chat_id: 0,
+            composer_focus: cx.focus_handle(),
+            composer_cursor: 0,
         }
     }
     /// The projects added through the folder picker, in the order they were
@@ -271,6 +290,34 @@ impl RootView {
     /// The currently selected project, or `None` when nothing is selected.
     pub fn selected_project(&self) -> Option<&Project> {
         self.selected.and_then(|ix| self.projects.get(ix))
+    }
+
+    /// Opens a fresh unsent chat in the selected available project.
+    ///
+    /// Drafts are intentionally in-memory only: this card adds the project
+    /// context and editable composer, but does not define persistence or
+    /// execute Pi. Selecting another project clears the active chat view while
+    /// keeping this draft attached to its original project.
+    pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        if !project.is_available() {
+            return;
+        }
+        let path = project.path.clone();
+        let id = self.next_chat_id;
+        self.next_chat_id += 1;
+        self.unsent_chats
+            .entry(path.clone())
+            .or_default()
+            .push(UnsentChat {
+                id,
+                message: String::new(),
+            });
+        self.selected_chat = Some((path, id));
+        self.composer_cursor = 0;
+        cx.notify();
     }
 
     /// Invokes the system folder picker for one existing directory.
@@ -316,6 +363,7 @@ impl RootView {
             return;
         };
         self.projects.remove(index);
+        self.selected_chat = None;
         self.selected = match self.selected {
             Some(selected) if selected == index => None,
             Some(selected) if selected > index => Some(selected - 1),
@@ -342,6 +390,11 @@ impl RootView {
             // Already in the list: select the existing project instead of
             // creating an indistinguishable duplicate.
             self.selected = Some(ix);
+            self.selected_chat = self
+                .unsent_chats
+                .get(&path)
+                .and_then(|chats| chats.last())
+                .map(|chat| (path.clone(), chat.id));
         } else {
             let name = path
                 .file_name()
@@ -352,12 +405,152 @@ impl RootView {
                 name: name.into(),
             });
             self.selected = Some(self.projects.len() - 1);
+            self.selected_chat = None;
             // SPI-010: persist the updated list so the next launch restores
             // it. The write is a small local file; the in-memory list stays
             // the source of truth for this session either way.
             save_projects(&self.state_dir, &self.projects);
         }
         cx.notify();
+    }
+
+    fn active_message(&self) -> Option<&str> {
+        let (path, id) = self.selected_chat.as_ref()?;
+        self.unsent_chats
+            .get(path)?
+            .iter()
+            .find(|chat| chat.id == *id)
+            .map(|chat| chat.message.as_str())
+    }
+
+    fn active_message_mut(&mut self) -> Option<&mut String> {
+        let (path, id) = self.selected_chat.as_ref()?;
+        self.unsent_chats
+            .get_mut(path)?
+            .iter_mut()
+            .find(|chat| chat.id == *id)
+            .map(|chat| &mut chat.message)
+    }
+
+    fn workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(project) = self.selected_project() else {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(0x9ca0a8))
+                        .child(text!("No chat selected")),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x6b7078))
+                        .child(text!("Open a project to start a chat")),
+                );
+        };
+        let project_name = project.name.clone();
+        let project_path = project.path.display().to_string();
+        let is_chat_open = self.active_message().is_some();
+        let view = cx.entity();
+        let focus = self.composer_focus.clone();
+        if is_chat_open {
+            let message = self.active_message().unwrap_or_default().to_owned();
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(0xd7dade))
+                        .child(text!(format!("{} · Unsent chat", project_name))),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .child(text!(format!("Working context: {project_path}"))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(rgb(0x9ca0a8))
+                        .child(text!("New chat · not sent")),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_h(px(100.0))
+                        .p_3()
+                        .bg(rgb(0x24252a))
+                        .border_1()
+                        .border_color(rgb(0x44464d))
+                        .focus(|style| style.border_color(rgb(0x4f8cff)))
+                        .text_sm()
+                        .text_color(rgb(0xd7dade))
+                        .track_focus(&focus)
+                        .id("chat-composer")
+                        .role(gpui::Role::MultilineTextInput)
+                        .aria_label("Message composer")
+                        .accessibility_id("chat.composer")
+                        .cursor(gpui::CursorStyle::IBeam)
+                        .child(if message.is_empty() {
+                            text!("Write a message…")
+                        } else {
+                            text!(message)
+                        })
+                        .child(
+                            canvas(
+                                |_, _, _| {},
+                                move |bounds, _, window, cx| {
+                                    window.handle_input(
+                                        &focus,
+                                        ElementInputHandler::new(bounds, view),
+                                        cx,
+                                    );
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .debug_selector(|| "chat-composer".to_string())
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                window.focus(&this.composer_focus, cx);
+                            }),
+                        ),
+                )
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(0x9ca0a8))
+                        .child(text!("No chat selected")),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x6b7078))
+                        .child(text!(format!("Open a chat in {project_name}"))),
+                )
+        }
     }
 
     /// Sidebar entries for the added projects. The selected entry is
@@ -376,8 +569,10 @@ impl RootView {
                     .py_1()
                     .rounded_sm()
                     .flex()
-                    .items_center()
-                    .justify_between();
+                    .flex_col()
+                    .flex_none()
+                    .items_start()
+                    .gap_1();
                 if self.selected == Some(ix) {
                     entry = entry.bg(rgb(0x33343a));
                 }
@@ -387,9 +582,11 @@ impl RootView {
                     .child(
                         div()
                             .w(px(150.0))
+                            .h(px(42.0))
                             .cursor_pointer()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .child(
                                 text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)),
                             )
@@ -398,19 +595,43 @@ impl RootView {
                                 entry.child(text!("Project unavailable"))
                             })
                             .id(format!("project-entry-{ix}"))
-                            .debug_selector(|| "project-entry".to_string())
+                            .debug_selector(move || format!("project-entry-{ix}"))
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 if let Some(project) = this.projects.get(ix)
                                     && project.is_available()
                                 {
                                     this.selected = Some(ix);
+                                    let selected_path = this.projects[ix].path.clone();
+                                    this.selected_chat = this
+                                        .unsent_chats
+                                        .get(&selected_path)
+                                        .and_then(|chats| chats.last())
+                                        .map(|chat| (selected_path, chat.id));
+                                    this.composer_cursor =
+                                        this.active_message().map_or(0, str::len);
                                 } else {
                                     // A missing entry is inspectable but never
                                     // becomes an active project/chat context.
                                     this.selected = None;
+                                    this.selected_chat = None;
+                                    this.composer_cursor = 0;
                                 }
                                 cx.notify();
                             })),
+                    )
+                    .child(
+                        div().flex().flex_col().children(
+                            self.unsent_chats
+                                .get(&project.path)
+                                .into_iter()
+                                .flatten()
+                                .map(|chat| {
+                                    div()
+                                        .child(text!("Unsent chat"))
+                                        .id(format!("unsent-chat-{}", chat.id))
+                                        .debug_selector(|| "unsent-chat-entry".to_string())
+                                }),
+                        ),
                     )
                     .child(
                         div()
@@ -477,32 +698,173 @@ impl Render for RootView {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .gap_1()
                             .children(self.project_entries(cx))
+                    })
+                    .when(self.selected_project().is_some(), |sidebar| {
+                        sidebar.child(
+                            div()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(0x9ca0a8))
+                                .child(text!("New Chat"))
+                                .id("new-chat")
+                                .debug_selector(|| "new-chat-action".to_string())
+                                .on_click(cx.listener(|this, _, _window, cx| this.new_chat(cx))),
+                        )
                     }),
             )
-            .child(
-                // Empty workspace: no chat is selected at startup.
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_lg()
-                            .text_color(rgb(0x9ca0a8))
-                            .child(text!("No chat selected")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x6b7078))
-                            .child(text!("Open a project to start a chat")),
-                    ),
-            )
+            .child(self.workspace(cx))
+    }
+}
+
+fn byte_offset_for_utf16(text: &str, target: usize) -> usize {
+    let mut utf16 = 0;
+    let mut byte = 0;
+    for character in text.chars() {
+        if utf16 >= target {
+            break;
+        }
+        utf16 += character.len_utf16();
+        byte += character.len_utf8();
+    }
+    byte
+}
+
+fn utf16_offset_for_byte(text: &str, target: usize) -> usize {
+    text.get(..target).unwrap_or(text).encode_utf16().count()
+}
+
+impl Focusable for RootView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.composer_focus.clone()
+    }
+}
+
+impl EntityInputHandler for RootView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let message = self.active_message()?;
+        let start = byte_offset_for_utf16(message, range.start);
+        let end = byte_offset_for_utf16(message, range.end);
+        actual_range
+            .replace(utf16_offset_for_byte(message, start)..utf16_offset_for_byte(message, end));
+        Some(message.get(start..end)?.to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let message = self.active_message()?;
+        let cursor = utf16_offset_for_byte(message, self.composer_cursor);
+        Some(UTF16Selection {
+            range: cursor..cursor,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        None
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let cursor = self.composer_cursor;
+        let Some(message) = self.active_message_mut() else {
+            return;
+        };
+        let replace = range
+            .map(|range| {
+                byte_offset_for_utf16(message, range.start)
+                    ..byte_offset_for_utf16(message, range.end)
+            })
+            .unwrap_or(cursor..cursor);
+        if replace.start > replace.end
+            || replace.end > message.len()
+            || !message.is_char_boundary(replace.start)
+            || !message.is_char_boundary(replace.end)
+        {
+            return;
+        }
+        message.replace_range(replace.clone(), replacement);
+        self.composer_cursor = replace.start + replacement.len();
+        let focus = self.composer_focus.clone();
+        window.notify_text_input_changed(&focus);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+        _selected: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.replace_text_in_range(range, replacement, window, cx);
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _bounds: Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<gpui::Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _point: gpui::Point<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.active_message()
+            .map(|message| utf16_offset_for_byte(message, self.composer_cursor))
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(message) = self.active_message() {
+            self.composer_cursor = byte_offset_for_utf16(message, range.end);
+            let focus = self.composer_focus.clone();
+            window.notify_text_selection_changed(&focus);
+            cx.notify();
+        }
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.active_message()
+            .map(|message| message.encode_utf16().count())
     }
 }
 
@@ -537,6 +899,6 @@ pub fn open_main_window_with_state_dir(
             }),
             ..Default::default()
         },
-        move |_, cx| cx.new(move |_| RootView::new(state_dir)),
+        move |_, cx| cx.new(move |cx| RootView::new(state_dir, cx)),
     )
 }

@@ -875,7 +875,7 @@ async fn moved_project_remains_visible_but_unavailable_after_restart(cx: &mut Te
     // click handler. A missing project stays unavailable and cannot become
     // the selected project/context.
     let row = vctx
-        .debug_bounds("project-entry")
+        .debug_bounds("project-entry-0")
         .expect("unavailable project row should render");
     vctx.simulate_click(
         gpui::point(
@@ -908,6 +908,180 @@ async fn moved_project_remains_visible_but_unavailable_after_restart(cx: &mut Te
             .any(|text| text == "Send" || text == "Prompt")
     );
     assert!(moved.is_dir());
+}
+
+/// SPI-013: New Chat is available only in the selected project context. The
+/// draft is visible under project A, accepts text through GPUI's text-input
+/// event path, and remains attached to A after selecting B; switching never
+/// displays A's text in B or exposes a send action.
+#[gpui::test]
+async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let first = fixture.root().join("project-a");
+    let second = fixture.root().join("project-b");
+    std::fs::create_dir_all(&first).expect("create project A");
+    std::fs::create_dir_all(&second).expect("create project B");
+    let state_dir = fixture.root().join("state");
+
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let window = task.await.expect("production window should open");
+    cx.run_until_parked();
+    let entity = *window;
+    let mut vctx = VisualTestContext::from_window(entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+    assert!(
+        read_a11y_texts(cx, entity)
+            .iter()
+            .all(|text| text != "New Chat"),
+        "there must be no global New Chat action before selecting a project"
+    );
+
+    for project in [&first, &second] {
+        window
+            .update(cx, |root, _, cx| root.add_project(cx))
+            .expect("Add Project action");
+        cx.simulate_path_prompt_response(|_| Some(vec![project.clone()]));
+        settle_for_a11y(cx, &mut vctx);
+    }
+
+    // Select A using the rendered project row, then invoke the visible,
+    // project-context-only New Chat control by real GPUI hit testing.
+    let row = vctx
+        .debug_bounds("project-entry-0")
+        .expect("project A row bounds");
+    vctx.simulate_click(
+        gpui::point(
+            row.origin.x + gpui::px(30.),
+            row.origin.y + row.size.height / 2.,
+        ),
+        gpui::Modifiers::none(),
+    );
+    settle_for_a11y(cx, &mut vctx);
+    let new_chat = vctx
+        .debug_bounds("new-chat-action")
+        .expect("selected project exposes New Chat");
+    vctx.simulate_click(
+        gpui::point(
+            new_chat.origin.x + new_chat.size.width / 2.,
+            new_chat.origin.y + new_chat.size.height / 2.,
+        ),
+        gpui::Modifiers::none(),
+    );
+    settle_for_a11y(cx, &mut vctx);
+
+    let opened = read_a11y_texts(cx, entity);
+    assert!(
+        opened.iter().any(|text| text == "project-a · Unsent chat"),
+        "draft should open in project A context: {opened:?}"
+    );
+    let canonical_first = std::fs::canonicalize(&first).expect("fixture project A canonicalizes");
+    assert!(
+        opened
+            .iter()
+            .any(|text| text == &format!("Working context: {}", canonical_first.display())),
+        "initial working context should identify A: {opened:?}"
+    );
+    assert!(
+        opened.iter().any(|text| text == "Write a message…"),
+        "new draft starts with an empty editable composer: {opened:?}"
+    );
+    assert!(
+        opened.iter().any(|text| text == "Message composer"),
+        "the editable composer should be labeled for accessibility: {opened:?}"
+    );
+    assert!(
+        opened.iter().any(|text| text == "Unsent chat"),
+        "draft should appear under project A in the sidebar: {opened:?}"
+    );
+    assert!(
+        !opened.iter().any(|text| text == "Send" || text == "Prompt"),
+        "opening a draft must not expose a run action: {opened:?}"
+    );
+
+    // Focus the actual composer and type through GPUI's platform text input
+    // event path, rather than editing a model helper directly.
+    let composer = vctx
+        .debug_bounds("chat-composer")
+        .expect("editable composer bounds");
+    vctx.simulate_click(
+        gpui::point(
+            composer.origin.x + gpui::px(24.),
+            composer.origin.y + gpui::px(24.),
+        ),
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_input(entity, "unsent SPI-013 draft");
+    settle_for_a11y(cx, &mut vctx);
+    let edited = read_a11y_texts(cx, entity);
+    assert!(
+        edited.iter().any(|text| text == "unsent SPI-013 draft"),
+        "typed text should appear in the composer: {edited:?}"
+    );
+
+    // Select B by clicking its rendered project row. The original draft remains
+    // listed under A while B receives its own empty workspace context.
+    let row_b = vctx
+        .debug_bounds("project-entry-1")
+        .expect("project B row remains visible");
+    vctx.simulate_click(
+        gpui::point(
+            row_b.origin.x + gpui::px(30.),
+            row_b.origin.y + row_b.size.height / 2.,
+        ),
+        gpui::Modifiers::none(),
+    );
+    settle_for_a11y(cx, &mut vctx);
+    let switched = read_a11y_texts(cx, entity);
+    assert!(
+        switched.iter().any(|text| text == "Unsent chat"),
+        "A's unsent draft remains in its project sidebar context: {switched:?}"
+    );
+    assert!(
+        switched
+            .iter()
+            .any(|text| text == "Open a chat in project-b"),
+        "B does not display A's chat: {switched:?}"
+    );
+    assert!(
+        !switched.iter().any(|text| text == "unsent SPI-013 draft"),
+        "A's composer text must not move to B: {switched:?}"
+    );
+    assert!(
+        !switched
+            .iter()
+            .any(|text| text == "Send" || text == "Prompt"),
+        "switching projects must not run Pi: {switched:?}"
+    );
+
+    // Return to A to prove the unsent content remains attached and editable
+    // after a project switch; opening/switching has not created a Pi response.
+    let row_a = vctx
+        .debug_bounds("project-entry-0")
+        .expect("project A row remains visible");
+    vctx.simulate_click(
+        gpui::point(
+            row_a.origin.x + gpui::px(30.),
+            row_a.origin.y + row_a.size.height / 2.,
+        ),
+        gpui::Modifiers::none(),
+    );
+    settle_for_a11y(cx, &mut vctx);
+    let returned = read_a11y_texts(cx, entity);
+    assert!(
+        returned.iter().any(|text| text == "unsent SPI-013 draft"),
+        "A's unsent content should remain in A after switching: {returned:?}"
+    );
+    assert!(
+        returned.iter().any(|text| text == "New chat · not sent"),
+        "the draft remains unsent: {returned:?}"
+    );
+    assert!(
+        !returned
+            .iter()
+            .any(|text| text.contains("SPI-013 scripted reply")),
+        "opening and switching does not produce a Pi response"
+    );
 }
 
 /// Reads the project count and the selected project's name through the
