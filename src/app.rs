@@ -51,6 +51,7 @@
 //! what is drawn. Each project entry carries a unique [`ElementId`] so every
 //! row keeps its own accessibility node.
 
+use crate::pi::{PiLaunch, Readiness};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
@@ -283,24 +284,29 @@ pub struct RootView {
     composer_selection_reversed: bool,
     composer_marked_range: Option<std::ops::Range<usize>>,
     composer_selection_anchor: Option<usize>,
+    pi_launch: PiLaunch,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
-/// A new chat remains an in-memory draft until a later feature defines
-/// persistence and sending. Its project path is the owning context.
+/// A new chat remains an in-memory draft. Send checks Pi readiness only;
+/// SPI-015 owns submitting prompts and rendering the first chat. The project
+/// path is the owning context.
 struct UnsentChat {
     id: u64,
     message: String,
+    readiness: Option<Readiness>,
+    checking_pi: bool,
 }
 
 impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
-    fn new(state_dir: PathBuf, cx: &mut Context<Self>) -> Self {
+    fn new(state_dir: PathBuf, pi_launch: PiLaunch, cx: &mut Context<Self>) -> Self {
         let projects = load_projects(&state_dir);
         Self {
             projects,
+            pi_launch,
             selected: None,
             state_dir,
             unsent_chats: HashMap::new(),
@@ -348,6 +354,8 @@ impl RootView {
             .push(UnsentChat {
                 id,
                 message: String::new(),
+                readiness: None,
+                checking_pi: false,
             });
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
@@ -635,6 +643,48 @@ impl RootView {
         }
     }
 
+    /// SPI-014's Send gate. No prompt, draft text, or credentials cross this
+    /// boundary. A check belongs to its original draft even after navigation.
+    fn send(&mut self, cx: &mut Context<Self>) {
+        let Some((path, id)) = self.selected_chat.clone() else {
+            return;
+        };
+        if !path.is_dir() {
+            return;
+        }
+        let Some(chat) = self
+            .unsent_chats
+            .get_mut(&path)
+            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+        else {
+            return;
+        };
+        if chat.message.trim().is_empty() || chat.checking_pi {
+            return;
+        }
+        chat.checking_pi = true;
+        chat.readiness = None;
+        let launch = self.pi_launch.clone();
+        let cwd = path.clone();
+        let check = cx.background_spawn(async move { launch.check(&cwd) });
+        cx.spawn(async move |this, cx| {
+            let result = check.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this
+                    .unsent_chats
+                    .get_mut(&path)
+                    .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                {
+                    chat.checking_pi = false;
+                    chat.readiness = Some(result);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     fn workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(project) = self.selected_project() else {
             return div()
@@ -664,7 +714,20 @@ impl RootView {
         let layout_view = view.clone();
         let focus = self.composer_focus.clone();
         if is_chat_open {
-            let message = self.active_message().unwrap_or_default().to_owned();
+            let chat = self
+                .selected_chat
+                .as_ref()
+                .and_then(|(path, id)| {
+                    self.unsent_chats
+                        .get(path)?
+                        .iter()
+                        .find(|chat| chat.id == *id)
+                })
+                .expect("active chat");
+            let checking_pi = chat.checking_pi;
+            let readiness = chat.readiness;
+            let message = chat.message.clone();
+            let can_send = !message.trim().is_empty() && !checking_pi && project.is_available();
             let is_empty = message.is_empty();
             let selection = self.composer_selection.clone();
             let cursor = self.composer_cursor();
@@ -683,6 +746,7 @@ impl RootView {
             let text_layout = text.layout().clone();
             div()
                 .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap_3()
@@ -853,6 +917,34 @@ impl RootView {
                             }),
                         ),
                 )
+                .child(
+                    div().w_full().flex().gap_3().items_center()
+                        .child(div().id("send-message").role(gpui::Role::Button)
+                            .aria_label(if checking_pi { "Checking Pi…" } else { "Send" })
+                            .tab_index(0).tab_stop(can_send)
+                            .aria_description(if can_send { "Check Pi before sending" } else { "Unavailable: write a message in an available project and wait for any check to finish" })
+                            .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                            .text_color(rgb(TEXT_PRIMARY))
+                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                            .child(text!(if checking_pi { "Checking Pi…" } else { "Send" }))
+                            .debug_selector(|| "send-message".to_string())
+                            .when(can_send, |button| button.cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
+                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.send(cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))))
+                        .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
+                            .child(text!("Send checks Pi configuration; it does not send the draft yet."))),
+                )
+                .when(readiness.is_some(), |view| view.child(
+                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .id("pi-readiness").role(gpui::Role::Status)
+                        .child(text!(readiness.unwrap().message()))
+                        .debug_selector(|| "pi-readiness".to_string()),
+                ))
         } else {
             div()
                 .flex_1()
@@ -1323,6 +1415,16 @@ pub fn open_main_window_with_state_dir(
     state_dir: &Path,
     cx: &mut App,
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
+    open_main_window_with_pi(state_dir, PiLaunch::default(), cx)
+}
+
+/// Production open path with an explicit Pi process environment for isolated
+/// integration fixtures. Normal windows use inherited configuration unchanged.
+pub fn open_main_window_with_pi(
+    state_dir: &Path,
+    pi_launch: PiLaunch,
+    cx: &mut App,
+) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
     if !cx.has_global::<ComposerKeyBindings>() {
         cx.bind_keys([
             gpui::KeyBinding::new("backspace", Backspace, Some("ChatComposer")),
@@ -1346,6 +1448,6 @@ pub fn open_main_window_with_state_dir(
             }),
             ..Default::default()
         },
-        move |_, cx| cx.new(move |cx| RootView::new(state_dir, cx)),
+        move |_, cx| cx.new(move |cx| RootView::new(state_dir, pi_launch, cx)),
     )
 }

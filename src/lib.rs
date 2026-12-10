@@ -11,6 +11,9 @@
 // the behavior-test runner (`tests/behavior.rs`) drives the same path.
 pub mod app;
 
+/// Local Pi discovery and credential-safe readiness validation.
+pub mod pi;
+
 pub mod spike;
 
 // The `pi_probe` module is the disposable SPI-003 validation probe: it is
