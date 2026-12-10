@@ -302,15 +302,47 @@ impl RunDriver {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
+        Ok(Some(self.consume_line(line)))
+    }
+
+    /// Parses one raw stdout line into driver state (parse + observe),
+    /// returning the record value (or `Null` when unparseable). Shared by
+    /// [`Self::recv`] and [`Self::drain_quiet`].
+    fn consume_line(&mut self, line: String) -> Value {
+        match serde_json::from_str(&line) {
+            Ok(value) => {
+                self.observe(&value);
+                value
+            }
             Err(_) => {
                 self.error_notes.push(format!("unparseable record: {line}"));
-                return Ok(Some(Value::Null));
+                Value::Null
             }
-        };
-        self.observe(&value);
-        Ok(Some(value))
+        }
+    }
+
+    /// Drains buffered stdout records until the channel stays quiet for
+    /// `quiet_duration` or the process exits (channel disconnects). Used to
+    /// establish a post-abort barrier: once this returns, any record read
+    /// afterwards was emitted after the barrier began — so growth across the
+    /// barrier counts post-barrier emissions, not pre-abort buffered records.
+    /// Returns true when the channel disconnected (process exited) during
+    /// the drain.
+    pub fn drain_quiet(&mut self, quiet_duration: Duration) -> std::io::Result<bool> {
+        let deadline = Instant::now() + quiet_duration;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            match self.process.stdout_lines.recv_timeout(remaining) {
+                Ok(line) => {
+                    self.consume_line(line);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(true),
+            }
+        }
     }
 
     /// Updates internal state from one observed record.
@@ -728,25 +760,37 @@ pub fn run_events_scenario(
     ));
     // Honest parity: every RPC session-event label (excluding the RPC-only
     // wire/subprotocol records) must also be observed in the CLI stream.
-    let rpc_session_labels: Vec<String> = rpc_labels
-        .iter()
-        .filter(|label| !label.starts_with("response"))
-        .filter(|label| !label.starts_with("extension_ui"))
-        .cloned()
-        .collect();
-    let missing_in_cli: Vec<String> = rpc_session_labels
-        .iter()
-        .filter(|label| !cli_labels.contains(label.as_str()))
-        .cloned()
-        .collect();
-    report.check(
-        "CLI exposes the same session-event coverage as the RPC stream",
-        missing_in_cli.is_empty() || report.environment_blocked,
-        format!(
-            "RPC session labels not seen in CLI: {missing_in_cli:?} \
-             (RPC session labels: {rpc_session_labels:?})"
-        ),
-    );
+    // A blocked environment cannot produce a parity PASS: the check is
+    // skipped (note only) when the scenario is environment-blocked, so the
+    // report never reads a blocked run as a product pass.
+    if report.environment_blocked {
+        report.notes.push(
+            "parity check skipped (environment blocked): the RPC stream could not \
+             be fully exercised, so RPC/CLI session-event coverage cannot be \
+             compared — this is NOT a product PASS"
+                .into(),
+        );
+    } else {
+        let rpc_session_labels: Vec<String> = rpc_labels
+            .iter()
+            .filter(|label| !label.starts_with("response"))
+            .filter(|label| !label.starts_with("extension_ui"))
+            .cloned()
+            .collect();
+        let missing_in_cli: Vec<String> = rpc_session_labels
+            .iter()
+            .filter(|label| !cli_labels.contains(label.as_str()))
+            .cloned()
+            .collect();
+        report.check(
+            "CLI exposes the same session-event coverage as the RPC stream",
+            missing_in_cli.is_empty(),
+            format!(
+                "RPC session labels not seen in CLI: {missing_in_cli:?} \
+                 (RPC session labels: {rpc_session_labels:?})"
+            ),
+        );
+    }
 
     Ok(report)
 }
@@ -925,7 +969,13 @@ pub fn run_isolation_scenario(
     let a_confirmed = run_a.wait_until(abort_deadline, |driver| {
         driver.settled() && !driver.abort_responses.is_empty()
     })?;
-    let b_events_at_abort = run_b.event_labels.len();
+    // Post-abort barrier: drain B's buffered records so the growth count
+    // below counts only records EMITTED after this barrier, not pre-abort
+    // records that were merely still buffered. The barrier begins after
+    // A's abort was sent, so any record received after a quiet drain was
+    // emitted after the stop request.
+    let b_disconnected = run_b.drain_quiet(Duration::from_millis(500))?;
+    let b_labels_at_barrier = run_b.event_labels.len();
 
     report.check(
         "A: abort was confirmed (response + agent_settled observed)",
@@ -982,11 +1032,18 @@ pub fn run_isolation_scenario(
     }
 
     let outcome_a = run_a.shutdown()?;
+    // Orderly shutdown requires the child to EXIT with code 0. A signal
+    // termination (exit code None + signal Some) is NOT an orderly shutdown:
+    // it also covers the probe's own SIGKILL fallback when the 30s shutdown
+    // times out, so the check must fail rather than mask that regression.
+    let orderly_exit = outcome_a.exit_code == Some(0);
     report.check(
-        "A: process terminated after the stop (orderly shutdown exit observed)",
-        outcome_a.exit_code.is_some() || outcome_a.terminated_by_signal == Some(Some(9)),
+        "A: process terminated after the stop (orderly shutdown exit code 0 observed)",
+        orderly_exit,
         format!(
-            "exit code: {:?}, signal: {:?}, stderr tail: {:?}",
+            "exit code: {:?}, signal: {:?} (orderly shutdown requires exit 0; a \
+             signal termination — e.g. the probe's SIGKILL after a 30s shutdown \
+             timeout — fails this check), stderr tail: {:?}",
             outcome_a.exit_code, outcome_a.terminated_by_signal, outcome_a.stderr_tail
         ),
     );
@@ -995,12 +1052,19 @@ pub fn run_isolation_scenario(
     // stop was requested (wall-clock ordering is externally observable).
     let b_deadline = Instant::now() + timeout;
     let b_settled = run_b.wait_until(b_deadline, |driver| driver.settled())?;
-    let b_continued = run_b.event_labels.len() > b_events_at_abort;
+    // Growth across the post-abort barrier = records emitted after A's stop
+    // was requested (pre-abort buffered records were drained into the
+    // barrier before counting).
+    let b_emitted_after_barrier = run_b.event_labels.len().saturating_sub(b_labels_at_barrier);
+    let b_continued = b_emitted_after_barrier > 0;
     report.check(
-        "B: continued running after A's stop (events observed after the abort)",
+        "B: continued running after A's stop (events emitted after the post-abort barrier)",
         b_continued,
         format!(
-            "B labels at abort: {b_events_at_abort}, after A's stop: {}",
+            "B labels drained into the barrier: {b_labels_at_barrier} \
+             (channel disconnected during drain: {b_disconnected}), \
+             labels emitted after the barrier: {b_emitted_after_barrier} \
+             (total: {})",
             run_b.event_labels.len()
         ),
     );
