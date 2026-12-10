@@ -26,7 +26,8 @@
 //!   event/failure handling can be exercised without a real Pi.
 //! - The SPI-010 restart scenarios: the project list is stored in a
 //!   disposable state directory and restored on relaunch with nothing
-//!   selected, and a fresh state directory starts with no projects. Every
+//!   selected, a fresh state directory starts with no projects, and a
+//!   partially malformed state file restores only its well-formed entries. Every
 //!   window in this runner is opened through
 //!   `open_main_window_with_state_dir` with a directory inside the
 //!   disposable fixture, so no test reads or writes the real app-local
@@ -576,6 +577,66 @@ async fn fresh_state_dir_starts_with_no_projects(cx: &mut TestAppContext) {
     assert!(
         !state_dir.join("projects.json").exists(),
         "launching with no projects should not write a state file"
+    );
+}
+
+/// SPI-010 (review correction R1-F3): a state file that holds a mix of
+/// well-formed and malformed entries is handled observably: the window
+/// still launches, the well-formed entry is restored and shown, the
+/// malformed entries are dropped, and nothing is selected. Each dropped
+/// entry is reported on stderr; capturing that report is not exercised by
+/// this runner (honest limit), but the restore behavior itself is asserted
+/// here through the accessibility tree and the public API.
+#[gpui::test]
+async fn partially_malformed_state_file_restores_only_valid_entries(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let valid = fixture.root().join("valid-project");
+    std::fs::create_dir_all(&valid).expect("create fixture project dir");
+    let state_dir = fixture.root().join("state");
+    std::fs::create_dir_all(&state_dir).expect("create state dir");
+
+    // One well-formed entry plus two malformed ones (a non-string `path`
+    // and a missing `name`), written directly as the externally observable
+    // state artifact.
+    let state_file = state_dir.join("projects.json");
+    std::fs::write(
+        &state_file,
+        serde_json::json!([
+            { "path": valid.display().to_string(), "name": "valid-project" },
+            { "path": 42, "name": "non-string-path" },
+            { "name": "missing-path" },
+        ])
+        .to_string(),
+    )
+    .expect("write the seeded state file");
+
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let window = task.await.expect("window should open");
+    cx.run_until_parked();
+    let window_entity = *window;
+    let mut vctx = VisualTestContext::from_window(window_entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    let texts = read_a11y_texts(cx, window_entity);
+    assert!(
+        texts.iter().any(|text| text == "valid-project"),
+        "the well-formed entry should be restored; observed: {texts:?}"
+    );
+    for malformed in ["non-string-path", "missing-path"] {
+        assert!(
+            !texts.iter().any(|text| text == malformed),
+            "the malformed entry {malformed:?} must not appear as a sidebar entry; observed: {texts:?}"
+        );
+    }
+    let (count, selected) = read_project_state(cx, &window);
+    assert_eq!(
+        count, 1,
+        "only the well-formed entry should be restored from a partially malformed file"
+    );
+    assert_eq!(
+        selected, None,
+        "restoring a partially malformed list must not select a project"
     );
 }
 

@@ -27,10 +27,14 @@
 //!   `{ "path", "name" }` objects in sidebar order.
 //! - The list is rewritten to that file every time a project is inserted,
 //!   so quitting never loses entries and no save-on-quit step is needed.
+//!   The rewrite is atomic (a temporary file in the same directory is
+//!   renamed over the state file), so an interrupted write cannot leave a
+//!   truncated state file behind.
 //! - On launch the restored list is shown with **nothing selected**: the
 //!   selection is runtime state, and launching must never reopen a selected
-//!   chat (spec P1.3). A missing or malformed state file starts an empty
-//!   list; the failure is reported on stderr.
+//!   chat (spec P1.3). A missing state file starts an empty list; a
+//!   malformed state file, or an entry whose `path` or `name` is missing or
+//!   not a string, is ignored, and every such failure is reported on stderr.
 //! - [`open_main_window_with_state_dir`] exposes the state directory as a
 //!   parameter so the behavior tests inject a disposable directory and
 //!   never read or write the real app state.
@@ -84,51 +88,84 @@ fn state_file_path(state_dir: &Path) -> PathBuf {
 ///
 /// Returns an empty list when the state file is missing (a fresh install)
 /// or cannot be read/parsed; read and parse failures are reported on stderr
-/// so the app still launches. Missing-directory handling for restored
+/// so the app still launches. Entries whose `path` or `name` is missing or
+/// not a string are dropped individually, each drop reported on stderr
+/// (review finding R1-F3: the drop must not be silent, matching the
+/// documented stderr reporting). Missing-directory handling for restored
 /// projects is a later card (SPI-012), so entries are restored as stored.
 fn load_projects(state_dir: &Path) -> Vec<Project> {
-    let path = state_file_path(state_dir);
-    let text = match std::fs::read_to_string(&path) {
+    let state_file = state_file_path(state_dir);
+    let text = match std::fs::read_to_string(&state_file) {
         Ok(text) => text,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
         Err(error) => {
-            eprintln!("simple-pi-ide: could not read {path:?}: {error}");
+            eprintln!("simple-pi-ide: could not read {state_file:?}: {error}");
             return Vec::new();
         }
     };
     let value: serde_json::Value = match serde_json::from_str(&text) {
         Ok(value) => value,
         Err(error) => {
-            eprintln!("simple-pi-ide: ignoring malformed {path:?}: {error}");
+            eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: {error}");
             return Vec::new();
         }
     };
     let Some(items) = value.as_array() else {
-        eprintln!("simple-pi-ide: ignoring malformed {path:?}: expected a JSON array");
+        eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: expected a JSON array");
         return Vec::new();
     };
-    items
-        .iter()
-        .filter_map(|item| {
-            let path = item.get("path")?.as_str()?;
-            let name = item.get("name")?.as_str()?;
-            Some(Project {
-                path: PathBuf::from(path),
-                name: name.into(),
-            })
-        })
-        .collect()
+    let mut projects = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let path = match item.get("path").and_then(|value| value.as_str()) {
+            Some(path) => path,
+            None => {
+                eprintln!(
+                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
+                     missing or non-string \"path\""
+                );
+                continue;
+            }
+        };
+        let name = match item.get("name").and_then(|value| value.as_str()) {
+            Some(name) => name,
+            None => {
+                eprintln!(
+                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
+                     missing or non-string \"name\""
+                );
+                continue;
+            }
+        };
+        projects.push(Project {
+            path: PathBuf::from(path),
+            name: name.into(),
+        });
+    }
+    projects
 }
 
 /// Rewrites the persisted project list in `state_dir` (SPI-010).
 ///
 /// Called after every insert so the on-disk list always matches the sidebar
 /// and quitting cannot lose entries. The state directory is created when
-/// missing. Failures are reported on stderr; the in-memory list stays the
-/// source of truth for the running session.
+/// missing. The state file is replaced **atomically** (review finding
+/// R1-F1): the new content is written to a uniquely named temporary file in
+/// the same directory and then renamed over the state file, so an
+/// interrupted write can never leave a truncated state file behind — either
+/// the previous file or the complete new file survives. Failures are
+/// reported on stderr; the in-memory list stays the source of truth for the
+/// running session.
 ///
 /// Paths are stored as UTF-8 strings (the folder picker returns UTF-8
 /// paths); a path that is not valid UTF-8 would round-trip lossily.
+///
+/// Concurrency is deliberately not guarded here (review finding R1-F2):
+/// two simultaneously running app instances each hold their own in-memory
+/// list and rewrite the whole file on insert, so the last write wins and
+/// the other instance's additions are dropped from the persisted list.
+/// Whether the product should run as a single instance, lock the state
+/// file, or merge additions is behavior this card does not specify, so the
+/// decision is deferred to a later card rather than guessed here.
 fn save_projects(state_dir: &Path, projects: &[Project]) {
     let items: Vec<serde_json::Value> = projects
         .iter()
@@ -147,9 +184,21 @@ fn save_projects(state_dir: &Path, projects: &[Project]) {
         }
     };
     let path = state_file_path(state_dir);
-    if let Err(error) =
-        std::fs::create_dir_all(state_dir).and_then(|()| std::fs::write(&path, text))
-    {
+    if let Err(error) = std::fs::create_dir_all(state_dir) {
+        eprintln!("simple-pi-ide: could not create the state directory: {error}");
+        return;
+    }
+    // Write to a temporary file in the same directory (so the rename stays
+    // on one filesystem), then rename it over the state file: `rename`
+    // replaces the target atomically. The name is unique per process and
+    // saves within one process are sequential, so no other writer can
+    // collide with it; a leftover temporary file from an earlier interrupted
+    // run is simply overwritten.
+    let temporary = state_dir.join(format!("{}.tmp-{}", STATE_FILE_NAME, std::process::id()));
+    let result =
+        std::fs::write(&temporary, &text).and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
         eprintln!("simple-pi-ide: could not write {path:?}: {error}");
     }
 }
