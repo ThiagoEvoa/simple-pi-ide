@@ -1096,12 +1096,15 @@ pub fn run_roundtrip_scenario(
 // Scenario: worktree / session-dir isolation
 // ---------------------------------------------------------------------------
 
-/// Runs the `isolation` scenario: verify the session store is keyed by the
-/// working folder. First with an explicit `--agent-dir` (default store
-/// layout `<agent-dir>/sessions/--<encoded-cwd>--/`), then in a disposable
-/// git worktree of the current repository, asserting the worktree gets its
-/// own encoded store directory and the session header's `cwd` is the
-/// canonicalized worktree path.
+/// Runs the `isolation` scenario: verify the default session store
+/// (`~/.pi/agent/sessions`) is keyed by the working folder through
+/// `--<encoded-cwd>--` directories. Part A runs in a disposable working
+/// folder; part B runs in a disposable git worktree of the current
+/// repository. Each part records one harmless turn (observed Pi only
+/// writes the session JSONL once the session gains content), asserts the
+/// session header's `cwd` is the canonicalized working folder, and then
+/// removes the probe-created encoded directory when it did not exist in a
+/// baseline listing taken before the run.
 pub fn run_isolation_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1109,90 +1112,116 @@ pub fn run_isolation_scenario(
 ) -> std::io::Result<ScenarioReport> {
     let mut report = ScenarioReport::new("isolation");
 
-    // Part A: default store layout under an --agent-dir fixture.
+    let Some(home) = std::env::var_os("HOME") else {
+        report.environment_blocked = true;
+        report.notes.push(
+            "environment blocked: HOME is not set; cannot locate the default session store".into(),
+        );
+        return Ok(report);
+    };
+    let store = Path::new(&home).join(".pi").join("agent").join("sessions");
+    if !store.is_dir() {
+        report.environment_blocked = true;
+        report.notes.push(format!(
+            "environment blocked: default session store {} does not exist",
+            store.display()
+        ));
+        return Ok(report);
+    }
+
+    // Part A: disposable working folder, default store.
     let work = root.join("isolation-work");
-    let agent = root.join("isolation-agent");
     std::fs::create_dir_all(&work)?;
-    std::fs::create_dir_all(&agent)?;
-    let mut first = RpcSession::spawn(
-        pi_bin,
-        &work,
-        &[
-            "--no-tools".into(),
-            "--agent-dir".into(),
-            agent.display().to_string(),
-        ],
-        command_timeout,
-    )?;
+    let baseline = list_store_subdirs(&store);
+    report.notes.push(format!(
+        "baseline store subdirs: {} total under {}",
+        baseline.len(),
+        store.display()
+    ));
+
+    let mut first = RpcSession::spawn(pi_bin, &work, &["--no-tools".to_string()], command_timeout)?;
     let state_resp = first.send(&RpcCommand::new("state", "get_state"))?;
     let state = response_data(&state_resp).cloned().unwrap_or(Value::Null);
     report.notes.push(format!(
         "part A get_state: {}",
-        truncate(&state_resp.to_string(), 2000)
+        truncate(&state_resp.to_string(), 1000)
     ));
     let session_file = state
         .get("sessionFile")
         .and_then(Value::as_str)
         .map(PathBuf::from);
-    let outcome = first.shutdown()?;
-    report.notes.push(format!(
-        "part A shutdown exit code: {:?}, stderr tail: {:?}",
-        outcome.exit_code, outcome.stderr_tail
-    ));
-    let store_root = agent.join("sessions");
-    let encoded_dirs: Vec<String> = std::fs::read_dir(&store_root)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| {
-                    entry
-                        .file_type()
-                        .ok()
-                        .filter(|kind| kind.is_dir())
-                        .map(|_| entry.file_name().to_string_lossy().to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    report.notes.push(format!(
-        "store dirs under {}: {encoded_dirs:?}",
-        store_root.display()
-    ));
     report.check(
-        "A: --agent-dir redirects the session store",
+        "A: session stored in the default store",
         session_file
             .as_ref()
-            .map(|path| path.starts_with(&store_root))
+            .map(|path| path.starts_with(&store))
             .unwrap_or(false),
-        format!("sessionFile = {session_file:?}"),
+        format!(
+            "sessionFile = {session_file:?}, store = {}",
+            store.display()
+        ),
     );
-    let encoded_name = encoded_dirs.first().cloned();
+    let encoded_name = session_file
+        .as_ref()
+        .and_then(|path| path.parent())
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().to_string());
     report.check(
         "A: default store uses --<encoded-cwd>-- directory naming",
         encoded_name
             .as_deref()
             .map(|name| name.starts_with("--") && name.ends_with("--"))
             .unwrap_or(false),
-        format!("encoded store dir = {encoded_name:?} (working folder {work:?})"),
+        format!(
+            "encoded store dir = {encoded_name:?} (working folder {})",
+            work.display()
+        ),
     );
+    let turn = first.send(&RpcCommand::with_fields(
+        "prompt-turn",
+        "prompt",
+        json!({"message": turn_prompt(1)}),
+    ))?;
+    report.check(
+        "A: probe turn recorded so the session file is written",
+        turn.get("success") == Some(&Value::Bool(true)) && first.settled,
+        format!("prompt success = {:?}", turn.get("success")),
+    );
+    let outcome = first.shutdown()?;
+    report.notes.push(format!(
+        "part A shutdown exit code: {:?}, stderr tail: {:?}",
+        outcome.exit_code, outcome.stderr_tail
+    ));
+
     if let Some(session_file) = &session_file {
-        let entries = read_jsonl_entries(session_file)?;
-        let header_cwd = entries
-            .iter()
-            .find(|entry| entry.get("type").and_then(Value::as_str) == Some("session"))
-            .and_then(|entry| entry.get("cwd").and_then(Value::as_str));
-        let canonical_work = work.canonicalize().ok();
-        report.check(
-            "A: session header cwd is the canonicalized working folder",
-            header_cwd
-                .zip(canonical_work.as_ref())
-                .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
-                .unwrap_or(false),
-            format!("header cwd = {header_cwd:?}; canonical work = {canonical_work:?}"),
-        );
+        if session_file.is_file() {
+            let entries = read_jsonl_entries(session_file)?;
+            let header_cwd = entries
+                .iter()
+                .find(|entry| entry.get("type").and_then(Value::as_str) == Some("session"))
+                .and_then(|entry| entry.get("cwd").and_then(Value::as_str));
+            let canonical_work = work.canonicalize().ok();
+            report.check(
+                "A: session header cwd is the canonicalized working folder",
+                header_cwd
+                    .zip(canonical_work.as_ref())
+                    .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
+                    .unwrap_or(false),
+                format!("header cwd = {header_cwd:?}; canonical work = {canonical_work:?}"),
+            );
+        } else {
+            report.notes.push(format!(
+                "A: session file {} was not written",
+                session_file.display()
+            ));
+        }
     }
 
-    // Part B: the same store layout inside a disposable git worktree.
+    // Cleanup: remove the probe-created encoded directory when the baseline
+    // did not contain it.
+    cleanup_encoded_dir(&store, encoded_name.as_deref(), &baseline, &mut report);
+
+    // Part B: disposable git worktree, default store.
     let repo_root = std::env::current_dir()?;
     let git_ok = Command::new("git")
         .args(["rev-parse", "--is-inside-work-tree"])
@@ -1202,9 +1231,9 @@ pub fn run_isolation_scenario(
         .unwrap_or(false);
     if !git_ok {
         report.environment_blocked = true;
-        report
-            .notes
-            .push("environment blocked: current directory is not a git repository; worktree check skipped".into());
+        report.notes.push(
+            "environment blocked: current directory is not a git repository; worktree check skipped".into(),
+        );
         return Ok(report);
     }
     let worktree = root.join("isolation-worktree");
@@ -1213,34 +1242,25 @@ pub fn run_isolation_scenario(
         .arg(&worktree)
         .arg("HEAD")
         .current_dir(&repo_root)
-        .output();
-    let add = match add {
-        Ok(output) if output.status.success() => output,
-        Ok(output) => {
-            report.notes.push(format!(
-                "git worktree add failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            ));
-            return Ok(report);
-        }
-        Err(err) => return Err(err),
-    };
+        .output()?;
+    if !add.status.success() {
+        report.environment_blocked = true;
+        report.notes.push(format!(
+            "environment blocked: git worktree add failed: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        ));
+        return Ok(report);
+    }
     report.notes.push(format!(
         "git worktree add --detach {} HEAD: {}",
         worktree.display(),
         String::from_utf8_lossy(&add.stdout).trim()
     ));
 
-    let agent2 = root.join("isolation-agent-wt");
-    std::fs::create_dir_all(&agent2)?;
     let mut second = RpcSession::spawn(
         pi_bin,
         &worktree,
-        &[
-            "--no-tools".into(),
-            "--agent-dir".into(),
-            agent2.display().to_string(),
-        ],
+        &["--no-tools".to_string()],
         command_timeout,
     )?;
     let state_wt_resp = second.send(&RpcCommand::new("state", "get_state"))?;
@@ -1249,65 +1269,80 @@ pub fn run_isolation_scenario(
         .unwrap_or(Value::Null);
     report.notes.push(format!(
         "part B get_state: {}",
-        truncate(&state_wt_resp.to_string(), 2000)
+        truncate(&state_wt_resp.to_string(), 1000)
     ));
     let session_file_wt = state_wt
         .get("sessionFile")
         .and_then(Value::as_str)
         .map(PathBuf::from);
+    let encoded_wt = session_file_wt
+        .as_ref()
+        .and_then(|path| path.parent())
+        .and_then(|dir| dir.file_name())
+        .map(|name| name.to_string_lossy().to_string());
+    report.check(
+        "B: worktree run stores its session in the default store",
+        session_file_wt
+            .as_ref()
+            .map(|path| path.starts_with(&store))
+            .unwrap_or(false),
+        format!("sessionFile = {session_file_wt:?}"),
+    );
+    report.check(
+        "B: worktree gets its own --<encoded-cwd>-- store directory, distinct from the shared folder",
+        encoded_wt
+            .as_deref()
+            .map(|name| {
+                name.starts_with("--")
+                    && name.ends_with("--")
+                    && Some(name) != encoded_name.as_deref()
+            })
+            .unwrap_or(false),
+        format!(
+            "worktree store dir = {encoded_wt:?}; shared-folder store dir = {encoded_name:?}"
+        ),
+    );
+    let turn_wt = second.send(&RpcCommand::with_fields(
+        "prompt-turn-wt",
+        "prompt",
+        json!({"message": turn_prompt(2)}),
+    ))?;
+    report.check(
+        "B: probe turn recorded so the session file is written",
+        turn_wt.get("success") == Some(&Value::Bool(true)) && second.settled,
+        format!("prompt success = {:?}", turn_wt.get("success")),
+    );
     let outcome_wt = second.shutdown()?;
     report.notes.push(format!(
         "part B shutdown exit code: {:?}, stderr tail: {:?}",
         outcome_wt.exit_code, outcome_wt.stderr_tail
     ));
 
-    let canonical_worktree = worktree.canonicalize().ok();
-    report.check(
-        "B: worktree run stores its session under its own agent dir",
-        session_file_wt
-            .as_ref()
-            .map(|path| path.starts_with(agent2.join("sessions")))
-            .unwrap_or(false),
-        format!("sessionFile = {session_file_wt:?}"),
-    );
-    let store_root_wt = agent2.join("sessions");
-    let encoded_wt: Vec<String> = std::fs::read_dir(&store_root_wt)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| {
-                    entry
-                        .file_type()
-                        .ok()
-                        .filter(|kind| kind.is_dir())
-                        .map(|_| entry.file_name().to_string_lossy().to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    report.check(
-        "B: worktree gets its own --<encoded-cwd>-- store directory",
-        encoded_wt.len() == 1 && encoded_wt[0].starts_with("--") && encoded_wt[0].ends_with("--"),
-        format!("worktree store dir = {encoded_wt:?} (worktree {worktree:?})"),
-    );
-    let header_cwd_wt = session_file_wt.as_ref().and_then(|path| {
-        read_jsonl_entries(path).ok().and_then(|entries| {
-            entries
-                .into_iter()
+    if let Some(session_file_wt) = &session_file_wt {
+        if session_file_wt.is_file() {
+            let entries = read_jsonl_entries(session_file_wt)?;
+            let header_cwd = entries
+                .iter()
                 .find(|entry| entry.get("type").and_then(Value::as_str) == Some("session"))
-                .and_then(|entry| entry.get("cwd").and_then(Value::as_str).map(String::from))
-        })
-    });
-    if let Some(header_cwd) = header_cwd_wt {
-        report.check(
-            "B: worktree session header cwd is the canonicalized worktree",
-            canonical_worktree
-                .as_ref()
-                .map(|canonical| Path::new(header_cwd.as_str()) == canonical.as_path())
-                .unwrap_or(false),
-            format!("header cwd = {header_cwd:?}; canonical worktree = {canonical_worktree:?}"),
-        );
+                .and_then(|entry| entry.get("cwd").and_then(Value::as_str));
+            let canonical_worktree = worktree.canonicalize().ok();
+            report.check(
+                "B: worktree session header cwd is the canonicalized worktree",
+                header_cwd
+                    .zip(canonical_worktree.as_ref())
+                    .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
+                    .unwrap_or(false),
+                format!("header cwd = {header_cwd:?}; canonical worktree = {canonical_worktree:?}"),
+            );
+        } else {
+            report.notes.push(format!(
+                "B: session file {} was not written",
+                session_file_wt.display()
+            ));
+        }
     }
+
+    cleanup_encoded_dir(&store, encoded_wt.as_deref(), &baseline, &mut report);
 
     // Best-effort cleanup of the disposable worktree.
     let remove = Command::new("git")
@@ -1327,7 +1362,55 @@ pub fn run_isolation_scenario(
     Ok(report)
 }
 
-// ---------------------------------------------------------------------------
+/// Lists the subdirectory names of the session store (best-effort; empty
+/// when the store cannot be read).
+fn list_store_subdirs(store: &Path) -> Vec<String> {
+    std::fs::read_dir(store)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| {
+                    entry
+                        .file_type()
+                        .ok()
+                        .filter(|kind| kind.is_dir())
+                        .map(|_| entry.file_name().to_string_lossy().to_string())
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Removes the probe-created encoded store directory when the baseline
+/// listing did not contain it, recording the outcome in the report. A
+/// directory that existed before the probe run is left untouched.
+fn cleanup_encoded_dir(
+    store: &Path,
+    encoded_name: Option<&str>,
+    baseline: &[String],
+    report: &mut ScenarioReport,
+) {
+    let Some(name) = encoded_name else {
+        return;
+    };
+    if baseline.iter().any(|existing| existing == name) {
+        report.notes.push(format!(
+            "cleanup: store dir {name} existed in the baseline; left untouched"
+        ));
+        return;
+    }
+    let path = store.join(name);
+    let removed = std::fs::remove_dir_all(&path).is_ok();
+    report.notes.push(format!(
+        "cleanup: {} probe-created store dir {}",
+        if removed {
+            "removed"
+        } else {
+            "could not remove (left in place)"
+        },
+        path.display()
+    ));
+} // ---------------------------------------------------------------------------
 // One-shot JSON CLI run (reopen through the user-facing action path)
 // ---------------------------------------------------------------------------
 
