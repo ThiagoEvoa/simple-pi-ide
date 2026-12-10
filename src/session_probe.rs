@@ -754,8 +754,12 @@ pub fn run_settings_scenario(
                 truncate(&level_change.map(Value::to_string).unwrap_or_default(), 300)
             ),
         );
+        // Read the LAST session_info entry, consistent with the adjacent
+        // model/thinking checks: a future Pi that writes a creation-time
+        // session_info would otherwise make this a false FAIL.
         let session_info = entries
             .iter()
+            .rev()
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("session_info"));
         report.check(
             "jsonl records session_info name",
@@ -1083,9 +1087,13 @@ pub fn run_roundtrip_scenario(
     if files.len() == 1 {
         let content = std::fs::read_to_string(&files[0])?;
         report.check(
-            "jsonl contains both probe turns on disk",
-            content.contains("SPI-004 TURN 1 OK") && content.contains("SPI-004 TURN 2 OK"),
-            "searched session jsonl for turn 1 and turn 2 prompt text".to_string(),
+            "jsonl contains all three probe turns on disk",
+            content.contains("SPI-004 TURN 1 OK")
+                && content.contains("SPI-004 TURN 2 OK")
+                && content.contains("SPI-004 TURN 3 OK"),
+            "searched session jsonl for turn 1, turn 2, and turn 3 (CLI run) \
+             prompt text"
+                .to_string(),
         );
     }
 
