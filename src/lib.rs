@@ -23,3 +23,9 @@ pub mod session_probe;
 // exercised by the dev-only `run-probe` binary (`src/bin/run_probe.rs`).
 // Nothing in `run_probe` is wired into the production app.
 pub mod run_probe;
+
+// The `pi_command_probe` module is the disposable SPI-006 validation probe:
+// it is exercised by the dev-only `pi-command-probe` binary
+// (`src/bin/pi_command_probe.rs`). Nothing in `pi_command_probe` is wired
+// into the production app.
+pub mod pi_command_probe;
