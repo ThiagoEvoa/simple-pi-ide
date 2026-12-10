@@ -31,6 +31,13 @@ path = "src/bin/pi_probe.rs"
 name = "session-probe"
 path = "src/bin/session_probe.rs"
 
+# SPI-005 dev-only probe: verifies Pi run isolation, event coverage, and
+# cancellation against the actual installed Pi. Not part of the production
+# app; see src/run_probe.rs and issue #5.
+[[bin]]
+name = "run-probe"
+path = "src/bin/run_probe.rs"
+
 [dependencies]
 gpui = "0.3"
 # Platform facade. font-kit enables system-font text rendering on macOS
