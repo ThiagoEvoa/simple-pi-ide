@@ -38,6 +38,13 @@ path = "src/bin/session_probe.rs"
 name = "run-probe"
 path = "src/bin/run_probe.rs"
 
+# SPI-006 dev-only probe: verifies all twelve Pi slash commands and the
+# integration contract against the actual installed Pi. Not part of the
+# production app; see src/pi_command_probe.rs and issue #7.
+[[bin]]
+name = "pi-command-probe"
+path = "src/bin/pi_command_probe.rs"
+
 [dependencies]
 gpui = "0.3"
 # Platform facade. font-kit enables system-font text rendering on macOS
