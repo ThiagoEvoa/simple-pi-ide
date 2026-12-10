@@ -255,6 +255,7 @@ pub struct RootView {
     next_chat_id: u64,
     composer_focus: gpui::FocusHandle,
     composer_cursor: usize,
+    composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
 /// A new chat remains an in-memory draft until a later feature defines
@@ -279,6 +280,7 @@ impl RootView {
             next_chat_id: 0,
             composer_focus: cx.focus_handle(),
             composer_cursor: 0,
+            composer_layout: None,
         }
     }
     /// The projects added through the folder picker, in the order they were
@@ -458,6 +460,7 @@ impl RootView {
         let project_path = project.path.display().to_string();
         let is_chat_open = self.active_message().is_some();
         let view = cx.entity();
+        let layout_view = view.clone();
         let focus = self.composer_focus.clone();
         if is_chat_open {
             let message = self.active_message().unwrap_or_default().to_owned();
@@ -510,7 +513,16 @@ impl RootView {
                         })
                         .child(
                             canvas(
-                                |_, _, _| {},
+                                move |bounds, window, cx| {
+                                    let style = window.text_style();
+                                    let font_size = style.font_size.to_pixels(window.rem_size());
+                                    let line_height =
+                                        style.line_height_in_pixels(window.rem_size());
+                                    layout_view.update(cx, |this, _| {
+                                        this.composer_layout =
+                                            Some((bounds, style.font(), font_size, line_height));
+                                    });
+                                },
                                 move |bounds, _, window, cx| {
                                     window.handle_input(
                                         &focus,
@@ -525,8 +537,18 @@ impl RootView {
                         .debug_selector(|| "chat-composer".to_string())
                         .on_mouse_down(
                             gpui::MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
+                            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
                                 window.focus(&this.composer_focus, cx);
+                                if let Some(message) = this.active_message()
+                                    && let Some(index) = composer_index_for_point(
+                                        message,
+                                        this.composer_layout.as_ref(),
+                                        event.position,
+                                        window,
+                                    )
+                                {
+                                    this.composer_cursor = byte_offset_for_utf16(message, index);
+                                }
                             }),
                         ),
                 )
@@ -742,6 +764,55 @@ impl Focusable for RootView {
     }
 }
 
+fn composer_index_for_point(
+    message: &str,
+    layout: Option<&(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
+    point: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+) -> Option<usize> {
+    let (bounds, font, font_size, line_height) = layout?;
+    let text_width = (bounds.size.width - px(24.)).max(px(1.));
+    let text_point = gpui::point(
+        (point.x - bounds.origin.x - px(12.)).max(px(0.)),
+        (point.y - bounds.origin.y - px(12.)).max(px(0.)),
+    );
+    let run = gpui::TextRun {
+        len: message.len(),
+        font: font.clone(),
+        color: window.text_style().color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let lines = window
+        .text_system()
+        .shape_text(
+            message.to_owned().into(),
+            *font_size,
+            &[run],
+            Some(text_width),
+            None,
+        )
+        .ok()?;
+    let mut y = text_point.y;
+    let mut byte_offset = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let line_height_total = *line_height * (line.wrap_boundaries().len() + 1) as f32;
+        if y < line_height_total || index + 1 == lines.len() {
+            let index = line
+                .closest_index_for_position(gpui::point(text_point.x, y), *line_height)
+                .unwrap_or(line.len());
+            return Some(utf16_offset_for_byte(message, byte_offset + index));
+        }
+        y -= line_height_total;
+        byte_offset += line.len();
+        if byte_offset < message.len() && message.as_bytes()[byte_offset] == b'\n' {
+            byte_offset += 1;
+        }
+    }
+    Some(utf16_offset_for_byte(message, message.len()))
+}
+
 impl EntityInputHandler for RootView {
     fn text_for_range(
         &mut self,
@@ -836,12 +907,12 @@ impl EntityInputHandler for RootView {
 
     fn character_index_for_point(
         &mut self,
-        _point: gpui::Point<gpui::Pixels>,
-        _window: &mut Window,
+        point: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
-        self.active_message()
-            .map(|message| utf16_offset_for_byte(message, self.composer_cursor))
+        let message = self.active_message()?;
+        composer_index_for_point(message, self.composer_layout.as_ref(), point, window)
     }
 
     fn set_selected_text_range(

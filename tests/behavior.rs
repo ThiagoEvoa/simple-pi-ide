@@ -1019,6 +1019,24 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "typed text should appear in the composer: {edited:?}"
     );
 
+    // Click inside existing text, away from its end, and type through the same
+    // GPUI input path. This must reposition the native text-input selection,
+    // not merely retain the previous insertion point.
+    vctx.simulate_click(
+        gpui::point(
+            composer.origin.x + gpui::px(42.),
+            composer.origin.y + gpui::px(24.),
+        ),
+        gpui::Modifiers::none(),
+    );
+    cx.simulate_input(entity, "X");
+    settle_for_a11y(cx, &mut vctx);
+    let inserted = read_a11y_texts(cx, entity);
+    assert!(
+        inserted.iter().any(|text| text == "unsXent SPI-013 draft"),
+        "clicking within the draft should move the caret and insert at that position: {inserted:?}"
+    );
+
     // Select B by clicking its rendered project row. The original draft remains
     // listed under A while B receives its own empty workspace context.
     let row_b = vctx
@@ -1044,7 +1062,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "B does not display A's chat: {switched:?}"
     );
     assert!(
-        !switched.iter().any(|text| text == "unsent SPI-013 draft"),
+        !switched.iter().any(|text| text == "unsXent SPI-013 draft"),
         "A's composer text must not move to B: {switched:?}"
     );
     assert!(
@@ -1069,7 +1087,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     settle_for_a11y(cx, &mut vctx);
     let returned = read_a11y_texts(cx, entity);
     assert!(
-        returned.iter().any(|text| text == "unsent SPI-013 draft"),
+        returned.iter().any(|text| text == "unsXent SPI-013 draft"),
         "A's unsent content should remain in A after switching: {returned:?}"
     );
     assert!(
