@@ -402,6 +402,171 @@ async fn add_project_inserts_selects_and_dedupes(cx: &mut TestAppContext) {
     );
 }
 
+/// SPI-011: removing a project changes only saved app metadata. A real Git
+/// worktree and sentinel survive removal and relaunch; re-adding the same
+/// folder restores its sidebar entry. The action is invoked through the same
+/// RootView action used by the per-entry sidebar control.
+#[gpui::test]
+async fn removing_project_preserves_files_and_worktree_across_restart_and_allows_readd(
+    cx: &mut TestAppContext,
+) {
+    use std::process::Command;
+
+    let fixture = DisposableFixture::create();
+    let project_dir = fixture.root().join("project-with-worktree");
+    let worktree_dir = fixture.root().join("existing-worktree");
+    std::fs::create_dir_all(&project_dir).expect("create fixture project");
+    std::fs::write(project_dir.join("sentinel.txt"), "must survive removal")
+        .expect("write project sentinel");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&project_dir)
+            .output()
+            .expect("run git for disposable fixture");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.name", "SPI-011 test"]);
+    git(&["config", "user.email", "spi011@example.invalid"]);
+    git(&["add", "sentinel.txt"]);
+    git(&["commit", "-qm", "fixture commit"]);
+    let output = Command::new("git")
+        .args([
+            "worktree",
+            "add",
+            "-qb",
+            "spi011-existing",
+            worktree_dir.to_str().unwrap(),
+        ])
+        .current_dir(&project_dir)
+        .output()
+        .expect("create actual git worktree");
+    assert!(
+        output.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    std::fs::write(
+        worktree_dir.join("worktree-sentinel.txt"),
+        "worktree survives",
+    )
+    .expect("write worktree sentinel");
+
+    let project_name = "project-with-worktree";
+    let state_dir = fixture.root().join("state");
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let window = task.await.expect("window should open");
+    cx.run_until_parked();
+    let window_entity = *window;
+    let mut vctx = VisualTestContext::from_window(window_entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    window
+        .update(cx, |root, _window, cx| root.add_project(cx))
+        .expect("add action should be callable");
+    cx.simulate_path_prompt_response(|_| Some(vec![project_dir.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, window_entity);
+    assert!(texts.iter().any(|text| text == project_name));
+    assert!(texts.iter().any(|text| text == "Remove Project"));
+
+    // Click the rendered Remove Project control at its actual layout bounds.
+    // This exercises GPUI hit-testing and the production on_click wiring,
+    // rather than calling a view helper directly.
+    let remove_bounds = vctx
+        .debug_bounds("remove-project-control")
+        .expect("rendered Remove Project control should have debug bounds");
+    let click_position = gpui::point(
+        remove_bounds.origin.x + remove_bounds.size.width / 2.,
+        remove_bounds.origin.y + remove_bounds.size.height / 2.,
+    );
+    vctx.simulate_click(click_position, gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, window_entity)
+            .iter()
+            .any(|text| text == project_name),
+        "removed project must disappear from the sidebar"
+    );
+    assert_eq!(read_project_state(cx, &window).0, 0);
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state_dir.join("projects.json")).expect("updated state should exist"),
+    )
+    .expect("updated project state is valid JSON");
+    assert_eq!(
+        saved.as_array().unwrap().len(),
+        0,
+        "metadata is removed from saved state"
+    );
+    assert_eq!(
+        std::fs::read_to_string(project_dir.join("sentinel.txt")).unwrap(),
+        "must survive removal",
+        "project contents must not be deleted"
+    );
+    assert!(worktree_dir.is_dir(), "the actual git worktree must remain");
+    assert_eq!(
+        std::fs::read_to_string(worktree_dir.join("worktree-sentinel.txt")).unwrap(),
+        "worktree survives"
+    );
+    let output = Command::new("git")
+        .args(["worktree", "list", "--porcelain"])
+        .current_dir(&project_dir)
+        .output()
+        .expect("inspect surviving worktree");
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout).contains(worktree_dir.to_str().unwrap()),
+        "git must still register the worktree"
+    );
+
+    cx.update_window(window_entity, |_, w, _| w.remove_window())
+        .expect("close first window");
+    cx.run_until_parked();
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let relaunched = task.await.expect("window should relaunch");
+    cx.run_until_parked();
+    let relaunched_entity = *relaunched;
+    let mut vctx2 = VisualTestContext::from_window(relaunched_entity, cx);
+    vctx2.simulate_accessibility_activation();
+    cx.run_until_parked();
+    let relaunched_texts = read_a11y_texts(cx, relaunched_entity);
+    assert!(
+        relaunched_texts
+            .iter()
+            .any(|text| text == "No projects yet")
+    );
+    assert!(!relaunched_texts.iter().any(|text| text == project_name));
+    assert_eq!(read_project_state(cx, &relaunched).0, 0);
+    assert!(
+        project_dir.is_dir(),
+        "project directory must survive relaunch"
+    );
+    assert!(worktree_dir.is_dir(), "worktree must survive relaunch");
+
+    // Re-add through the same Add Project picker path and verify the user-
+    // visible entry returns while filesystem/worktree data remain untouched.
+    relaunched
+        .update(cx, |root, _window, cx| root.add_project(cx))
+        .expect("re-add action should be callable");
+    cx.simulate_path_prompt_response(|_| Some(vec![project_dir.clone()]));
+    settle_for_a11y(cx, &mut vctx2);
+    assert!(
+        read_a11y_texts(cx, relaunched_entity)
+            .iter()
+            .any(|text| text == project_name),
+        "re-adding the folder should restore the sidebar entry"
+    );
+    assert_eq!(read_project_state(cx, &relaunched).0, 1);
+    assert!(worktree_dir.is_dir());
+    assert!(project_dir.join("sentinel.txt").is_file());
+}
+
 /// SPI-010: the project list survives closing and relaunching the window,
 /// and the restored window selects nothing.
 ///

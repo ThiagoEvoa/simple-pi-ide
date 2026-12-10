@@ -18,14 +18,16 @@
 //! duplicate.
 //!
 //! SPI-010 persists the project list in app-local state and restores it on
-//! launch:
+//! launch. SPI-011 removes a project's sidebar entry and persisted metadata
+//! without changing the project's directory or any external worktree/session
+//! state:
 //!
 //! - The app-local state directory follows the macOS convention
 //!   `~/Library/Application Support/simple-pi-ide/` (the app has no bundle
 //!   identifier yet, so the product name is the directory name). The project
 //!   list is stored as `projects.json`, a JSON array of
 //!   `{ "path", "name" }` objects in sidebar order.
-//! - The list is rewritten to that file every time a project is inserted,
+//! - The list is rewritten to that file whenever a project is added or removed,
 //!   so quitting never loses entries and no save-on-quit step is needed.
 //!   The rewrite is atomic (a temporary file in the same directory is
 //!   renamed over the state file), so an interrupted write cannot leave a
@@ -292,6 +294,30 @@ impl RootView {
         .detach();
     }
 
+    /// Removes the matching project from the sidebar and saved app state.
+    /// This deliberately does not modify the project directory, git worktrees,
+    /// Pi session history, or any association stored outside the project list.
+    /// The sidebar's per-entry Remove Project action calls this method.
+    pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let Some(index) = self
+            .projects
+            .iter()
+            .position(|project| project.path == path)
+        else {
+            return;
+        };
+        self.projects.remove(index);
+        self.selected = match self.selected {
+            Some(selected) if selected == index => None,
+            Some(selected) if selected > index => Some(selected - 1),
+            selected => selected,
+        };
+        // Persist even when the last project was removed so it cannot return
+        // after relaunch. Reuse SPI-010's atomic state-file replacement.
+        save_projects(&self.state_dir, &self.projects);
+        cx.notify();
+    }
+
     /// Adds the chosen directory as a project, or selects the existing
     /// project when the same directory is picked again.
     fn insert_or_select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -326,17 +352,41 @@ impl RootView {
     }
 
     /// Sidebar entries for the added projects. The selected entry is
-    /// highlighted; each entry's text carries a unique [`ElementId`] so every
-    /// row keeps its own accessibility node. The list is append-only in this
-    /// card's scope, so the index is a stable per-run identifier.
-    fn project_entries(&self) -> impl Iterator<Item = gpui::Div> + '_ {
-        self.projects.iter().enumerate().map(|(ix, project)| {
-            let mut entry = div().px_2().py_1().rounded_sm();
-            if self.selected == Some(ix) {
-                entry = entry.bg(rgb(0x33343a));
-            }
-            entry.child(text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)))
-        })
+    /// highlighted; each project name carries a unique [`ElementId`] so every
+    /// row keeps its own accessibility node. Each row also exposes its own
+    /// Remove Project action, which updates only the saved project list.
+    fn project_entries(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
+        self.projects
+            .iter()
+            .enumerate()
+            .map(|(ix, project)| {
+                let path = project.path.clone();
+                let mut entry = div()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .flex()
+                    .items_center()
+                    .justify_between();
+                if self.selected == Some(ix) {
+                    entry = entry.bg(rgb(0x33343a));
+                }
+                entry
+                    .child(text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)))
+                    .child(
+                        div()
+                            .cursor_pointer()
+                            .text_xs()
+                            .text_color(rgb(0x9ca0a8))
+                            .child(text!("Remove Project"))
+                            .id(format!("remove-project-{ix}"))
+                            .debug_selector(|| "remove-project-control".to_string())
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                this.remove_project(&path, cx);
+                            })),
+                    )
+            })
+            .collect()
     }
 }
 
@@ -389,7 +439,7 @@ impl Render for RootView {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .children(self.project_entries())
+                            .children(self.project_entries(cx))
                     }),
             )
             .child(
