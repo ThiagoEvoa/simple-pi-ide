@@ -226,6 +226,15 @@ impl Project {
     pub fn name(&self) -> &SharedString {
         &self.name
     }
+
+    /// Whether the saved project directory currently exists.
+    ///
+    /// This is checked against the filesystem whenever the view renders so a
+    /// directory moved while the app is open cannot remain launchable based
+    /// on stale availability state.
+    pub fn is_available(&self) -> bool {
+        self.path.is_dir()
+    }
 }
 
 /// Root view of the single IDE window: the project sidebar on the left and
@@ -353,9 +362,10 @@ impl RootView {
 
     /// Sidebar entries for the added projects. The selected entry is
     /// highlighted; each project name carries a unique [`ElementId`] so every
-    /// row keeps its own accessibility node. Each row also exposes its own
-    /// Remove Project action, which updates only the saved project list.
-    fn project_entries(&self, cx: &mut Context<Self>) -> Vec<gpui::Div> {
+    /// row keeps its own accessibility node. Missing directories retain their
+    /// saved path and display an unavailable state. Each row also exposes its
+    /// own Remove Project action, which updates only the saved project list.
+    fn project_entries(&self, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
         self.projects
             .iter()
             .enumerate()
@@ -371,8 +381,37 @@ impl RootView {
                 if self.selected == Some(ix) {
                     entry = entry.bg(rgb(0x33343a));
                 }
+                let available = project.is_available();
+                let saved_path = project.path.display().to_string();
                 entry
-                    .child(text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)))
+                    .child(
+                        div()
+                            .w(px(150.0))
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .child(
+                                text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)),
+                            )
+                            .child(text!(saved_path))
+                            .when(!available, |entry| {
+                                entry.child(text!("Project unavailable"))
+                            })
+                            .id(format!("project-entry-{ix}"))
+                            .debug_selector(|| "project-entry".to_string())
+                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                if let Some(project) = this.projects.get(ix)
+                                    && project.is_available()
+                                {
+                                    this.selected = Some(ix);
+                                } else {
+                                    // A missing entry is inspectable but never
+                                    // becomes an active project/chat context.
+                                    this.selected = None;
+                                }
+                                cx.notify();
+                            })),
+                    )
                     .child(
                         div()
                             .cursor_pointer()
