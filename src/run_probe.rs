@@ -322,14 +322,16 @@ impl RunDriver {
     }
 
     /// Drains buffered stdout records until the channel stays quiet for
-    /// `quiet_duration` or the process exits (channel disconnects). Used to
-    /// establish a post-abort barrier: once this returns, any record read
-    /// afterwards was emitted after the barrier began — so growth across the
-    /// barrier counts post-barrier emissions, not pre-abort buffered records.
-    /// Returns true when the channel disconnected (process exited) during
-    /// the drain.
+    /// `quiet_duration` or the process exits (channel disconnects). Each
+    /// received record resets the quiet window, so this is a true sliding
+    /// window: it returns only after a gap of at least `quiet_duration` with
+    /// no record in flight. Used to establish a post-abort barrier: once this
+    /// returns, any record read afterwards was emitted after the barrier began
+    /// — so growth across the barrier counts post-barrier emissions, not
+    /// pre-abort buffered records. Returns true when the channel disconnected
+    /// (process exited) during the drain.
     pub fn drain_quiet(&mut self, quiet_duration: Duration) -> std::io::Result<bool> {
-        let deadline = Instant::now() + quiet_duration;
+        let mut deadline = Instant::now() + quiet_duration;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
@@ -338,6 +340,7 @@ impl RunDriver {
             match self.process.stdout_lines.recv_timeout(remaining) {
                 Ok(line) => {
                     self.consume_line(line);
+                    deadline = Instant::now() + quiet_duration;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(true),
