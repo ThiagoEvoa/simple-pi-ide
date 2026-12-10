@@ -805,6 +805,111 @@ async fn partially_malformed_state_file_restores_only_valid_entries(cx: &mut Tes
     );
 }
 
+/// SPI-012 acceptance: add a real disposable directory through the production
+/// folder-picker action, close the window, move the directory, and relaunch
+/// from the persisted state. The original saved path and a visible
+/// unavailable state remain; selecting that entry does not select an active
+/// project or expose any chat/send UI.
+#[gpui::test]
+async fn moved_project_remains_visible_but_unavailable_after_restart(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let original = fixture.root().join("projects").join("disposable-project");
+    let moved = fixture.root().join("projects").join("moved-project");
+    let state_dir = fixture.root().join("state");
+    assert!(original.is_dir());
+
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let first = task.await.expect("first production window should open");
+    cx.run_until_parked();
+    first
+        .update(cx, |root, _window, cx| root.add_project(cx))
+        .expect("Add Project action should be callable");
+    assert!(
+        cx.did_prompt_for_paths(),
+        "adding should use the folder picker"
+    );
+    cx.simulate_path_prompt_response(|_| Some(vec![original.clone()]));
+    cx.run_until_parked();
+
+    let saved: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state_dir.join("projects.json")).expect("project state should persist"),
+    )
+    .expect("persisted project state should be valid JSON");
+    let saved_path = std::fs::canonicalize(&original)
+        .expect("original folder should canonicalize")
+        .display()
+        .to_string();
+    assert_eq!(saved[0]["path"], saved_path);
+
+    let first_entity = *first;
+    cx.update_window(first_entity, |_, window, _| window.remove_window())
+        .expect("first window should close");
+    cx.run_until_parked();
+    std::fs::rename(&original, &moved).expect("move the fixture while the app is closed");
+    assert!(!original.exists());
+    assert!(moved.is_dir());
+
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    let relaunched = task.await.expect("window should reopen from saved state");
+    cx.run_until_parked();
+    let entity = *relaunched;
+    let mut vctx = VisualTestContext::from_window(entity, cx);
+    vctx.simulate_accessibility_activation();
+    cx.run_until_parked();
+
+    let before_select = read_a11y_texts(cx, entity);
+    for expected in ["disposable-project", &saved_path, "Project unavailable"] {
+        assert!(
+            before_select.iter().any(|text| text == expected),
+            "restored missing entry should expose {expected:?}; observed {before_select:?}"
+        );
+    }
+    assert!(before_select.iter().any(|text| text == "No chat selected"));
+    assert!(
+        !before_select
+            .iter()
+            .any(|text| text == "Send" || text == "Prompt")
+    );
+
+    // Select the actual rendered row via GPUI hit-testing and its production
+    // click handler. A missing project stays unavailable and cannot become
+    // the selected project/context.
+    let row = vctx
+        .debug_bounds("project-entry")
+        .expect("unavailable project row should render");
+    vctx.simulate_click(
+        gpui::point(
+            row.origin.x + gpui::px(30.0),
+            row.origin.y + row.size.height / 2.0,
+        ),
+        gpui::Modifiers::none(),
+    );
+    settle_for_a11y(cx, &mut vctx);
+    let after_select = read_a11y_texts(cx, entity);
+    assert!(after_select.iter().any(|text| text == &saved_path));
+    assert!(
+        after_select
+            .iter()
+            .any(|text| text == "Project unavailable")
+    );
+    assert!(after_select.iter().any(|text| text == "No chat selected"));
+    assert_eq!(read_project_state(cx, &relaunched), (1, None));
+
+    // The moved directory is not substituted into persisted metadata, and
+    // the UI action path has no Pi prompt/send control to invoke.
+    let persisted_after: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(state_dir.join("projects.json")).expect("saved state remains readable"),
+    )
+    .expect("saved state remains valid JSON");
+    assert_eq!(persisted_after[0]["path"], saved_path);
+    assert!(
+        !after_select
+            .iter()
+            .any(|text| text == "Send" || text == "Prompt")
+    );
+    assert!(moved.is_dir());
+}
+
 /// Reads the project count and the selected project's name through the
 /// public view API (`RootView::projects` / `RootView::selected_project`).
 fn read_project_state(
