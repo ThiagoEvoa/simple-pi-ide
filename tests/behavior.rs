@@ -63,7 +63,7 @@
 //!   on every insert, not on quit; a full process kill/relaunch of the
 //!   shipped binary is not exercised by these tests.
 
-use gpui::{AppContext, TestAppContext, VisualTestContext};
+use gpui::{AppContext, EntityInputHandler, TestAppContext, VisualTestContext};
 use simple_pi_ide::app;
 
 mod support;
@@ -1037,6 +1037,113 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "clicking within the draft should move the caret and insert at that position: {inserted:?}"
     );
 
+    // Select with a rendered left-button drag, then query the selected range
+    // through the production EntityInputHandler API before editing. The query
+    // proves this gesture established a nonempty native text selection.
+    let drag_start = gpui::point(
+        composer.origin.x + gpui::px(42.),
+        composer.origin.y + gpui::px(24.),
+    );
+    let drag_end = gpui::point(
+        composer.origin.x + gpui::px(65.),
+        composer.origin.y + gpui::px(24.),
+    );
+    vctx.simulate_mouse_down(drag_start, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vctx.simulate_mouse_move(
+        drag_end,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::none(),
+    );
+    vctx.simulate_mouse_up(drag_end, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .expect("read dragged selection");
+    assert_eq!(
+        selected.range,
+        3..6,
+        "drag selects the expected Xen substring"
+    );
+    assert!(!selected.reversed);
+    // Reverse the pointer gesture: the ordered range stays the same, but
+    // native text services must see the active end at its start.
+    vctx.simulate_mouse_down(drag_end, gpui::MouseButton::Left, gpui::Modifiers::none());
+    vctx.simulate_mouse_move(
+        drag_start,
+        Some(gpui::MouseButton::Left),
+        gpui::Modifiers::none(),
+    );
+    vctx.simulate_mouse_up(drag_start, gpui::MouseButton::Left, gpui::Modifiers::none());
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(selected.range, 3..6);
+    assert!(selected.reversed);
+    cx.simulate_input(entity, "DR");
+    settle_for_a11y(cx, &mut vctx);
+    let replaced = read_a11y_texts(cx, entity);
+    assert!(
+        replaced.iter().any(|text| text == "unsDRt SPI-013 draft"),
+        "typing replaces the dragged selection: {replaced:?}"
+    );
+    let caret = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx)
+                .expect("composer caret is available")
+        })
+        .expect("read caret after replacement");
+    assert_eq!(
+        caret.range,
+        5..5,
+        "replacement leaves caret after inserted text"
+    );
+
+    // Native editor systems also set selection using this callback. Select a
+    // second nonempty range and read it back before exercising deletion.
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.set_selected_text_range(7..10, window, cx);
+            root.selected_text_range(false, window, cx)
+                .expect("composer selection is available")
+        })
+        .expect("set deletion range through GPUI input handler");
+    assert_eq!(selected.range, 7..10, "SPI substring is selected");
+    // Dispatch the actual editor key, not an empty replacement callback.
+    // GPUI forwards non-printing keys to application-owned editor bindings.
+    cx.simulate_keystrokes(entity, "backspace");
+    settle_for_a11y(cx, &mut vctx);
+    let deleted = read_a11y_texts(cx, entity);
+    assert!(
+        deleted.iter().any(|text| text == "unsDRt -013 draft"),
+        "Backspace removes the selected substring: {deleted:?}"
+    );
+    let caret = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx)
+                .expect("composer caret is available")
+        })
+        .expect("read caret after deletion");
+    assert_eq!(
+        caret.range,
+        7..7,
+        "deletion leaves caret at the removed range start"
+    );
+
+    cx.simulate_keystrokes(entity, "cmd-a");
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        selected.range,
+        0..17,
+        "leave a nonempty selection before switching contexts"
+    );
+
     // Select B by clicking its rendered project row. The original draft remains
     // listed under A while B receives its own empty workspace context.
     let row_b = vctx
@@ -1062,7 +1169,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "B does not display A's chat: {switched:?}"
     );
     assert!(
-        !switched.iter().any(|text| text == "unsXent SPI-013 draft"),
+        !switched.iter().any(|text| text == "unsDRt -013 draft"),
         "A's composer text must not move to B: {switched:?}"
     );
     assert!(
@@ -1087,9 +1194,20 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     settle_for_a11y(cx, &mut vctx);
     let returned = read_a11y_texts(cx, entity);
     assert!(
-        returned.iter().any(|text| text == "unsXent SPI-013 draft"),
+        returned.iter().any(|text| text == "unsDRt -013 draft"),
         "A's unsent content should remain in A after switching: {returned:?}"
     );
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        selected.range,
+        17..17,
+        "context switches reset selection to this draft's end"
+    );
+    assert!(!selected.reversed);
     assert!(
         returned.iter().any(|text| text == "New chat · not sent"),
         "the draft remains unsent: {returned:?}"
@@ -1100,6 +1218,172 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
             .any(|text| text.contains("SPI-013 scripted reply")),
         "opening and switching does not produce a Pi response"
     );
+}
+
+/// Native selection callbacks use UTF-16, while Rust stores UTF-8. Exercise
+/// that public editor contract in the real production window, not draft fields.
+#[gpui::test]
+async fn composer_native_ranges_replace_delete_and_collapse_to_utf16_carets(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    let entity = *window;
+    cx.simulate_input(entity, "A🙂éZ");
+    settle_for_a11y(cx, &mut vctx);
+
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.set_selected_text_range(1..4, window, cx);
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        selected.range,
+        1..4,
+        "select the emoji and accented character"
+    );
+    assert!(!selected.reversed);
+    // Multi-character typing arrives as successive replace(None, character)
+    // callbacks; only the first must consume the old nonempty selection.
+    cx.simulate_input(entity, "漢Q");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "A漢QZ", 3);
+
+    window
+        .update(cx, |root, window, cx| {
+            root.set_selected_text_range(1..3, window, cx);
+            assert_eq!(
+                root.selected_text_range(false, window, cx).unwrap().range,
+                1..3
+            );
+            root.replace_text_in_range(None, "", window, cx);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "AZ", 1);
+
+    // An explicit range supplied by native text services wins over selection.
+    window
+        .update(cx, |root, window, cx| {
+            root.set_selected_text_range(0..1, window, cx);
+            assert_eq!(
+                root.selected_text_range(false, window, cx).unwrap().range,
+                0..1
+            );
+            root.replace_text_in_range(Some(1..2), "🙂", window, cx);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "A🙂", 3);
+}
+
+/// The macOS backend sends non-printing keys back to GPUI keybindings. Prove
+/// selection exists before editing, and use actual keys for both delete modes.
+#[gpui::test]
+async fn composer_keyboard_selection_and_deletion_use_grapheme_boundaries(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    let entity = *window;
+    cx.simulate_input(entity, "a👩‍💻e\u{301}Z");
+    cx.simulate_keystrokes(entity, "left shift-left shift-left");
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        selected.range,
+        1..8,
+        "reverse selection spans two graphemes, seven UTF-16 units"
+    );
+    assert!(selected.reversed);
+    cx.simulate_input(entity, "🙂Q");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "a🙂QZ", 4);
+
+    cx.simulate_keystrokes(entity, "shift-left");
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(selected.range, 3..4);
+    cx.simulate_keystrokes(entity, "delete");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "a🙂Z", 3);
+    cx.simulate_keystrokes(entity, "backspace");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "aZ", 1);
+    cx.simulate_keystrokes(entity, "delete");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "a", 1);
+
+    cx.simulate_keystrokes(entity, "cmd-a");
+    let selected = window
+        .update(cx, |root, window, cx| {
+            root.selected_text_range(false, window, cx).unwrap()
+        })
+        .unwrap();
+    assert_eq!(
+        selected.range,
+        0..1,
+        "Select All is an application command, not simulated native magic"
+    );
+    cx.simulate_input(entity, "fresh");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "fresh", 5);
+    cx.simulate_keystrokes(entity, "cmd-a backspace backspace delete");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+}
+
+async fn open_fixture_composer(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+) -> (gpui::WindowHandle<app::RootView>, VisualTestContext) {
+    let task =
+        cx.update(|cx| app::open_main_window_with_state_dir(&fixture.root().join("state"), cx));
+    let window = task.await.expect("production window opens");
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(action.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    (window, vctx)
+}
+
+fn assert_composer_text_and_caret(
+    cx: &mut TestAppContext,
+    vctx: &mut VisualTestContext,
+    window: &gpui::WindowHandle<app::RootView>,
+    expected: &str,
+    cursor: usize,
+) {
+    settle_for_a11y(cx, vctx);
+    let visible = read_a11y_texts(cx, **window);
+    let displayed = if expected.is_empty() {
+        "Write a message…"
+    } else {
+        expected
+    };
+    assert!(
+        visible.iter().any(|text| text == displayed),
+        "expected {displayed:?}, observed {visible:?}"
+    );
+    window
+        .update(cx, |root, window, cx| {
+            assert_eq!(
+                root.text_for_range(0..usize::MAX, &mut None, window, cx)
+                    .as_deref(),
+                Some(expected)
+            );
+            let selection = root.selected_text_range(false, window, cx).unwrap();
+            assert_eq!(
+                selection.range,
+                cursor..cursor,
+                "post-edit caret for {expected:?}"
+            );
+            assert!(!selection.reversed);
+        })
+        .unwrap();
 }
 
 /// Reads the project count and the selected project's name through the

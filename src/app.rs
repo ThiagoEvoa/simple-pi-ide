@@ -58,6 +58,24 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
+
+// GPUI supplies text insertion, but editing/selection commands belong to the
+// application (see GPUI 0.3's input example). Restrict them to the composer.
+gpui::actions!(
+    composer,
+    [
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        SelectLeft,
+        SelectRight,
+        SelectAll
+    ]
+);
+struct ComposerKeyBindings;
+impl gpui::Global for ComposerKeyBindings {}
 
 /// Window title shown in the macOS titlebar.
 pub const WINDOW_TITLE: &str = "Simple Pi IDE";
@@ -254,7 +272,9 @@ pub struct RootView {
     selected_chat: Option<(PathBuf, u64)>,
     next_chat_id: u64,
     composer_focus: gpui::FocusHandle,
-    composer_cursor: usize,
+    composer_selection: std::ops::Range<usize>,
+    composer_selection_reversed: bool,
+    composer_selection_anchor: Option<usize>,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
@@ -279,7 +299,9 @@ impl RootView {
             selected_chat: None,
             next_chat_id: 0,
             composer_focus: cx.focus_handle(),
-            composer_cursor: 0,
+            composer_selection: 0..0,
+            composer_selection_reversed: false,
+            composer_selection_anchor: None,
             composer_layout: None,
         }
     }
@@ -318,7 +340,7 @@ impl RootView {
                 message: String::new(),
             });
         self.selected_chat = Some((path, id));
-        self.composer_cursor = 0;
+        self.reset_composer_selection();
         cx.notify();
     }
 
@@ -366,6 +388,7 @@ impl RootView {
         };
         self.projects.remove(index);
         self.selected_chat = None;
+        self.reset_composer_selection();
         self.selected = match self.selected {
             Some(selected) if selected == index => None,
             Some(selected) if selected > index => Some(selected - 1),
@@ -413,6 +436,7 @@ impl RootView {
             // the source of truth for this session either way.
             save_projects(&self.state_dir, &self.projects);
         }
+        self.reset_composer_selection();
         cx.notify();
     }
 
@@ -432,6 +456,90 @@ impl RootView {
             .iter_mut()
             .find(|chat| chat.id == *id)
             .map(|chat| &mut chat.message)
+    }
+
+    fn reset_composer_selection(&mut self) {
+        let end = self.active_message().map_or(0, str::len);
+        self.composer_selection = end..end;
+        self.composer_selection_reversed = false;
+        self.composer_selection_anchor = None;
+        self.composer_layout = None;
+    }
+
+    fn composer_cursor(&self) -> usize {
+        if self.composer_selection_reversed {
+            self.composer_selection.start
+        } else {
+            self.composer_selection.end
+        }
+    }
+
+    fn select_composer_to(
+        &mut self,
+        head: usize,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = if !extend {
+            head
+        } else if self.composer_selection_reversed {
+            self.composer_selection.end
+        } else {
+            self.composer_selection.start
+        };
+        self.composer_selection = anchor.min(head)..anchor.max(head);
+        self.composer_selection_reversed = head < anchor;
+        window.notify_text_selection_changed(&self.composer_focus);
+        cx.notify();
+    }
+
+    fn move_composer(
+        &mut self,
+        right: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        let cursor = self.composer_cursor();
+        let head = if !extend && !self.composer_selection.is_empty() {
+            if right {
+                self.composer_selection.end
+            } else {
+                self.composer_selection.start
+            }
+        } else if right {
+            message
+                .grapheme_indices(true)
+                .find_map(|(ix, _)| (ix > cursor).then_some(ix))
+                .unwrap_or(message.len())
+        } else {
+            message
+                .grapheme_indices(true)
+                .rev()
+                .find_map(|(ix, _)| (ix < cursor).then_some(ix))
+                .unwrap_or(0)
+        };
+        self.select_composer_to(head, extend, window, cx);
+    }
+
+    fn delete_composer(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_selection.is_empty() {
+            self.move_composer(forward, true, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn select_all_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.active_message() {
+            self.composer_selection = 0..message.len();
+            self.composer_selection_reversed = false;
+            window.notify_text_selection_changed(&self.composer_focus);
+            cx.notify();
+        }
     }
 
     fn workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -464,6 +572,22 @@ impl RootView {
         let focus = self.composer_focus.clone();
         if is_chat_open {
             let message = self.active_message().unwrap_or_default().to_owned();
+            let is_empty = message.is_empty();
+            let selection = self.composer_selection.clone();
+            let cursor = self.composer_cursor();
+            let text = gpui::StyledText::new(if is_empty {
+                "Write a message…".to_owned()
+            } else {
+                message
+            })
+            .with_highlights((!selection.is_empty()).then_some((
+                selection.clone(),
+                gpui::HighlightStyle {
+                    background_color: Some(rgb(0x365782).into()),
+                    ..Default::default()
+                },
+            )));
+            let text_layout = text.layout().clone();
             div()
                 .flex_1()
                 .flex()
@@ -501,16 +625,34 @@ impl RootView {
                         .text_sm()
                         .text_color(rgb(0xd7dade))
                         .track_focus(&focus)
+                        .key_context("ChatComposer")
+                        .on_action(cx.listener(|this, _: &Backspace, window, cx| {
+                            this.delete_composer(false, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Delete, window, cx| {
+                            this.delete_composer(true, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Left, window, cx| {
+                            this.move_composer(false, false, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Right, window, cx| {
+                            this.move_composer(true, false, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                            this.move_composer(false, true, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                            this.move_composer(true, true, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                            this.select_all_composer(window, cx)
+                        }))
                         .id("chat-composer")
                         .role(gpui::Role::MultilineTextInput)
                         .aria_label("Message composer")
                         .accessibility_id("chat.composer")
                         .cursor(gpui::CursorStyle::IBeam)
-                        .child(if message.is_empty() {
-                            text!("Write a message…")
-                        } else {
-                            text!(message)
-                        })
+                        .child(gpui::InteractiveText::new("composer-text", text))
                         .child(
                             canvas(
                                 move |bounds, window, cx| {
@@ -529,6 +671,19 @@ impl RootView {
                                         ElementInputHandler::new(bounds, view),
                                         cx,
                                     );
+                                    if focus.is_focused(window)
+                                        && selection.is_empty()
+                                        && let Some(position) =
+                                            text_layout.position_for_index(cursor)
+                                    {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                position,
+                                                size(px(1.), window.line_height()),
+                                            ),
+                                            rgb(0xd7dade),
+                                        ));
+                                    }
                                 },
                             )
                             .absolute()
@@ -547,8 +702,59 @@ impl RootView {
                                         window,
                                     )
                                 {
-                                    this.composer_cursor = byte_offset_for_utf16(message, index);
+                                    let head = byte_offset_for_utf16(message, index);
+                                    this.select_composer_to(
+                                        head,
+                                        event.modifiers.shift,
+                                        window,
+                                        cx,
+                                    );
+                                    this.composer_selection_anchor =
+                                        Some(if this.composer_selection_reversed {
+                                            this.composer_selection.end
+                                        } else {
+                                            this.composer_selection.start
+                                        });
                                 }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            |this, event: &gpui::MouseMoveEvent, window, cx| {
+                                if event.pressed_button != Some(gpui::MouseButton::Left) {
+                                    return;
+                                }
+                                let Some(message) = this.active_message() else {
+                                    return;
+                                };
+                                let Some(index) = composer_index_for_point(
+                                    message,
+                                    this.composer_layout.as_ref(),
+                                    event.position,
+                                    window,
+                                ) else {
+                                    return;
+                                };
+                                let head = byte_offset_for_utf16(message, index);
+                                let Some(anchor) = this.composer_selection_anchor else {
+                                    return;
+                                };
+                                this.composer_selection = anchor.min(head)..anchor.max(head);
+                                this.composer_selection_reversed = head < anchor;
+                                let focus = this.composer_focus.clone();
+                                window.notify_text_selection_changed(&focus);
+                                cx.notify();
+                            },
+                        ))
+                        .on_mouse_up_out(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.composer_selection_anchor = None;
+                            }),
+                        )
+                        .on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.composer_selection_anchor = None;
                             }),
                         ),
                 )
@@ -629,14 +835,13 @@ impl RootView {
                                         .get(&selected_path)
                                         .and_then(|chats| chats.last())
                                         .map(|chat| (selected_path, chat.id));
-                                    this.composer_cursor =
-                                        this.active_message().map_or(0, str::len);
+                                    this.reset_composer_selection();
                                 } else {
                                     // A missing entry is inspectable but never
                                     // becomes an active project/chat context.
                                     this.selected = None;
                                     this.selected_chat = None;
-                                    this.composer_cursor = 0;
+                                    this.reset_composer_selection();
                                 }
                                 cx.notify();
                             })),
@@ -836,10 +1041,11 @@ impl EntityInputHandler for RootView {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         let message = self.active_message()?;
-        let cursor = utf16_offset_for_byte(message, self.composer_cursor);
+        let start = utf16_offset_for_byte(message, self.composer_selection.start);
+        let end = utf16_offset_for_byte(message, self.composer_selection.end);
         Some(UTF16Selection {
-            range: cursor..cursor,
-            reversed: false,
+            range: start..end,
+            reversed: self.composer_selection_reversed,
         })
     }
 
@@ -860,7 +1066,7 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let cursor = self.composer_cursor;
+        let selection = self.composer_selection.clone();
         let Some(message) = self.active_message_mut() else {
             return;
         };
@@ -869,7 +1075,9 @@ impl EntityInputHandler for RootView {
                 byte_offset_for_utf16(message, range.start)
                     ..byte_offset_for_utf16(message, range.end)
             })
-            .unwrap_or(cursor..cursor);
+            // Ordinary insertion/paste replaces the current selection, including
+            // a collapsed caret; an explicit UTF-16 replacement range wins.
+            .unwrap_or(selection);
         if replace.start > replace.end
             || replace.end > message.len()
             || !message.is_char_boundary(replace.start)
@@ -878,7 +1086,10 @@ impl EntityInputHandler for RootView {
             return;
         }
         message.replace_range(replace.clone(), replacement);
-        self.composer_cursor = replace.start + replacement.len();
+        let cursor = replace.start + replacement.len();
+        self.composer_selection = cursor..cursor;
+        self.composer_selection_reversed = false;
+        self.composer_selection_anchor = None;
         let focus = self.composer_focus.clone();
         window.notify_text_input_changed(&focus);
         cx.notify();
@@ -922,7 +1133,11 @@ impl EntityInputHandler for RootView {
         cx: &mut Context<Self>,
     ) {
         if let Some(message) = self.active_message() {
-            self.composer_cursor = byte_offset_for_utf16(message, range.end);
+            let start = byte_offset_for_utf16(message, range.start);
+            let end = byte_offset_for_utf16(message, range.end);
+            self.composer_selection = start.min(end)..start.max(end);
+            self.composer_selection_reversed = start > end;
+            self.composer_selection_anchor = None;
             let focus = self.composer_focus.clone();
             window.notify_text_selection_changed(&focus);
             cx.notify();
@@ -959,6 +1174,18 @@ pub fn open_main_window_with_state_dir(
     state_dir: &Path,
     cx: &mut App,
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
+    if !cx.has_global::<ComposerKeyBindings>() {
+        cx.bind_keys([
+            gpui::KeyBinding::new("backspace", Backspace, Some("ChatComposer")),
+            gpui::KeyBinding::new("delete", Delete, Some("ChatComposer")),
+            gpui::KeyBinding::new("left", Left, Some("ChatComposer")),
+            gpui::KeyBinding::new("right", Right, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-left", SelectLeft, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-right", SelectRight, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-a", SelectAll, Some("ChatComposer")),
+        ]);
+        cx.set_global(ComposerKeyBindings);
+    }
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
     let state_dir = state_dir.to_path_buf();
     cx.open_window(
