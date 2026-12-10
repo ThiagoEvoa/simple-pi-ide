@@ -380,6 +380,7 @@ impl RootView {
                             .text_color(rgb(0x9ca0a8))
                             .child(text!("Remove Project"))
                             .id(format!("remove-project-{ix}"))
+                            .debug_selector(|| "remove-project-control".to_string())
                             .on_click(cx.listener(move |this, _, _window, cx| {
                                 this.remove_project(&path, cx);
                             })),

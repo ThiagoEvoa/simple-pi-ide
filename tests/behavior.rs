@@ -476,13 +476,17 @@ async fn removing_project_preserves_files_and_worktree_across_restart_and_allows
     assert!(texts.iter().any(|text| text == project_name));
     assert!(texts.iter().any(|text| text == "Remove Project"));
 
-    // Invoke the same view action wired to the visible Remove Project control.
-    let canonical_project = std::fs::canonicalize(&project_dir).expect("canonical project path");
-    window
-        .update(cx, |root, _window, cx| {
-            root.remove_project(&canonical_project, cx)
-        })
-        .expect("remove action should be callable");
+    // Click the rendered Remove Project control at its actual layout bounds.
+    // This exercises GPUI hit-testing and the production on_click wiring,
+    // rather than calling a view helper directly.
+    let remove_bounds = vctx
+        .debug_bounds("remove-project-control")
+        .expect("rendered Remove Project control should have debug bounds");
+    let click_position = gpui::point(
+        remove_bounds.origin.x + remove_bounds.size.width / 2.,
+        remove_bounds.origin.y + remove_bounds.size.height / 2.,
+    );
+    vctx.simulate_click(click_position, gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     assert!(
         !read_a11y_texts(cx, window_entity)
