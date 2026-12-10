@@ -72,6 +72,10 @@ pub const DOCUMENTED_RPC_RECORDS: &[&str] = &[
     "extension_error",
     // RPC wire-protocol record (command responses), not a session event.
     "response",
+    // Extension UI subprotocol record (docs/rpc-extension-ui.md): emitted on
+    // stdout by extensions (e.g. the built-in MCP extension). A separate
+    // subprotocol, not an AgentSessionEvent session event.
+    "extension_ui_request",
 ];
 
 /// Nested `assistantMessageEvent` types documented inside `message_update`
@@ -703,22 +707,30 @@ pub fn run_events_scenario(
     let only_rpc: Vec<String> = rpc_labels.difference(&cli_labels).cloned().collect();
     let only_cli: Vec<String> = cli_labels.difference(&rpc_labels).cloned().collect();
     report.notes.push(format!(
-        "labels only in RPC: {only_rpc:?}; labels only in CLI: {only_cli:?}"
+        "labels only in RPC: {only_rpc:?}; labels only in CLI: {only_cli:?} \
+         (response and extension_ui_request records belong to RPC-only wire \
+         subprotocols; the CLI emits a `session` header record that the \
+         --no-session RPC stream did not)"
     ));
-    let parity = rpc_labels
+    // Honest parity: every RPC session-event label (excluding the RPC-only
+    // wire/subprotocol records) must also be observed in the CLI stream.
+    let rpc_session_labels: Vec<String> = rpc_labels
         .iter()
         .filter(|label| !label.starts_with("response"))
-        .all(|label| cli_labels.contains(label) || label.starts_with("message_update/"))
-        || cli_labels
-            .iter()
-            .any(|label| label.starts_with("message_update/"));
+        .filter(|label| !label.starts_with("extension_ui"))
+        .cloned()
+        .collect();
+    let missing_in_cli: Vec<String> = rpc_session_labels
+        .iter()
+        .filter(|label| !cli_labels.contains(label.as_str()))
+        .cloned()
+        .collect();
     report.check(
         "CLI exposes the same session-event coverage as the RPC stream",
-        parity || report.environment_blocked,
+        missing_in_cli.is_empty() || report.environment_blocked,
         format!(
-            "RPC session labels: {:?}; CLI labels: {:?} (response records are \
-             RPC-only wire protocol, not session events)",
-            rpc_labels, cli_labels
+            "RPC session labels not seen in CLI: {missing_in_cli:?} \
+             (RPC session labels: {rpc_session_labels:?})"
         ),
     );
 
