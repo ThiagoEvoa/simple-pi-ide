@@ -1,5 +1,5 @@
-//! Production app shell (SPI-008, SPI-009): the root view and the window
-//! open path.
+//! Production app shell (SPI-008, SPI-009, SPI-010): the root view and the
+//! window open path.
 //!
 //! This module owns the same user-facing action path the `simple-pi-ide`
 //! binary launches: opening the single IDE window with its project sidebar
@@ -15,8 +15,29 @@
 //! chosen directory's basename as a sidebar entry, inserts nothing when the
 //! picker is cancelled, and selects the existing project when the same
 //! directory is picked again instead of creating an indistinguishable
-//! duplicate. The project list is in-memory view state; persisting and
-//! restoring it across restarts is SPI-010.
+//! duplicate.
+//!
+//! SPI-010 persists the project list in app-local state and restores it on
+//! launch:
+//!
+//! - The app-local state directory follows the macOS convention
+//!   `~/Library/Application Support/simple-pi-ide/` (the app has no bundle
+//!   identifier yet, so the product name is the directory name). The project
+//!   list is stored as `projects.json`, a JSON array of
+//!   `{ "path", "name" }` objects in sidebar order.
+//! - The list is rewritten to that file every time a project is inserted,
+//!   so quitting never loses entries and no save-on-quit step is needed.
+//!   The rewrite is atomic (a temporary file in the same directory is
+//!   renamed over the state file), so an interrupted write cannot leave a
+//!   truncated state file behind.
+//! - On launch the restored list is shown with **nothing selected**: the
+//!   selection is runtime state, and launching must never reopen a selected
+//!   chat (spec P1.3). A missing state file starts an empty list; a
+//!   malformed state file, or an entry whose `path` or `name` is missing or
+//!   not a string, is ignored, and every such failure is reported on stderr.
+//! - [`open_main_window_with_state_dir`] exposes the state directory as a
+//!   parameter so the behavior tests inject a disposable directory and
+//!   never read or write the real app state.
 //!
 //! The sidebar/workspace text uses the [`text!`] macro rather than a bare
 //! string child. gpui only emits an accessibility node for an element that
@@ -37,11 +58,155 @@ use std::path::{Path, PathBuf};
 /// Window title shown in the macOS titlebar.
 pub const WINDOW_TITLE: &str = "Simple Pi IDE";
 
+/// The app-local state file name inside the state directory (SPI-010).
+const STATE_FILE_NAME: &str = "projects.json";
+
+/// The app-local state directory (SPI-010).
+///
+/// Follows the macOS application-support convention
+/// (`~/Library/Application Support/<product>/`). The app is not bundled and
+/// has no bundle identifier yet, so the product name is the directory name.
+/// When the home directory cannot be determined, state falls back to a
+/// subdirectory of the system temp directory so the app keeps working.
+fn app_state_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(|home| {
+            PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("simple-pi-ide")
+        })
+        .unwrap_or_else(|| std::env::temp_dir().join("simple-pi-ide"))
+}
+
+/// The path of the persisted project list inside `state_dir`.
+fn state_file_path(state_dir: &Path) -> PathBuf {
+    state_dir.join(STATE_FILE_NAME)
+}
+
+/// Loads the persisted project list from `state_dir` (SPI-010).
+///
+/// Returns an empty list when the state file is missing (a fresh install)
+/// or cannot be read/parsed; read and parse failures are reported on stderr
+/// so the app still launches. Entries whose `path` or `name` is missing or
+/// not a string are dropped individually, each drop reported on stderr
+/// (review finding R1-F3: the drop must not be silent, matching the
+/// documented stderr reporting). Missing-directory handling for restored
+/// projects is a later card (SPI-012), so entries are restored as stored.
+fn load_projects(state_dir: &Path) -> Vec<Project> {
+    let state_file = state_file_path(state_dir);
+    let text = match std::fs::read_to_string(&state_file) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
+        Err(error) => {
+            eprintln!("simple-pi-ide: could not read {state_file:?}: {error}");
+            return Vec::new();
+        }
+    };
+    let value: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(value) => value,
+        Err(error) => {
+            eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: {error}");
+            return Vec::new();
+        }
+    };
+    let Some(items) = value.as_array() else {
+        eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: expected a JSON array");
+        return Vec::new();
+    };
+    let mut projects = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let path = match item.get("path").and_then(|value| value.as_str()) {
+            Some(path) => path,
+            None => {
+                eprintln!(
+                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
+                     missing or non-string \"path\""
+                );
+                continue;
+            }
+        };
+        let name = match item.get("name").and_then(|value| value.as_str()) {
+            Some(name) => name,
+            None => {
+                eprintln!(
+                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
+                     missing or non-string \"name\""
+                );
+                continue;
+            }
+        };
+        projects.push(Project {
+            path: PathBuf::from(path),
+            name: name.into(),
+        });
+    }
+    projects
+}
+
+/// Rewrites the persisted project list in `state_dir` (SPI-010).
+///
+/// Called after every insert so the on-disk list always matches the sidebar
+/// and quitting cannot lose entries. The state directory is created when
+/// missing. The state file is replaced **atomically** (review finding
+/// R1-F1): the new content is written to a uniquely named temporary file in
+/// the same directory and then renamed over the state file, so an
+/// interrupted write can never leave a truncated state file behind — either
+/// the previous file or the complete new file survives. Failures are
+/// reported on stderr; the in-memory list stays the source of truth for the
+/// running session.
+///
+/// Paths are stored as UTF-8 strings (the folder picker returns UTF-8
+/// paths); a path that is not valid UTF-8 would round-trip lossily.
+///
+/// Concurrency is deliberately not guarded here (review finding R1-F2):
+/// two simultaneously running app instances each hold their own in-memory
+/// list and rewrite the whole file on insert, so the last write wins and
+/// the other instance's additions are dropped from the persisted list.
+/// Whether the product should run as a single instance, lock the state
+/// file, or merge additions is behavior this card does not specify, so the
+/// decision is deferred to a later card rather than guessed here.
+fn save_projects(state_dir: &Path, projects: &[Project]) {
+    let items: Vec<serde_json::Value> = projects
+        .iter()
+        .map(|project| {
+            serde_json::json!({
+                "path": project.path.display().to_string(),
+                "name": project.name.to_string(),
+            })
+        })
+        .collect();
+    let text = match serde_json::to_string_pretty(&serde_json::Value::Array(items)) {
+        Ok(text) => text,
+        Err(error) => {
+            eprintln!("simple-pi-ide: could not serialize the project list: {error}");
+            return;
+        }
+    };
+    let path = state_file_path(state_dir);
+    if let Err(error) = std::fs::create_dir_all(state_dir) {
+        eprintln!("simple-pi-ide: could not create the state directory: {error}");
+        return;
+    }
+    // Write to a temporary file in the same directory (so the rename stays
+    // on one filesystem), then rename it over the state file: `rename`
+    // replaces the target atomically. The name is unique per process and
+    // saves within one process are sequential, so no other writer can
+    // collide with it; a leftover temporary file from an earlier interrupted
+    // run is simply overwritten.
+    let temporary = state_dir.join(format!("{}.tmp-{}", STATE_FILE_NAME, std::process::id()));
+    let result =
+        std::fs::write(&temporary, &text).and_then(|()| std::fs::rename(&temporary, &path));
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        eprintln!("simple-pi-ide: could not write {path:?}: {error}");
+    }
+}
+
 /// A project added through the system folder picker (SPI-009).
 ///
-/// The project list is in-memory view state: persisting and restoring it
-/// across restarts is SPI-010, so this card only holds the chosen directory
-/// and its display name.
+/// The list is persisted in app-local state and restored on launch
+/// (SPI-010); each entry holds the chosen directory and its display name.
 pub struct Project {
     /// Canonicalized absolute path of the chosen directory.
     path: PathBuf,
@@ -64,14 +229,28 @@ impl Project {
 /// Root view of the single IDE window: the project sidebar on the left and
 /// an empty chat workspace on the right.
 ///
-/// The project list and the selection are in-memory view state (SPI-009).
-#[derive(Default)]
+/// The project list is persisted in the app-local state directory
+/// (`state_dir`) and restored on launch (SPI-010). The selection is runtime
+/// state: a restored list is shown with nothing selected, and launching
+/// never reopens a selected chat.
 pub struct RootView {
     projects: Vec<Project>,
     selected: Option<usize>,
+    state_dir: PathBuf,
 }
 
 impl RootView {
+    /// A root view whose project list is loaded from `state_dir`.
+    ///
+    /// The restored list is shown with nothing selected (SPI-010).
+    fn new(state_dir: PathBuf) -> Self {
+        let projects = load_projects(&state_dir);
+        Self {
+            projects,
+            selected: None,
+            state_dir,
+        }
+    }
     /// The projects added through the folder picker, in the order they were
     /// added.
     pub fn projects(&self) -> &[Project] {
@@ -138,6 +317,10 @@ impl RootView {
                 name: name.into(),
             });
             self.selected = Some(self.projects.len() - 1);
+            // SPI-010: persist the updated list so the next launch restores
+            // it. The write is a small local file; the in-memory list stays
+            // the source of truth for this session either way.
+            save_projects(&self.state_dir, &self.projects);
         }
         cx.notify();
     }
@@ -236,11 +419,26 @@ impl Render for RootView {
 
 /// Opens the single IDE window through the production path.
 ///
-/// Returns the gpui task that resolves to the window handle; the binary
-/// detaches it and logs errors, exactly as the inline launch code did
-/// before this module existed.
+/// The project list is restored from the app-local state directory
+/// ([`app_state_dir`]) with nothing selected (SPI-010). Returns the gpui
+/// task that resolves to the window handle; the binary detaches it and logs
+/// errors, exactly as the inline launch code did before this module existed.
 pub fn open_main_window(cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
+    open_main_window_with_state_dir(&app_state_dir(), cx)
+}
+
+/// Opens the single IDE window with the project list stored in (and
+/// restored from) `state_dir`.
+///
+/// This is the same window-open path the production binary uses; the state
+/// directory is a parameter so the behavior tests can inject a disposable
+/// directory instead of the real app-local state (SPI-010).
+pub fn open_main_window_with_state_dir(
+    state_dir: &Path,
+    cx: &mut App,
+) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+    let state_dir = state_dir.to_path_buf();
     cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -250,6 +448,6 @@ pub fn open_main_window(cx: &mut App) -> gpui::Task<gpui::Result<gpui::WindowHan
             }),
             ..Default::default()
         },
-        |_, cx| cx.new(|_| RootView::default()),
+        move |_, cx| cx.new(move |_| RootView::new(state_dir)),
     )
 }
