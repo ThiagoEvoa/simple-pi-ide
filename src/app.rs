@@ -52,16 +52,41 @@
 //! row keeps its own accessibility node.
 
 use gpui::{
-    App, Bounds, Context, ElementId, PathPromptOptions, Render, SharedString, TitlebarOptions,
-    Window, WindowBounds, WindowOptions, div, prelude::*, px, rgb, size, text,
+    App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
+    Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
+    WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, text,
 };
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use unicode_segmentation::UnicodeSegmentation;
+
+// GPUI supplies text insertion, but editing/selection commands belong to the
+// application (see GPUI 0.3's input example). Restrict them to the composer.
+gpui::actions!(
+    composer,
+    [
+        Backspace,
+        Delete,
+        Left,
+        Right,
+        SelectLeft,
+        SelectRight,
+        SelectAll
+    ]
+);
+struct ComposerKeyBindings;
+impl gpui::Global for ComposerKeyBindings {}
 
 /// Window title shown in the macOS titlebar.
 pub const WINDOW_TITLE: &str = "Simple Pi IDE";
 
 /// The app-local state file name inside the state directory (SPI-010).
 const STATE_FILE_NAME: &str = "projects.json";
+
+// Current dark-shell palette. GPUI itself supplies no application theme;
+// required labels must not fall back to its default black foreground.
+const TEXT_PRIMARY: u32 = 0xd7dade;
+const TEXT_SECONDARY: u32 = 0x9ca0a8;
 
 /// The app-local state directory (SPI-010).
 ///
@@ -248,18 +273,46 @@ pub struct RootView {
     projects: Vec<Project>,
     selected: Option<usize>,
     state_dir: PathBuf,
+    unsent_chats: HashMap<PathBuf, Vec<UnsentChat>>,
+    selected_chat: Option<(PathBuf, u64)>,
+    // Runtime-only navigation memory; drafts never move between projects.
+    last_selected_chat: HashMap<PathBuf, u64>,
+    next_chat_id: u64,
+    composer_focus: gpui::FocusHandle,
+    composer_selection: std::ops::Range<usize>,
+    composer_selection_reversed: bool,
+    composer_marked_range: Option<std::ops::Range<usize>>,
+    composer_selection_anchor: Option<usize>,
+    composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
+}
+
+/// A new chat remains an in-memory draft until a later feature defines
+/// persistence and sending. Its project path is the owning context.
+struct UnsentChat {
+    id: u64,
+    message: String,
 }
 
 impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
-    fn new(state_dir: PathBuf) -> Self {
+    fn new(state_dir: PathBuf, cx: &mut Context<Self>) -> Self {
         let projects = load_projects(&state_dir);
         Self {
             projects,
             selected: None,
             state_dir,
+            unsent_chats: HashMap::new(),
+            selected_chat: None,
+            last_selected_chat: HashMap::new(),
+            next_chat_id: 0,
+            composer_focus: cx.focus_handle(),
+            composer_selection: 0..0,
+            composer_selection_reversed: false,
+            composer_marked_range: None,
+            composer_selection_anchor: None,
+            composer_layout: None,
         }
     }
     /// The projects added through the folder picker, in the order they were
@@ -271,6 +324,35 @@ impl RootView {
     /// The currently selected project, or `None` when nothing is selected.
     pub fn selected_project(&self) -> Option<&Project> {
         self.selected.and_then(|ix| self.projects.get(ix))
+    }
+
+    /// Opens a fresh unsent chat in the selected available project.
+    ///
+    /// Drafts are intentionally in-memory only: this card adds the project
+    /// context and editable composer, but does not define persistence or
+    /// execute Pi. Selecting another project clears the active chat view while
+    /// keeping this draft attached to its original project.
+    pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        let Some(project) = self.selected_project() else {
+            return;
+        };
+        if !project.is_available() {
+            return;
+        }
+        let path = project.path.clone();
+        let id = self.next_chat_id;
+        self.next_chat_id += 1;
+        self.unsent_chats
+            .entry(path.clone())
+            .or_default()
+            .push(UnsentChat {
+                id,
+                message: String::new(),
+            });
+        self.last_selected_chat.insert(path.clone(), id);
+        self.selected_chat = Some((path, id));
+        self.reset_composer_selection();
+        cx.notify();
     }
 
     /// Invokes the system folder picker for one existing directory.
@@ -316,6 +398,16 @@ impl RootView {
             return;
         };
         self.projects.remove(index);
+        // Removing B is not a switch away from A. Only the owning context's
+        // removal ends the active editor; preserve A's selection/preedit too.
+        if self
+            .selected_chat
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == path)
+        {
+            self.selected_chat = None;
+            self.reset_composer_selection();
+        }
         self.selected = match self.selected {
             Some(selected) if selected == index => None,
             Some(selected) if selected > index => Some(selected - 1),
@@ -339,9 +431,10 @@ impl RootView {
             .iter()
             .position(|project| project.path == path)
         {
-            // Already in the list: select the existing project instead of
-            // creating an indistinguishable duplicate.
-            self.selected = Some(ix);
+            // Reuse the same navigation path as the project header so
+            // re-picking A restores its selected chat, not its newest chat.
+            self.select_project(ix, cx);
+            return;
         } else {
             let name = path
                 .file_name()
@@ -352,12 +445,435 @@ impl RootView {
                 name: name.into(),
             });
             self.selected = Some(self.projects.len() - 1);
+            self.selected_chat = None;
             // SPI-010: persist the updated list so the next launch restores
             // it. The write is a small local file; the in-memory list stays
             // the source of truth for this session either way.
             save_projects(&self.state_dir, &self.projects);
         }
+        self.reset_composer_selection();
         cx.notify();
+    }
+
+    /// Restore the project's last selected draft, without creating or running
+    /// a chat. Like the sidebar header, unavailable entries are inspectable
+    /// but cannot become an active context.
+    fn select_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(project) = self.projects.get(ix)
+            && project.is_available()
+        {
+            self.selected = Some(ix);
+            let path = project.path.clone();
+            self.selected_chat = self.last_selected_chat.get(&path).map(|id| (path, *id));
+        } else {
+            self.selected = None;
+            self.selected_chat = None;
+        }
+        self.reset_composer_selection();
+        cx.notify();
+    }
+
+    /// Select only a draft actually owned by an available sidebar project.
+    /// A row under another project switches both contexts together. Clicking
+    /// the already active row does not destroy its selection or preedit.
+    fn select_chat(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self
+            .projects
+            .iter()
+            .position(|project| project.path == path && project.is_available())
+        else {
+            return false;
+        };
+        if !self
+            .unsent_chats
+            .get(path)
+            .is_some_and(|chats| chats.iter().any(|chat| chat.id == id))
+        {
+            return false;
+        }
+        let selected_chat = (path.to_path_buf(), id);
+        if self.selected_chat.as_ref() != Some(&selected_chat) {
+            self.selected_chat = Some(selected_chat);
+            self.reset_composer_selection();
+        }
+        self.selected = Some(ix);
+        self.last_selected_chat.insert(path.to_path_buf(), id);
+        cx.notify();
+        true
+    }
+
+    fn active_message(&self) -> Option<&str> {
+        let (path, id) = self.selected_chat.as_ref()?;
+        self.unsent_chats
+            .get(path)?
+            .iter()
+            .find(|chat| chat.id == *id)
+            .map(|chat| chat.message.as_str())
+    }
+
+    fn active_message_mut(&mut self) -> Option<&mut String> {
+        let (path, id) = self.selected_chat.as_ref()?;
+        self.unsent_chats
+            .get_mut(path)?
+            .iter_mut()
+            .find(|chat| chat.id == *id)
+            .map(|chat| &mut chat.message)
+    }
+
+    fn reset_composer_selection(&mut self) {
+        let end = self.active_message().map_or(0, str::len);
+        self.composer_selection = end..end;
+        self.composer_selection_reversed = false;
+        self.composer_selection_anchor = None;
+        self.composer_marked_range = None;
+        self.composer_layout = None;
+    }
+
+    // Native replacement ranges are UTF-16; editor state is byte-based.
+    // setMarkedText updates and insertText commits both replace the active
+    // preedit unless text services supply an explicit replacement range.
+    fn replace_composer_text(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+    ) -> Option<std::ops::Range<usize>> {
+        let fallback = self
+            .composer_marked_range
+            .clone()
+            .unwrap_or_else(|| self.composer_selection.clone());
+        let message = self.active_message_mut()?;
+        let replace = range
+            .map(|range| {
+                byte_offset_for_utf16(message, range.start)
+                    ..byte_offset_for_utf16(message, range.end)
+            })
+            .unwrap_or(fallback);
+        if replace.start > replace.end
+            || replace.end > message.len()
+            || !message.is_char_boundary(replace.start)
+            || !message.is_char_boundary(replace.end)
+        {
+            return None;
+        }
+        message.replace_range(replace.clone(), replacement);
+        Some(replace.start..replace.start + replacement.len())
+    }
+
+    fn composer_cursor(&self) -> usize {
+        if self.composer_selection_reversed {
+            self.composer_selection.start
+        } else {
+            self.composer_selection.end
+        }
+    }
+
+    fn select_composer_to(
+        &mut self,
+        head: usize,
+        extend: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        let anchor = if !extend {
+            head
+        } else if self.composer_selection_reversed {
+            self.composer_selection.end
+        } else {
+            self.composer_selection.start
+        };
+        self.composer_selection = anchor.min(head)..anchor.max(head);
+        self.composer_selection_reversed = head < anchor;
+        window.notify_text_selection_changed(&self.composer_focus);
+        cx.notify();
+    }
+
+    fn move_composer(
+        &mut self,
+        right: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        let cursor = self.composer_cursor();
+        let head = if !extend && !self.composer_selection.is_empty() {
+            if right {
+                self.composer_selection.end
+            } else {
+                self.composer_selection.start
+            }
+        } else if right {
+            message
+                .grapheme_indices(true)
+                .find_map(|(ix, _)| (ix > cursor).then_some(ix))
+                .unwrap_or(message.len())
+        } else {
+            message
+                .grapheme_indices(true)
+                .rev()
+                .find_map(|(ix, _)| (ix < cursor).then_some(ix))
+                .unwrap_or(0)
+        };
+        self.select_composer_to(head, extend, window, cx);
+    }
+
+    fn delete_composer(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.composer_selection.is_empty() {
+            self.move_composer(forward, true, window, cx);
+        }
+        self.replace_text_in_range(None, "", window, cx);
+    }
+
+    fn select_all_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(message) = self.active_message() {
+            self.composer_selection = 0..message.len();
+            self.composer_selection_reversed = false;
+            window.notify_text_selection_changed(&self.composer_focus);
+            cx.notify();
+        }
+    }
+
+    fn workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let Some(project) = self.selected_project() else {
+            return div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!("No chat selected")),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x6b7078))
+                        .child(text!("Open a project to start a chat")),
+                );
+        };
+        let project_name = project.name.clone();
+        let project_path = project.path.display().to_string();
+        let is_chat_open = self.active_message().is_some();
+        let view = cx.entity();
+        let layout_view = view.clone();
+        let focus = self.composer_focus.clone();
+        if is_chat_open {
+            let message = self.active_message().unwrap_or_default().to_owned();
+            let is_empty = message.is_empty();
+            let selection = self.composer_selection.clone();
+            let cursor = self.composer_cursor();
+            let text = gpui::StyledText::new(if is_empty {
+                "Write a message…".to_owned()
+            } else {
+                message
+            })
+            .with_highlights((!selection.is_empty()).then_some((
+                selection.clone(),
+                gpui::HighlightStyle {
+                    background_color: Some(rgb(0x365782).into()),
+                    ..Default::default()
+                },
+            )));
+            let text_layout = text.layout().clone();
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .gap_3()
+                .p_4()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .child(text!(format!("{} · Unsent chat", project_name))),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!(format!("Working context: {project_path}")))
+                        .debug_selector(|| "working-context".to_string()),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!("New chat · not sent")),
+                )
+                .child(
+                    div()
+                        .relative()
+                        .w_full()
+                        .min_h(px(100.0))
+                        .p_3()
+                        .bg(rgb(0x24252a))
+                        .border_1()
+                        .border_color(rgb(0x44464d))
+                        .focus(|style| style.border_color(rgb(0x4f8cff)))
+                        .text_sm()
+                        .text_color(rgb(TEXT_PRIMARY))
+                        .track_focus(&focus)
+                        .key_context("ChatComposer")
+                        .on_action(cx.listener(|this, _: &Backspace, window, cx| {
+                            this.delete_composer(false, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Delete, window, cx| {
+                            this.delete_composer(true, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Left, window, cx| {
+                            this.move_composer(false, false, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &Right, window, cx| {
+                            this.move_composer(true, false, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
+                            this.move_composer(false, true, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
+                            this.move_composer(true, true, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
+                            this.select_all_composer(window, cx)
+                        }))
+                        .id("chat-composer")
+                        .role(gpui::Role::MultilineTextInput)
+                        .aria_label("Message composer")
+                        .accessibility_id("chat.composer")
+                        .cursor(gpui::CursorStyle::IBeam)
+                        .child(gpui::InteractiveText::new("composer-text", text))
+                        .child(
+                            canvas(
+                                move |bounds, window, cx| {
+                                    let style = window.text_style();
+                                    let font_size = style.font_size.to_pixels(window.rem_size());
+                                    let line_height =
+                                        style.line_height_in_pixels(window.rem_size());
+                                    layout_view.update(cx, |this, _| {
+                                        this.composer_layout =
+                                            Some((bounds, style.font(), font_size, line_height));
+                                    });
+                                },
+                                move |bounds, _, window, cx| {
+                                    window.handle_input(
+                                        &focus,
+                                        ElementInputHandler::new(bounds, view),
+                                        cx,
+                                    );
+                                    if focus.is_focused(window)
+                                        && selection.is_empty()
+                                        && let Some(position) =
+                                            text_layout.position_for_index(cursor)
+                                    {
+                                        window.paint_quad(gpui::fill(
+                                            Bounds::new(
+                                                position,
+                                                size(px(1.), window.line_height()),
+                                            ),
+                                            rgb(TEXT_PRIMARY),
+                                        ));
+                                    }
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        )
+                        .debug_selector(|| "chat-composer".to_string())
+                        .on_mouse_down(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, event: &gpui::MouseDownEvent, window, cx| {
+                                window.focus(&this.composer_focus, cx);
+                                if let Some(message) = this.active_message()
+                                    && let Some(index) = composer_index_for_point(
+                                        message,
+                                        this.composer_layout.as_ref(),
+                                        event.position,
+                                        window,
+                                    )
+                                {
+                                    let head = byte_offset_for_utf16(message, index);
+                                    this.select_composer_to(
+                                        head,
+                                        event.modifiers.shift,
+                                        window,
+                                        cx,
+                                    );
+                                    this.composer_selection_anchor =
+                                        Some(if this.composer_selection_reversed {
+                                            this.composer_selection.end
+                                        } else {
+                                            this.composer_selection.start
+                                        });
+                                }
+                            }),
+                        )
+                        .on_mouse_move(cx.listener(
+                            |this, event: &gpui::MouseMoveEvent, window, cx| {
+                                if event.pressed_button != Some(gpui::MouseButton::Left) {
+                                    return;
+                                }
+                                let Some(message) = this.active_message() else {
+                                    return;
+                                };
+                                let Some(index) = composer_index_for_point(
+                                    message,
+                                    this.composer_layout.as_ref(),
+                                    event.position,
+                                    window,
+                                ) else {
+                                    return;
+                                };
+                                let head = byte_offset_for_utf16(message, index);
+                                let Some(anchor) = this.composer_selection_anchor else {
+                                    return;
+                                };
+                                this.composer_selection = anchor.min(head)..anchor.max(head);
+                                this.composer_selection_reversed = head < anchor;
+                                let focus = this.composer_focus.clone();
+                                window.notify_text_selection_changed(&focus);
+                                cx.notify();
+                            },
+                        ))
+                        .on_mouse_up_out(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.composer_selection_anchor = None;
+                            }),
+                        )
+                        .on_mouse_up(
+                            gpui::MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.composer_selection_anchor = None;
+                            }),
+                        ),
+                )
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap_2()
+                .child(
+                    div()
+                        .text_lg()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!("No chat selected")),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0x6b7078))
+                        .child(text!(format!("Open a chat in {project_name}"))),
+                )
+        }
     }
 
     /// Sidebar entries for the added projects. The selected entry is
@@ -372,12 +888,15 @@ impl RootView {
             .map(|(ix, project)| {
                 let path = project.path.clone();
                 let mut entry = div()
+                    .w_full()
                     .px_2()
                     .py_1()
                     .rounded_sm()
                     .flex()
-                    .items_center()
-                    .justify_between();
+                    .flex_col()
+                    .flex_none()
+                    .items_start()
+                    .gap_1();
                 if self.selected == Some(ix) {
                     entry = entry.bg(rgb(0x33343a));
                 }
@@ -386,37 +905,99 @@ impl RootView {
                 entry
                     .child(
                         div()
-                            .w(px(150.0))
+                            .w_full()
+                            .text_color(rgb(TEXT_PRIMARY))
                             .cursor_pointer()
                             .flex()
                             .flex_col()
+                            .flex_none()
                             .child(
                                 text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)),
                             )
-                            .child(text!(saved_path))
+                            .child(
+                                div()
+                                    .child(text!(saved_path))
+                                    .debug_selector(move || format!("project-path-{ix}")),
+                            )
                             .when(!available, |entry| {
-                                entry.child(text!("Project unavailable"))
+                                entry.child(
+                                    div().child(text!("Project unavailable")).debug_selector(
+                                        move || format!("project-unavailable-{ix}"),
+                                    ),
+                                )
                             })
                             .id(format!("project-entry-{ix}"))
-                            .debug_selector(|| "project-entry".to_string())
+                            .debug_selector(move || format!("project-entry-{ix}"))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(project) = this.projects.get(ix)
-                                    && project.is_available()
-                                {
-                                    this.selected = Some(ix);
-                                } else {
-                                    // A missing entry is inspectable but never
-                                    // becomes an active project/chat context.
-                                    this.selected = None;
-                                }
-                                cx.notify();
+                                this.select_project(ix, cx);
                             })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .flex_none()
+                            .id(format!("project-chats-{ix}"))
+                            .role(gpui::accesskit::Role::TabList)
+                            .aria_label(format!("{} unsent chats", project.name))
+                            .tab_group()
+                            .children(
+                                self.unsent_chats
+                                    .get(&project.path)
+                                    .into_iter()
+                                    .flatten()
+                                    .enumerate()
+                                    .map(|(order, chat)| {
+                                        let id = chat.id;
+                                        let owner = project.path.clone();
+                                        let keyboard_owner = owner.clone();
+                                        let selected = self.selected_chat.as_ref()
+                                            .is_some_and(|(path, selected_id)| path == &owner && *selected_id == id);
+                                        div()
+                                            .flex_none()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .flex()
+                                            .rounded_sm()
+                                            .border_l_2()
+                                            .border_color(rgb(0x33343a))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .cursor_pointer()
+                                            .when(selected, |row| row
+                                                .bg(rgb(0x454851))
+                                                .border_color(rgb(TEXT_PRIMARY)))
+                                            .child(text!("Unsent chat"))
+                                            .child(text!(format!(" {}", id + 1)))
+                                            .id(format!("unsent-chat-{id}"))
+                                            .role(gpui::accesskit::Role::Tab)
+                                            .aria_label(format!("Unsent chat {} in {}", id + 1, project.name))
+                                            .aria_selected(selected)
+                                            .tab_index(order as isize)
+                                            .focus_visible(|style| style.border_color(rgb(TEXT_PRIMARY)))
+                                            .debug_selector(move || format!("unsent-chat-{id}"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.select_chat(&owner, id, cx) {
+                                                    this.composer_focus.focus(window, cx);
+                                                }
+                                            }))
+                                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                                    && this.select_chat(&keyboard_owner, id, cx)
+                                                {
+                                                    this.composer_focus.focus(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                    }),
+                            ),
                     )
                     .child(
                         div()
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0x9ca0a8))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .child(text!("Remove Project"))
                             .id(format!("remove-project-{ix}"))
                             .debug_selector(|| "remove-project-control".to_string())
@@ -441,6 +1022,8 @@ impl Render for RootView {
                 // action.
                 div()
                     .w(px(260.0))
+                    .h_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -453,7 +1036,7 @@ impl Render for RootView {
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x9ca0a8))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .child(text!("Projects")),
                     )
                     .child(
@@ -463,7 +1046,7 @@ impl Render for RootView {
                         div()
                             .cursor_pointer()
                             .text_sm()
-                            .text_color(rgb(0x9ca0a8))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .child(text!("Add Project"))
                             .id("add-project")
                             .on_click(cx.listener(|this, _, _window, cx| this.add_project(cx))),
@@ -473,36 +1056,250 @@ impl Render for RootView {
                             .text_sm()
                             .text_color(rgb(0x6b7078))
                             .child(text!("No projects yet"))
+                            .into_any_element()
                     } else {
                         div()
                             .flex()
                             .flex_col()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
                             .gap_1()
+                            .id("project-list")
+                            .debug_selector(|| "project-list".to_string())
+                            .overflow_y_scroll()
                             .children(self.project_entries(cx))
+                            .into_any_element()
+                    })
+                    .when(self.selected_project().is_some(), |sidebar| {
+                        sidebar.child(
+                            div()
+                                .cursor_pointer()
+                                .text_sm()
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(text!("New Chat"))
+                                .id("new-chat")
+                                .debug_selector(|| "new-chat-action".to_string())
+                                .on_click(cx.listener(|this, _, _window, cx| this.new_chat(cx))),
+                        )
                     }),
             )
-            .child(
-                // Empty workspace: no chat is selected at startup.
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_lg()
-                            .text_color(rgb(0x9ca0a8))
-                            .child(text!("No chat selected")),
-                    )
-                    .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x6b7078))
-                            .child(text!("Open a project to start a chat")),
-                    ),
-            )
+            .child(self.workspace(cx))
+    }
+}
+
+fn byte_offset_for_utf16(text: &str, target: usize) -> usize {
+    let mut utf16 = 0;
+    let mut byte = 0;
+    for character in text.chars() {
+        if utf16 >= target {
+            break;
+        }
+        utf16 += character.len_utf16();
+        byte += character.len_utf8();
+    }
+    byte
+}
+
+fn utf16_offset_for_byte(text: &str, target: usize) -> usize {
+    text.get(..target).unwrap_or(text).encode_utf16().count()
+}
+
+impl Focusable for RootView {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.composer_focus.clone()
+    }
+}
+
+fn composer_index_for_point(
+    message: &str,
+    layout: Option<&(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
+    point: gpui::Point<gpui::Pixels>,
+    window: &mut Window,
+) -> Option<usize> {
+    let (bounds, font, font_size, line_height) = layout?;
+    let text_width = (bounds.size.width - px(24.)).max(px(1.));
+    let text_point = gpui::point(
+        (point.x - bounds.origin.x - px(12.)).max(px(0.)),
+        (point.y - bounds.origin.y - px(12.)).max(px(0.)),
+    );
+    let run = gpui::TextRun {
+        len: message.len(),
+        font: font.clone(),
+        color: window.text_style().color,
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let lines = window
+        .text_system()
+        .shape_text(
+            message.to_owned().into(),
+            *font_size,
+            &[run],
+            Some(text_width),
+            None,
+        )
+        .ok()?;
+    let mut y = text_point.y;
+    let mut byte_offset = 0;
+    for (index, line) in lines.iter().enumerate() {
+        let line_height_total = *line_height * (line.wrap_boundaries().len() + 1) as f32;
+        if y < line_height_total || index + 1 == lines.len() {
+            let index = line
+                .closest_index_for_position(gpui::point(text_point.x, y), *line_height)
+                .unwrap_or(line.len());
+            return Some(utf16_offset_for_byte(message, byte_offset + index));
+        }
+        y -= line_height_total;
+        byte_offset += line.len();
+        if byte_offset < message.len() && message.as_bytes()[byte_offset] == b'\n' {
+            byte_offset += 1;
+        }
+    }
+    Some(utf16_offset_for_byte(message, message.len()))
+}
+
+impl EntityInputHandler for RootView {
+    fn text_for_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        actual_range: &mut Option<std::ops::Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let message = self.active_message()?;
+        let start = byte_offset_for_utf16(message, range.start);
+        let end = byte_offset_for_utf16(message, range.end);
+        actual_range
+            .replace(utf16_offset_for_byte(message, start)..utf16_offset_for_byte(message, end));
+        Some(message.get(start..end)?.to_owned())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let message = self.active_message()?;
+        let start = utf16_offset_for_byte(message, self.composer_selection.start);
+        let end = utf16_offset_for_byte(message, self.composer_selection.end);
+        Some(UTF16Selection {
+            range: start..end,
+            reversed: self.composer_selection_reversed,
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<std::ops::Range<usize>> {
+        let message = self.active_message()?;
+        self.composer_marked_range.as_ref().map(|range| {
+            utf16_offset_for_byte(message, range.start)..utf16_offset_for_byte(message, range.end)
+        })
+    }
+
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_marked_range = None;
+        window.notify_text_input_changed(&self.composer_focus);
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inserted) = self.replace_composer_text(range, replacement) else {
+            return;
+        };
+        self.composer_selection = inserted.end..inserted.end;
+        self.composer_selection_reversed = false;
+        self.composer_selection_anchor = None;
+        self.composer_marked_range = None;
+        let focus = self.composer_focus.clone();
+        window.notify_text_input_changed(&focus);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+        selected: Option<std::ops::Range<usize>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inserted) = self.replace_composer_text(range, replacement) else {
+            return;
+        };
+        self.composer_marked_range = (!inserted.is_empty()).then_some(inserted.clone());
+        let selection = selected
+            .map(|range| {
+                // setMarkedText's selection is relative to the replacement, not
+                // to the document. Clamp through the same UTF-16 boundary rules.
+                inserted.start + byte_offset_for_utf16(replacement, range.start)
+                    ..inserted.start + byte_offset_for_utf16(replacement, range.end)
+            })
+            .unwrap_or(inserted.end..inserted.end);
+        self.composer_selection =
+            selection.start.min(selection.end)..selection.start.max(selection.end);
+        self.composer_selection_reversed = selection.start > selection.end;
+        self.composer_selection_anchor = None;
+        window.notify_text_input_changed(&self.composer_focus);
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: std::ops::Range<usize>,
+        _bounds: Bounds<gpui::Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<gpui::Pixels>> {
+        None
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: gpui::Point<gpui::Pixels>,
+        window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let message = self.active_message()?;
+        composer_index_for_point(message, self.composer_layout.as_ref(), point, window)
+    }
+
+    fn set_selected_text_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(message) = self.active_message() {
+            let start = byte_offset_for_utf16(message, range.start);
+            let end = byte_offset_for_utf16(message, range.end);
+            self.composer_selection = start.min(end)..start.max(end);
+            self.composer_selection_reversed = start > end;
+            self.composer_selection_anchor = None;
+            let focus = self.composer_focus.clone();
+            window.notify_text_selection_changed(&focus);
+            cx.notify();
+        }
+    }
+
+    fn text_length_utf16(
+        &mut self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        self.active_message()
+            .map(|message| message.encode_utf16().count())
     }
 }
 
@@ -526,6 +1323,18 @@ pub fn open_main_window_with_state_dir(
     state_dir: &Path,
     cx: &mut App,
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
+    if !cx.has_global::<ComposerKeyBindings>() {
+        cx.bind_keys([
+            gpui::KeyBinding::new("backspace", Backspace, Some("ChatComposer")),
+            gpui::KeyBinding::new("delete", Delete, Some("ChatComposer")),
+            gpui::KeyBinding::new("left", Left, Some("ChatComposer")),
+            gpui::KeyBinding::new("right", Right, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-left", SelectLeft, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-right", SelectRight, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-a", SelectAll, Some("ChatComposer")),
+        ]);
+        cx.set_global(ComposerKeyBindings);
+    }
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
     let state_dir = state_dir.to_path_buf();
     cx.open_window(
@@ -537,6 +1346,6 @@ pub fn open_main_window_with_state_dir(
             }),
             ..Default::default()
         },
-        move |_, cx| cx.new(move |_| RootView::new(state_dir)),
+        move |_, cx| cx.new(move |cx| RootView::new(state_dir, cx)),
     )
 }

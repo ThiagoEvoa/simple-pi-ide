@@ -63,6 +63,8 @@ gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
 # JSON serialization. Used by the dev-only pi-probe binary (SPI-003) and by
 # the production app's app-local project state (SPI-010).
 serde_json = "1"
+# Composer navigation/deletion must follow grapheme, not byte, boundaries.
+unicode-segmentation = "1"
 
 [dev-dependencies]
 # Enables gpui's test-support (TestAppContext, scroll/click simulation, a11y
