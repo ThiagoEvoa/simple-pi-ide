@@ -83,6 +83,11 @@ pub const WINDOW_TITLE: &str = "Simple Pi IDE";
 /// The app-local state file name inside the state directory (SPI-010).
 const STATE_FILE_NAME: &str = "projects.json";
 
+// Current dark-shell palette. GPUI itself supplies no application theme;
+// required labels must not fall back to its default black foreground.
+const TEXT_PRIMARY: u32 = 0xd7dade;
+const TEXT_SECONDARY: u32 = 0x9ca0a8;
+
 /// The app-local state directory (SPI-010).
 ///
 /// Follows the macOS application-support convention
@@ -274,6 +279,7 @@ pub struct RootView {
     composer_focus: gpui::FocusHandle,
     composer_selection: std::ops::Range<usize>,
     composer_selection_reversed: bool,
+    composer_marked_range: Option<std::ops::Range<usize>>,
     composer_selection_anchor: Option<usize>,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
@@ -301,6 +307,7 @@ impl RootView {
             composer_focus: cx.focus_handle(),
             composer_selection: 0..0,
             composer_selection_reversed: false,
+            composer_marked_range: None,
             composer_selection_anchor: None,
             composer_layout: None,
         }
@@ -387,8 +394,16 @@ impl RootView {
             return;
         };
         self.projects.remove(index);
-        self.selected_chat = None;
-        self.reset_composer_selection();
+        // Removing B is not a switch away from A. Only the owning context's
+        // removal ends the active editor; preserve A's selection/preedit too.
+        if self
+            .selected_chat
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == path)
+        {
+            self.selected_chat = None;
+            self.reset_composer_selection();
+        }
         self.selected = match self.selected {
             Some(selected) if selected == index => None,
             Some(selected) if selected > index => Some(selected - 1),
@@ -463,7 +478,38 @@ impl RootView {
         self.composer_selection = end..end;
         self.composer_selection_reversed = false;
         self.composer_selection_anchor = None;
+        self.composer_marked_range = None;
         self.composer_layout = None;
+    }
+
+    // Native replacement ranges are UTF-16; editor state is byte-based.
+    // setMarkedText updates and insertText commits both replace the active
+    // preedit unless text services supply an explicit replacement range.
+    fn replace_composer_text(
+        &mut self,
+        range: Option<std::ops::Range<usize>>,
+        replacement: &str,
+    ) -> Option<std::ops::Range<usize>> {
+        let fallback = self
+            .composer_marked_range
+            .clone()
+            .unwrap_or_else(|| self.composer_selection.clone());
+        let message = self.active_message_mut()?;
+        let replace = range
+            .map(|range| {
+                byte_offset_for_utf16(message, range.start)
+                    ..byte_offset_for_utf16(message, range.end)
+            })
+            .unwrap_or(fallback);
+        if replace.start > replace.end
+            || replace.end > message.len()
+            || !message.is_char_boundary(replace.start)
+            || !message.is_char_boundary(replace.end)
+        {
+            return None;
+        }
+        message.replace_range(replace.clone(), replacement);
+        Some(replace.start..replace.start + replacement.len())
     }
 
     fn composer_cursor(&self) -> usize {
@@ -554,7 +600,7 @@ impl RootView {
                 .child(
                     div()
                         .text_lg()
-                        .text_color(rgb(0x9ca0a8))
+                        .text_color(rgb(TEXT_SECONDARY))
                         .child(text!("No chat selected")),
                 )
                 .child(
@@ -597,19 +643,21 @@ impl RootView {
                 .child(
                     div()
                         .text_lg()
-                        .text_color(rgb(0xd7dade))
+                        .text_color(rgb(TEXT_PRIMARY))
                         .child(text!(format!("{} · Unsent chat", project_name))),
                 )
                 .child(
                     div()
                         .text_sm()
-                        .child(text!(format!("Working context: {project_path}"))),
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!(format!("Working context: {project_path}")))
+                        .debug_selector(|| "working-context".to_string()),
                 )
                 .child(
                     div()
                         .flex_1()
                         .text_sm()
-                        .text_color(rgb(0x9ca0a8))
+                        .text_color(rgb(TEXT_SECONDARY))
                         .child(text!("New chat · not sent")),
                 )
                 .child(
@@ -623,7 +671,7 @@ impl RootView {
                         .border_color(rgb(0x44464d))
                         .focus(|style| style.border_color(rgb(0x4f8cff)))
                         .text_sm()
-                        .text_color(rgb(0xd7dade))
+                        .text_color(rgb(TEXT_PRIMARY))
                         .track_focus(&focus)
                         .key_context("ChatComposer")
                         .on_action(cx.listener(|this, _: &Backspace, window, cx| {
@@ -681,7 +729,7 @@ impl RootView {
                                                 position,
                                                 size(px(1.), window.line_height()),
                                             ),
-                                            rgb(0xd7dade),
+                                            rgb(TEXT_PRIMARY),
                                         ));
                                     }
                                 },
@@ -769,7 +817,7 @@ impl RootView {
                 .child(
                     div()
                         .text_lg()
-                        .text_color(rgb(0x9ca0a8))
+                        .text_color(rgb(TEXT_SECONDARY))
                         .child(text!("No chat selected")),
                 )
                 .child(
@@ -793,6 +841,7 @@ impl RootView {
             .map(|(ix, project)| {
                 let path = project.path.clone();
                 let mut entry = div()
+                    .w_full()
                     .px_2()
                     .py_1()
                     .rounded_sm()
@@ -809,8 +858,8 @@ impl RootView {
                 entry
                     .child(
                         div()
-                            .w(px(150.0))
-                            .h(px(42.0))
+                            .w_full()
+                            .text_color(rgb(TEXT_PRIMARY))
                             .cursor_pointer()
                             .flex()
                             .flex_col()
@@ -818,9 +867,17 @@ impl RootView {
                             .child(
                                 text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)),
                             )
-                            .child(text!(saved_path))
+                            .child(
+                                div()
+                                    .child(text!(saved_path))
+                                    .debug_selector(move || format!("project-path-{ix}")),
+                            )
                             .when(!available, |entry| {
-                                entry.child(text!("Project unavailable"))
+                                entry.child(
+                                    div().child(text!("Project unavailable")).debug_selector(
+                                        move || format!("project-unavailable-{ix}"),
+                                    ),
+                                )
                             })
                             .id(format!("project-entry-{ix}"))
                             .debug_selector(move || format!("project-entry-{ix}"))
@@ -854,9 +911,10 @@ impl RootView {
                                 .flatten()
                                 .map(|chat| {
                                     div()
+                                        .text_color(rgb(TEXT_PRIMARY))
                                         .child(text!("Unsent chat"))
                                         .id(format!("unsent-chat-{}", chat.id))
-                                        .debug_selector(|| "unsent-chat-entry".to_string())
+                                        .debug_selector(move || format!("unsent-chat-{}", chat.id))
                                 }),
                         ),
                     )
@@ -864,7 +922,7 @@ impl RootView {
                         div()
                             .cursor_pointer()
                             .text_xs()
-                            .text_color(rgb(0x9ca0a8))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .child(text!("Remove Project"))
                             .id(format!("remove-project-{ix}"))
                             .debug_selector(|| "remove-project-control".to_string())
@@ -889,6 +947,8 @@ impl Render for RootView {
                 // action.
                 div()
                     .w(px(260.0))
+                    .h_full()
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_2()
@@ -901,7 +961,7 @@ impl Render for RootView {
                         div()
                             .text_sm()
                             .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(0x9ca0a8))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .child(text!("Projects")),
                     )
                     .child(
@@ -911,7 +971,7 @@ impl Render for RootView {
                         div()
                             .cursor_pointer()
                             .text_sm()
-                            .text_color(rgb(0x9ca0a8))
+                            .text_color(rgb(TEXT_SECONDARY))
                             .child(text!("Add Project"))
                             .id("add-project")
                             .on_click(cx.listener(|this, _, _window, cx| this.add_project(cx))),
@@ -921,20 +981,27 @@ impl Render for RootView {
                             .text_sm()
                             .text_color(rgb(0x6b7078))
                             .child(text!("No projects yet"))
+                            .into_any_element()
                     } else {
                         div()
                             .flex()
                             .flex_col()
-                            .flex_none()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
                             .gap_1()
+                            .id("project-list")
+                            .debug_selector(|| "project-list".to_string())
+                            .overflow_y_scroll()
                             .children(self.project_entries(cx))
+                            .into_any_element()
                     })
                     .when(self.selected_project().is_some(), |sidebar| {
                         sidebar.child(
                             div()
                                 .cursor_pointer()
                                 .text_sm()
-                                .text_color(rgb(0x9ca0a8))
+                                .text_color(rgb(TEXT_SECONDARY))
                                 .child(text!("New Chat"))
                                 .id("new-chat")
                                 .debug_selector(|| "new-chat-action".to_string())
@@ -1054,10 +1121,17 @@ impl EntityInputHandler for RootView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<std::ops::Range<usize>> {
-        None
+        let message = self.active_message()?;
+        self.composer_marked_range.as_ref().map(|range| {
+            utf16_offset_for_byte(message, range.start)..utf16_offset_for_byte(message, range.end)
+        })
     }
 
-    fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+    fn unmark_text(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer_marked_range = None;
+        window.notify_text_input_changed(&self.composer_focus);
+        cx.notify();
+    }
 
     fn replace_text_in_range(
         &mut self,
@@ -1066,30 +1140,13 @@ impl EntityInputHandler for RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selection = self.composer_selection.clone();
-        let Some(message) = self.active_message_mut() else {
+        let Some(inserted) = self.replace_composer_text(range, replacement) else {
             return;
         };
-        let replace = range
-            .map(|range| {
-                byte_offset_for_utf16(message, range.start)
-                    ..byte_offset_for_utf16(message, range.end)
-            })
-            // Ordinary insertion/paste replaces the current selection, including
-            // a collapsed caret; an explicit UTF-16 replacement range wins.
-            .unwrap_or(selection);
-        if replace.start > replace.end
-            || replace.end > message.len()
-            || !message.is_char_boundary(replace.start)
-            || !message.is_char_boundary(replace.end)
-        {
-            return;
-        }
-        message.replace_range(replace.clone(), replacement);
-        let cursor = replace.start + replacement.len();
-        self.composer_selection = cursor..cursor;
+        self.composer_selection = inserted.end..inserted.end;
         self.composer_selection_reversed = false;
         self.composer_selection_anchor = None;
+        self.composer_marked_range = None;
         let focus = self.composer_focus.clone();
         window.notify_text_input_changed(&focus);
         cx.notify();
@@ -1099,11 +1156,28 @@ impl EntityInputHandler for RootView {
         &mut self,
         range: Option<std::ops::Range<usize>>,
         replacement: &str,
-        _selected: Option<std::ops::Range<usize>>,
+        selected: Option<std::ops::Range<usize>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.replace_text_in_range(range, replacement, window, cx);
+        let Some(inserted) = self.replace_composer_text(range, replacement) else {
+            return;
+        };
+        self.composer_marked_range = (!inserted.is_empty()).then_some(inserted.clone());
+        let selection = selected
+            .map(|range| {
+                // setMarkedText's selection is relative to the replacement, not
+                // to the document. Clamp through the same UTF-16 boundary rules.
+                inserted.start + byte_offset_for_utf16(replacement, range.start)
+                    ..inserted.start + byte_offset_for_utf16(replacement, range.end)
+            })
+            .unwrap_or(inserted.end..inserted.end);
+        self.composer_selection =
+            selection.start.min(selection.end)..selection.start.max(selection.end);
+        self.composer_selection_reversed = selection.start > selection.end;
+        self.composer_selection_anchor = None;
+        window.notify_text_input_changed(&self.composer_focus);
+        cx.notify();
     }
 
     fn bounds_for_range(

@@ -1329,6 +1329,289 @@ async fn composer_keyboard_selection_and_deletion_use_grapheme_boundaries(cx: &m
     assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
 }
 
+/// SE-3: the same callbacks used by native setMarkedText/insertText must
+/// replace preedit, not leave a spacing accent in the committed message.
+#[gpui::test]
+async fn composer_dead_key_commit_replaces_preedit(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    window
+        .update(cx, |root, window, cx| {
+            root.replace_and_mark_text_in_range(None, "´", Some(1..1), window, cx);
+            root.replace_text_in_range(None, "é", window, cx);
+            assert_eq!(root.marked_text_range(window, cx), None);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "é", 1);
+}
+
+/// Preedit updates use UTF-16 ranges, including selection relative to the new
+/// preedit. Explicit replacement ranges take precedence, as with plain input.
+#[gpui::test]
+async fn composer_preedit_updates_selection_unmark_and_context_reset(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    cx.simulate_input(*window, "AZ");
+    window
+        .update(cx, |root, window, cx| {
+            root.set_selected_text_range(1..1, window, cx);
+            root.replace_and_mark_text_in_range(None, "🙂é", Some(2..3), window, cx);
+            assert_eq!(root.marked_text_range(window, cx), Some(1..4));
+            assert_eq!(
+                root.selected_text_range(false, window, cx).unwrap().range,
+                3..4
+            );
+            root.replace_and_mark_text_in_range(None, "漢", Some(0..1), window, cx);
+            assert_eq!(
+                root.text_for_range(0..usize::MAX, &mut None, window, cx)
+                    .as_deref(),
+                Some("A漢Z")
+            );
+            assert_eq!(root.marked_text_range(window, cx), Some(1..2));
+            assert_eq!(
+                root.selected_text_range(false, window, cx).unwrap().range,
+                1..2
+            );
+            root.replace_text_in_range(Some(0..1), "Q", window, cx);
+            assert_eq!(root.marked_text_range(window, cx), None);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Q漢Z", 1);
+    window
+        .update(cx, |root, window, cx| {
+            root.replace_and_mark_text_in_range(Some(1..2), "🙂é", Some(99..99), window, cx);
+            assert_eq!(
+                root.selected_text_range(false, window, cx).unwrap().range,
+                4..4
+            );
+            root.unmark_text(window, cx);
+            assert_eq!(root.marked_text_range(window, cx), None);
+            root.replace_text_in_range(None, "!", window, cx);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Q🙂é!Z", 5);
+    window
+        .update(cx, |root, window, cx| {
+            root.replace_and_mark_text_in_range(Some(1..4), "´", None, window, cx);
+            root.replace_and_mark_text_in_range(None, "", None, window, cx);
+            assert_eq!(root.marked_text_range(window, cx), None);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Q!Z", 1);
+    window
+        .update(cx, |root, window, cx| {
+            root.replace_and_mark_text_in_range(None, "´", None, window, cx);
+        })
+        .unwrap();
+    // A real A -> B -> A context switch must not carry a marked range into
+    // B or subsequent edits in A (A's existing draft text remains).
+    let b = fixture.root().join("project-b");
+    std::fs::create_dir_all(&b).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![b]));
+    settle_for_a11y(cx, &mut vctx);
+    window
+        .update(cx, |root, window, cx| {
+            assert_eq!(root.marked_text_range(window, cx), None);
+            assert!(root.selected_text_range(false, window, cx).is_none());
+        })
+        .unwrap();
+    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(action.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    cx.simulate_input(*window, "B independent");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "B independent", 13);
+    let row = vctx.debug_bounds("project-entry-0").unwrap();
+    vctx.simulate_click(row.center(), gpui::Modifiers::none());
+    window
+        .update(cx, |root, window, cx| {
+            assert_eq!(root.marked_text_range(window, cx), None);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Q´!Z", 4);
+}
+
+/// SE-6: removing an unrelated entry is not switching the active project.
+/// Exercise both removal orders so the selected-index adjustment is covered.
+#[gpui::test]
+async fn removing_other_project_preserves_active_composer_and_selection(cx: &mut TestAppContext) {
+    for other_first in [false, true] {
+        let fixture = DisposableFixture::create();
+        let a = fixture.root().join("project-a");
+        let b = fixture.root().join("project-b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let state = fixture.root().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let paths = if other_first { [&b, &a] } else { [&a, &b] };
+        std::fs::write(
+            state.join("projects.json"),
+            serde_json::to_string(&paths.map(
+                |p| serde_json::json!({"path":p,"name":p.file_name().unwrap().to_str().unwrap()}),
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let task = cx.update(|cx| app::open_main_window_with_state_dir(&state, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        settle_for_a11y(cx, &mut vctx);
+        let row = vctx
+            .debug_bounds(if other_first {
+                "project-entry-1"
+            } else {
+                "project-entry-0"
+            })
+            .unwrap();
+        vctx.simulate_click(row.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let action = vctx.debug_bounds("new-chat-action").unwrap();
+        vctx.simulate_click(action.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+        cx.simulate_input(*window, "A independent");
+        window
+            .update(cx, |root, window, cx| {
+                root.set_selected_text_range(1..4, window, cx);
+                if other_first {
+                    root.replace_and_mark_text_in_range(None, "🙂é", Some(0..2), window, cx);
+                }
+            })
+            .unwrap();
+        // Public removal action used by the per-project control. Canonical
+        // stored path avoids a no-op removal on macOS /var -> /private/var.
+        window
+            .update(cx, |root, _, cx| {
+                let path = root
+                    .projects()
+                    .iter()
+                    .find(|p| p.name().as_ref() == "project-b")
+                    .unwrap()
+                    .path()
+                    .to_path_buf();
+                root.remove_project(&path, cx);
+                assert_eq!(root.projects().len(), 1);
+                assert_eq!(
+                    root.selected_project().unwrap().name().as_ref(),
+                    "project-a"
+                );
+            })
+            .unwrap();
+        settle_for_a11y(cx, &mut vctx);
+        assert!(read_a11y_texts(cx, *window).iter().any(|t| t
+            == if other_first {
+                "A🙂édependent"
+            } else {
+                "A independent"
+            }));
+        window
+            .update(cx, |root, window, cx| {
+                assert_eq!(
+                    root.selected_text_range(false, window, cx).unwrap().range,
+                    if other_first { 1..3 } else { 1..4 }
+                );
+                assert_eq!(
+                    root.marked_text_range(window, cx),
+                    other_first.then_some(1..4)
+                );
+            })
+            .unwrap();
+        cx.simulate_input(*window, "X");
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "AXdependent", 2);
+        // Removing the owner, unlike removing B, ends the active context.
+        window
+            .update(cx, |root, _, cx| {
+                let path = root.selected_project().unwrap().path().to_path_buf();
+                root.remove_project(&path, cx);
+            })
+            .unwrap();
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "No chat selected")
+        );
+        window
+            .update(cx, |root, window, cx| {
+                assert!(root.selected_text_range(false, window, cx).is_none());
+                assert!(root.marked_text_range(window, cx).is_none());
+            })
+            .unwrap();
+    }
+}
+
+/// SE-4: compare actual laid-out path and chat regions, not string presence.
+/// SE-5's actual system-font foreground/background is checked by native smoke
+/// (GPUI's test platform does not expose painted glyph colors).
+#[gpui::test]
+async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    let header = vctx.debug_bounds("project-entry-0").unwrap();
+    let path = vctx.debug_bounds("project-path-0").unwrap();
+    let chat = vctx.debug_bounds("unsent-chat-0").unwrap();
+    assert!(
+        path.bottom() <= header.bottom(),
+        "wrapped path must be contained: {path:?} vs {header:?}"
+    );
+    assert!(header.bottom() <= chat.top(), "chat must follow header");
+
+    let b = fixture.root().join("another-project-with-a-long-name");
+    std::fs::create_dir_all(&b).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![b.clone()]));
+    std::fs::remove_dir(&b).unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    // Restore A so its draft and New Chat footer are both present while the
+    // unavailable B entry wraps below it.
+    let row = vctx.debug_bounds("project-entry-0").unwrap();
+    vctx.simulate_click(row.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let b_header = vctx.debug_bounds("project-entry-1").unwrap();
+    let unavailable = vctx.debug_bounds("project-unavailable-1").unwrap();
+    assert!(
+        unavailable.bottom() <= b_header.bottom(),
+        "unavailable state belongs inside the growing header"
+    );
+    let list = vctx.debug_bounds("project-list").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    assert!(
+        list.bottom() <= new_chat.top(),
+        "scroll content must not cover the action"
+    );
+    let b_before = b_header.top();
+    vctx.simulate_event(gpui::ScrollEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-1000.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    settle_for_a11y(cx, &mut vctx);
+    let b_after = vctx.debug_bounds("project-entry-1").unwrap();
+    assert!(
+        b_after.top() < b_before,
+        "overflowing project list must actually scroll"
+    );
+    let unavailable = vctx.debug_bounds("project-unavailable-1").unwrap();
+    assert!(
+        unavailable.top() >= list.top() && unavailable.bottom() <= list.bottom(),
+        "scrolled unavailable state must be reachable"
+    );
+    assert_eq!(
+        vctx.debug_bounds("new-chat-action").unwrap(),
+        new_chat,
+        "scrolling the list must not move its sibling action"
+    );
+}
+
 async fn open_fixture_composer(
     cx: &mut TestAppContext,
     fixture: &DisposableFixture,
