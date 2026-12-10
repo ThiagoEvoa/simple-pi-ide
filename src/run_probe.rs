@@ -217,6 +217,10 @@ pub struct RunDriver {
     pub settled_aborted: Option<bool>,
     /// Wall-clock moment `agent_settled` was observed.
     pub settled_at: Option<Instant>,
+    /// Number of `agent_settled` records observed so far. A confirmed
+    /// cancellation emits a new settle; an idle abort does not (observed
+    /// Pi 1.8.0 behaviour, docs/rpc-commands.md "abort").
+    pub settled_count: usize,
     /// Responses to `abort` commands (observed in arrival order).
     pub abort_responses: Vec<Value>,
     /// Responses to `prompt` commands.
@@ -247,6 +251,7 @@ impl RunDriver {
             tool_records: Vec::new(),
             settled_aborted: None,
             settled_at: None,
+            settled_count: 0,
             abort_responses: Vec::new(),
             prompt_responses: Vec::new(),
             final_text: None,
@@ -375,6 +380,7 @@ impl RunDriver {
             "agent_settled" => {
                 self.settled_aborted = value.get("aborted").and_then(Value::as_bool);
                 self.settled_at = Some(Instant::now());
+                self.settled_count += 1;
                 self.event_labels.push(record_type);
             }
             "response" => {
@@ -426,6 +432,14 @@ impl RunDriver {
     /// True once an `agent_settled` record has been observed.
     pub fn settled(&self) -> bool {
         self.settled_at.is_some()
+    }
+
+    /// True when user-visible detail of the run was observed: accumulated
+    /// streamed text or tool execution records. Unlike [`Self::activity_observed`]
+    /// this excludes a bare `message_start`, so a stop requested after this
+    /// predicate holds is guaranteed to have partial output to retain.
+    pub fn user_output(&self) -> bool {
+        !self.streamed_text.is_empty() || !self.tool_records.is_empty()
     }
 
     /// True when the first activity of the run was observed (streamed text,
@@ -866,28 +880,33 @@ pub fn run_isolation_scenario(
     run_a.send_prompt("prompt-a", &long_run_prompt(&marker_a))?;
     run_b.send_prompt("prompt-b", &long_run_prompt(&marker_b))?;
 
-    // Wait for both runs to show first activity (bounded).
+    // Wait for both runs to show user-visible output (bounded).
+    // Waiting for streamed text or tool records — not just any activity —
+    // guarantees the stop below has partial output to retain.
     let activity_deadline = Instant::now() + timeout.min(Duration::from_secs(120));
     let a_active = run_a.wait_until(activity_deadline, |driver| {
-        driver.activity_observed() || driver.settled()
+        driver.user_output() || driver.settled()
     })?;
     let b_active = run_b.wait_until(activity_deadline, |driver| {
-        driver.activity_observed() || driver.settled()
+        driver.user_output() || driver.settled()
     })?;
+    let a_blocked = !a_active || (run_a.settled() && !run_a.user_output());
+    let b_blocked = !b_active || (run_b.settled() && !run_b.user_output());
     report.check(
-        "both runs started and showed observable activity",
-        a_active && b_active,
+        "both runs started and showed user-visible output (text or tool activity)",
+        !a_blocked && !b_blocked,
         format!(
-            "A active = {a_active} (settled: {}), B active = {b_active} (settled: {})",
+            "A output = {a_active} (settled: {}), B output = {b_active} (settled: {})",
             run_a.settled(),
             run_b.settled()
         ),
     );
-    if !a_active || !b_active {
+    if a_blocked || b_blocked {
         report.environment_blocked = true;
         report.notes.push(
-            "environment blocked: a run produced no observable activity within \
-             the budget; cancellation cannot be exercised"
+            "environment blocked: a run produced no user-visible output within \
+             the budget (or settled before any output), so cancellation with \
+             partial output cannot be exercised"
                 .into(),
         );
         let outcome_a = run_a.shutdown()?;
@@ -927,7 +946,7 @@ pub fn run_isolation_scenario(
         run_a.settled_aborted == Some(true),
         format!("agent_settled.aborted = {:?}", run_a.settled_aborted),
     );
-    let partial = !run_a.streamed_text.is_empty() || !run_a.tool_records.is_empty();
+    let partial = run_a.user_output();
     report.check(
         "A: partial output retained after the stop",
         partial,
@@ -1038,7 +1057,8 @@ pub fn run_isolation_scenario(
 /// 1. confirmed stop: an active run stopped with `abort` yields an abort
 ///    response and `agent_settled` with `aborted: true`;
 /// 2. idle abort: an `abort` on a session with no active run must NOT be
-///    reported as a confirmed run cancellation;
+///    reported as a confirmed run cancellation (observed Pi 1.8.0: the idle
+///    abort answers with a success response but emits no new agent_settled);
 /// 3. dead process: a Pi process killed mid-run cannot confirm a stop
 ///    (transport failure / no response), which the probe distinguishes;
 /// 4. termination: SIGTERM on an idle Pi process ends it (orderly shutdown
@@ -1102,41 +1122,59 @@ pub fn run_stop_confirm_scenario(
     ));
 
     // 2. Idle abort: no active run, so a stop request cannot be a confirmed
-    //    run cancellation. The probe must distinguish this from case 1.
-    let idle_abort_at = Instant::now();
+    //    run cancellation. Observed Pi 1.8.0 behaviour (docs/rpc-commands.md
+    //    "abort" plus a live experiment): an idle abort answers with a
+    //    success response but emits NO new agent_settled record, while a
+    //    confirmed cancellation (case 1) always emits a new agent_settled
+    //    with aborted=true. The probe distinguishes the two by watching the
+    //    settle count across the stop request, not the response alone.
+    let settled_before_idle = run.settled_count;
     run.send_abort("abort-idle")?;
-    let idle_deadline = idle_abort_at + Duration::from_secs(10);
-    let mut second_settled = false;
-    loop {
-        let remaining = idle_deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            break;
-        }
+    // Bounded collection window: keep reading for the whole window so a late
+    // settle — which would mean the idle stop WAS indistinguishable from a
+    // cancellation — is still caught.
+    let idle_deadline = Instant::now() + Duration::from_secs(15);
+    let mut idle_abort_response: Option<Value> = None;
+    let mut new_settled_after_idle = false;
+    while Instant::now() < idle_deadline && !new_settled_after_idle {
         match run.recv(idle_deadline) {
             Ok(Some(_)) => {
-                if run.settled_at.is_some() && run.abort_responses.len() >= 2 {
-                    second_settled = true;
-                    break;
+                if run.settled_count > settled_before_idle {
+                    new_settled_after_idle = true;
+                } else if run
+                    .abort_responses
+                    .last()
+                    .and_then(|response| response.get("id"))
+                    .and_then(Value::as_str)
+                    == Some("abort-idle")
+                {
+                    idle_abort_response = run.abort_responses.last().cloned();
                 }
             }
             Ok(None) => break,
             Err(_) => break,
         }
     }
-    let idle_abort_response = run.abort_responses.last().cloned();
+    let idle_success = idle_abort_response
+        .as_ref()
+        .and_then(|response| response.get("success"))
+        .and_then(Value::as_bool);
     report.check(
         "2. idle abort is NOT reported as a confirmed run cancellation",
-        !second_settled,
+        idle_success == Some(true) && !new_settled_after_idle,
         format!(
-            "idle abort response: {}, second agent_settled observed: {second_settled} \
-             (case 1 confirmed cancellation had aborted=true; an idle stop must not \
-             be indistinguishable from it)",
+            "idle abort response = {} (success = {idle_success:?}); new agent_settled \
+             after the idle abort: {new_settled_after_idle} (settled count before = \
+             {settled_before_idle}, after = {}); a confirmed cancellation (case 1) \
+             emitted a new agent_settled with aborted=true, an idle stop only \
+             answers the command",
             truncate(
                 &idle_abort_response
                     .map(|response| response.to_string())
                     .unwrap_or_else(|| "<none>".to_string()),
-                300
-            )
+                200
+            ),
+            run.settled_count
         ),
     );
 
@@ -1249,6 +1287,17 @@ pub fn run_stop_confirm_scenario(
          a second signal exits at once; an extension can request shutdown via \
          ctx.shutdown(); clients must still handle unexpected exits. Observed: \
          stdin close and SIGTERM both ended the process within the bounded waits."
+            .into(),
+    );
+
+    report.notes.push(
+        "abort/cancellation semantics observed (Pi 1.8.0, docs/rpc-commands.md \
+         'abort' + live runs): abort on an ACTIVE run answers only after the \
+         session is idle, with a new agent_settled(aborted=true); abort on an \
+         IDLE session answers success:true with no new agent_settled; abort on a \
+         DEAD process cannot be answered at all (broken pipe / stdout \
+         disconnect). A client confirms a cancellation by the new settle record, \
+         not by the response alone."
             .into(),
     );
 
