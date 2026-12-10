@@ -1612,6 +1612,304 @@ async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestA
     );
 }
 
+/// SE-7: each rendered chat row must recover its own draft, including an
+/// earlier draft after another New Chat and after visiting another project.
+#[gpui::test]
+async fn multiple_unsent_chats_restore_exact_drafts_through_sidebar_selection(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let a = fixture.root().join("project-a");
+    let b = fixture.root().join("project-b");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    // Seed the canonical paths the production folder picker persists.
+    let a = std::fs::canonicalize(a).unwrap();
+    let b = std::fs::canonicalize(b).unwrap();
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("projects.json"),
+        serde_json::json!([
+            {"path": a, "name": "project-a"},
+            {"path": b, "name": "project-b"},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    let project = vctx.debug_bounds("project-entry-0").unwrap();
+    vctx.simulate_click(project.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+
+    let first = "FIRST ORIGINAL DRAFT é🙂";
+    let second = "SECOND DISTINCT DRAFT 漢";
+    for draft in [first, second] {
+        let action = vctx.debug_bounds("new-chat-action").unwrap();
+        vctx.simulate_click(action.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+        cx.simulate_input(*window, draft);
+        assert_composer_text_and_caret(cx, &mut vctx, &window, draft, draft.encode_utf16().count());
+    }
+    let first_row = vctx.debug_bounds("unsent-chat-0").unwrap();
+    let second_row = vctx.debug_bounds("unsent-chat-1").unwrap();
+    assert!(
+        first_row.bottom() <= second_row.top(),
+        "distinct laid-out rows"
+    );
+
+    // This first click reproduced SE-7 before the fix: the second draft
+    // remained displayed despite clicking the first actual laid-out row.
+    for _ in 0..2 {
+        for (selector, draft, selected) in
+            [("unsent-chat-0", first, 0), ("unsent-chat-1", second, 1)]
+        {
+            click_sidebar_item(cx, &mut vctx, selector);
+            assert_composer_text_and_caret(
+                cx,
+                &mut vctx,
+                &window,
+                draft,
+                draft.encode_utf16().count(),
+            );
+            assert_chat_rows_accessible(cx, *window, 2, selected);
+        }
+    }
+
+    // Mark the existing final character without changing draft2's text.
+    // Clicking its already-selected row preserves preedit; changing rows
+    // clears the native marked range instead of leaking it into draft1.
+    let end = second.encode_utf16().count();
+    window
+        .update(cx, |root, w, cx| {
+            root.replace_and_mark_text_in_range(Some(end - 1..end), "漢", Some(1..1), w, cx);
+            assert_eq!(root.marked_text_range(w, cx), Some(end - 1..end));
+        })
+        .unwrap();
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-1");
+    window
+        .update(cx, |root, w, cx| {
+            assert_eq!(root.marked_text_range(w, cx), Some(end - 1..end));
+        })
+        .unwrap();
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    window
+        .update(cx, |root, w, cx| {
+            assert_eq!(root.marked_text_range(w, cx), None);
+        })
+        .unwrap();
+    assert_composer_text_and_caret(cx, &mut vctx, &window, first, first.encode_utf16().count());
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-1");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, second, end);
+
+    // Leave a nonempty selection in draft2. Switching rows resets transient
+    // editing state rather than applying that range to draft1.
+    cx.simulate_keystrokes(*window, "cmd-a");
+    window
+        .update(cx, |root, w, cx| {
+            assert_eq!(
+                root.selected_text_range(false, w, cx).unwrap().range,
+                0..second.encode_utf16().count()
+            );
+        })
+        .unwrap();
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, first, first.encode_utf16().count());
+    // Row navigation focuses the recovered composer: no composer click is
+    // needed for subsequent input, and only this draft may be changed.
+    cx.simulate_input(*window, "!");
+    let edited_first = format!("{first}!");
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        &edited_first,
+        edited_first.encode_utf16().count(),
+    );
+
+    click_sidebar_item(cx, &mut vctx, "project-entry-1");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("chat-composer").is_none(),
+        "B cannot display A's draft"
+    );
+    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(action.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    cx.simulate_input(*window, "B INDEPENDENT");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "B INDEPENDENT", 13);
+    assert_chat_rows_accessible(cx, *window, 3, 2);
+
+    // Returning by the project header restores A's selected first chat, not
+    // merely the most recently created chat. B retains its own association.
+    click_sidebar_item(cx, &mut vctx, "project-entry-0");
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        &edited_first,
+        edited_first.encode_utf16().count(),
+    );
+    assert_chat_rows_accessible(cx, *window, 3, 0);
+    // Re-picking an existing project uses the same remembered selection.
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-2");
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![a.clone()]));
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        &edited_first,
+        edited_first.encode_utf16().count(),
+    );
+    assert_eq!(
+        read_project_state(cx, &window),
+        (2, Some("project-a".to_string()))
+    );
+    assert_chat_rows_accessible(cx, *window, 3, 0);
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-2");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "B INDEPENDENT", 13);
+    assert_eq!(
+        read_project_state(cx, &window).1.as_deref(),
+        Some("project-b")
+    );
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-1");
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        second,
+        second.encode_utf16().count(),
+    );
+    assert_eq!(
+        read_project_state(cx, &window).1.as_deref(),
+        Some("project-a")
+    );
+    assert_chat_rows_accessible(cx, *window, 3, 1);
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        &edited_first,
+        edited_first.encode_utf16().count(),
+    );
+
+    // An existing chat row may remain visible after its directory moves,
+    // but must not bypass the project's availability guard.
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-2");
+    settle_for_a11y(cx, &mut vctx);
+    std::fs::rename(&a, fixture.root().join("moved-a")).unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "B INDEPENDENT", 13);
+    assert_eq!(
+        read_project_state(cx, &window).1.as_deref(),
+        Some("project-b")
+    );
+    assert_chat_rows_accessible(cx, *window, 3, 2);
+}
+
+/// Scroll only the real sidebar list until the actual target fits inside
+/// its viewport. Never click an offscreen debug bound over a fixed action.
+fn click_sidebar_item(
+    cx: &mut TestAppContext,
+    vctx: &mut VisualTestContext,
+    selector: &'static str,
+) {
+    for _ in 0..20 {
+        settle_for_a11y(cx, vctx);
+        let row = vctx.debug_bounds(selector).expect("sidebar row exists");
+        let list = vctx.debug_bounds("project-list").unwrap();
+        if row.top() >= list.top() && row.bottom() <= list.bottom() {
+            vctx.simulate_click(row.center(), gpui::Modifiers::none());
+            return;
+        }
+        let delta = if row.top() < list.top() {
+            100.0
+        } else {
+            -100.0
+        };
+        vctx.simulate_event(gpui::ScrollEvent {
+            position: list.center(),
+            source: gpui::ScrollSource::Pointer,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.0), gpui::px(delta))),
+            touch_phase: gpui::TouchPhase::Moved,
+            modifiers: gpui::Modifiers::none(),
+        });
+    }
+    panic!("sidebar item {selector} never became reachable");
+}
+
+/// Assert the actual accessibility nodes expose selectable controls, not
+/// just label text. Also require unselected rows to report false explicitly.
+fn assert_chat_rows_accessible(
+    cx: &mut TestAppContext,
+    window: gpui::AnyWindowHandle,
+    count: u64,
+    selected: u64,
+) {
+    fn collect(value: &serde_json::Value, rows: &mut Vec<(u64, bool)>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(aria) = map.get("aria")
+                    && let Some(id) = aria.get("label").and_then(|id| id.as_str())
+                    && let Some(id) = id
+                        .strip_prefix("Unsent chat ")
+                        .and_then(|label| label.split_once(" in ").map(|(number, _)| number))
+                {
+                    assert_eq!(aria["role"], "Tab");
+                    assert!(
+                        aria["on_action"]
+                            .as_array()
+                            .unwrap()
+                            .iter()
+                            .any(|a| a == "Click")
+                    );
+                    rows.push((
+                        id.parse::<u64>().unwrap() - 1,
+                        aria["selected"].as_bool().unwrap(),
+                    ));
+                }
+                for child in map.values() {
+                    collect(child, rows);
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for child in items {
+                    collect(child, rows);
+                }
+            }
+            _ => {}
+        }
+    }
+    let json = cx
+        .update_window(window, |_, w, _| w.debug_a11y_tree_json())
+        .unwrap()
+        .unwrap();
+    let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+    let mut rows = Vec::new();
+    collect(&tree, &mut rows);
+    rows.sort_unstable_by_key(|(id, _)| *id);
+    assert_eq!(
+        rows.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
+        (0..count).collect::<Vec<_>>(),
+        "all real chat controls must appear in the a11y tree: {tree}"
+    );
+    for (id, is_selected) in rows {
+        assert_eq!(is_selected, id == selected, "selected state for chat {id}");
+    }
+}
+
 async fn open_fixture_composer(
     cx: &mut TestAppContext,
     fixture: &DisposableFixture,

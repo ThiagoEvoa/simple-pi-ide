@@ -275,6 +275,8 @@ pub struct RootView {
     state_dir: PathBuf,
     unsent_chats: HashMap<PathBuf, Vec<UnsentChat>>,
     selected_chat: Option<(PathBuf, u64)>,
+    // Runtime-only navigation memory; drafts never move between projects.
+    last_selected_chat: HashMap<PathBuf, u64>,
     next_chat_id: u64,
     composer_focus: gpui::FocusHandle,
     composer_selection: std::ops::Range<usize>,
@@ -303,6 +305,7 @@ impl RootView {
             state_dir,
             unsent_chats: HashMap::new(),
             selected_chat: None,
+            last_selected_chat: HashMap::new(),
             next_chat_id: 0,
             composer_focus: cx.focus_handle(),
             composer_selection: 0..0,
@@ -346,6 +349,7 @@ impl RootView {
                 id,
                 message: String::new(),
             });
+        self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
         self.reset_composer_selection();
         cx.notify();
@@ -427,14 +431,10 @@ impl RootView {
             .iter()
             .position(|project| project.path == path)
         {
-            // Already in the list: select the existing project instead of
-            // creating an indistinguishable duplicate.
-            self.selected = Some(ix);
-            self.selected_chat = self
-                .unsent_chats
-                .get(&path)
-                .and_then(|chats| chats.last())
-                .map(|chat| (path.clone(), chat.id));
+            // Reuse the same navigation path as the project header so
+            // re-picking A restores its selected chat, not its newest chat.
+            self.select_project(ix, cx);
+            return;
         } else {
             let name = path
                 .file_name()
@@ -453,6 +453,53 @@ impl RootView {
         }
         self.reset_composer_selection();
         cx.notify();
+    }
+
+    /// Restore the project's last selected draft, without creating or running
+    /// a chat. Like the sidebar header, unavailable entries are inspectable
+    /// but cannot become an active context.
+    fn select_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(project) = self.projects.get(ix)
+            && project.is_available()
+        {
+            self.selected = Some(ix);
+            let path = project.path.clone();
+            self.selected_chat = self.last_selected_chat.get(&path).map(|id| (path, *id));
+        } else {
+            self.selected = None;
+            self.selected_chat = None;
+        }
+        self.reset_composer_selection();
+        cx.notify();
+    }
+
+    /// Select only a draft actually owned by an available sidebar project.
+    /// A row under another project switches both contexts together. Clicking
+    /// the already active row does not destroy its selection or preedit.
+    fn select_chat(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
+        let Some(ix) = self
+            .projects
+            .iter()
+            .position(|project| project.path == path && project.is_available())
+        else {
+            return false;
+        };
+        if !self
+            .unsent_chats
+            .get(path)
+            .is_some_and(|chats| chats.iter().any(|chat| chat.id == id))
+        {
+            return false;
+        }
+        let selected_chat = (path.to_path_buf(), id);
+        if self.selected_chat.as_ref() != Some(&selected_chat) {
+            self.selected_chat = Some(selected_chat);
+            self.reset_composer_selection();
+        }
+        self.selected = Some(ix);
+        self.last_selected_chat.insert(path.to_path_buf(), id);
+        cx.notify();
+        true
     }
 
     fn active_message(&self) -> Option<&str> {
@@ -882,41 +929,69 @@ impl RootView {
                             .id(format!("project-entry-{ix}"))
                             .debug_selector(move || format!("project-entry-{ix}"))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                if let Some(project) = this.projects.get(ix)
-                                    && project.is_available()
-                                {
-                                    this.selected = Some(ix);
-                                    let selected_path = this.projects[ix].path.clone();
-                                    this.selected_chat = this
-                                        .unsent_chats
-                                        .get(&selected_path)
-                                        .and_then(|chats| chats.last())
-                                        .map(|chat| (selected_path, chat.id));
-                                    this.reset_composer_selection();
-                                } else {
-                                    // A missing entry is inspectable but never
-                                    // becomes an active project/chat context.
-                                    this.selected = None;
-                                    this.selected_chat = None;
-                                    this.reset_composer_selection();
-                                }
-                                cx.notify();
+                                this.select_project(ix, cx);
                             })),
                     )
                     .child(
-                        div().flex().flex_col().children(
-                            self.unsent_chats
-                                .get(&project.path)
-                                .into_iter()
-                                .flatten()
-                                .map(|chat| {
-                                    div()
-                                        .text_color(rgb(TEXT_PRIMARY))
-                                        .child(text!("Unsent chat"))
-                                        .id(format!("unsent-chat-{}", chat.id))
-                                        .debug_selector(move || format!("unsent-chat-{}", chat.id))
-                                }),
-                        ),
+                        div()
+                            .flex()
+                            .flex_col()
+                            .w_full()
+                            .flex_none()
+                            .id(format!("project-chats-{ix}"))
+                            .role(gpui::accesskit::Role::TabList)
+                            .aria_label(format!("{} unsent chats", project.name))
+                            .tab_group()
+                            .children(
+                                self.unsent_chats
+                                    .get(&project.path)
+                                    .into_iter()
+                                    .flatten()
+                                    .enumerate()
+                                    .map(|(order, chat)| {
+                                        let id = chat.id;
+                                        let owner = project.path.clone();
+                                        let keyboard_owner = owner.clone();
+                                        let selected = self.selected_chat.as_ref()
+                                            .is_some_and(|(path, selected_id)| path == &owner && *selected_id == id);
+                                        div()
+                                            .flex_none()
+                                            .w_full()
+                                            .px_2()
+                                            .py_1()
+                                            .flex()
+                                            .rounded_sm()
+                                            .border_l_2()
+                                            .border_color(rgb(0x33343a))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .cursor_pointer()
+                                            .when(selected, |row| row
+                                                .bg(rgb(0x454851))
+                                                .border_color(rgb(TEXT_PRIMARY)))
+                                            .child(text!("Unsent chat"))
+                                            .child(text!(format!(" {}", id + 1)))
+                                            .id(format!("unsent-chat-{id}"))
+                                            .role(gpui::accesskit::Role::Tab)
+                                            .aria_label(format!("Unsent chat {} in {}", id + 1, project.name))
+                                            .aria_selected(selected)
+                                            .tab_index(order as isize)
+                                            .focus_visible(|style| style.border_color(rgb(TEXT_PRIMARY)))
+                                            .debug_selector(move || format!("unsent-chat-{id}"))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if this.select_chat(&owner, id, cx) {
+                                                    this.composer_focus.focus(window, cx);
+                                                }
+                                            }))
+                                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                                if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                                                    && this.select_chat(&keyboard_owner, id, cx)
+                                                {
+                                                    this.composer_focus.focus(window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                    }),
+                            ),
                     )
                     .child(
                         div()
