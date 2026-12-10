@@ -6,6 +6,11 @@
 //! scripted checks in `spike.rs`'s test module. Nothing in `spike` is wired
 //! into the production app.
 
+// The `app` module is the production app shell (SPI-008): the root view and
+// the window open path. The `simple-pi-ide` binary uses it to launch, and
+// the behavior-test runner (`tests/behavior.rs`) drives the same path.
+pub mod app;
+
 pub mod spike;
 
 // The `pi_probe` module is the disposable SPI-003 validation probe: it is
