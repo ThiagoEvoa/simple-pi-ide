@@ -29,3 +29,9 @@ pub mod run_probe;
 // (`src/bin/pi_command_probe.rs`). Nothing in `pi_command_probe` is wired
 // into the production app.
 pub mod pi_command_probe;
+
+// The `session_handoff_probe` module is the disposable SPI-007 validation
+// probe: it is exercised by the dev-only `session-handoff-probe` binary
+// (`src/bin/session_handoff_probe.rs`). Nothing in `session_handoff_probe`
+// is wired into the production app.
+pub mod session_handoff_probe;

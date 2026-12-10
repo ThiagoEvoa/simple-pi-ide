@@ -45,6 +45,14 @@ path = "src/bin/run_probe.rs"
 name = "pi-command-probe"
 path = "src/bin/pi_command_probe.rs"
 
+# SPI-007 dev-only probe: decides the CLI-to-IDE session handoff (owner
+# detection vs close-one-before-opening) against the actual installed Pi.
+# Not part of the production app; see src/session_handoff_probe.rs and
+# issue #6.
+[[bin]]
+name = "session-handoff-probe"
+path = "src/bin/session_handoff_probe.rs"
+
 [dependencies]
 gpui = "0.3"
 # Platform facade. font-kit enables system-font text rendering on macOS
