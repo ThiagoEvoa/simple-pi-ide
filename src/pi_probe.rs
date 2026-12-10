@@ -77,15 +77,15 @@ pub fn pi_version(pi_bin: &Path) -> std::io::Result<String> {
 /// A spawned Pi process with its stdout split into LF-terminated JSONL
 /// records on one channel and stderr diagnostics on another. Both pipes are
 /// drained continuously by reader threads so a full pipe cannot stall Pi.
-struct JsonlProcess {
-    child: Child,
-    stdout_lines: mpsc::Receiver<String>,
-    stderr_lines: mpsc::Receiver<String>,
+pub(crate) struct JsonlProcess {
+    pub(crate) child: Child,
+    pub(crate) stdout_lines: mpsc::Receiver<String>,
+    pub(crate) stderr_lines: mpsc::Receiver<String>,
 }
 
 /// Spawns `pi` with `args` in `cwd`, wiring piped stdio. `null_stdin` gives
 /// the child a closed stdin (used for the one-shot JSON CLI mode).
-fn spawn_jsonl(
+pub(crate) fn spawn_jsonl(
     pi_bin: &Path,
     cwd: &Path,
     args: &[&str],
@@ -629,7 +629,7 @@ impl TryCollectTail for mpsc::Receiver<String> {
 /// Waits for `child` to exit, polling with a bounded timeout. If the child
 /// does not exit within `timeout`, it is killed and its exit status returned.
 /// This prevents a hung Pi shutdown from blocking the probe indefinitely.
-fn wait_child_with_timeout(
+pub(crate) fn wait_child_with_timeout(
     child: &mut Child,
     timeout: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {

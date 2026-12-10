@@ -12,3 +12,9 @@ pub mod spike;
 // exercised by the dev-only `pi-probe` binary (`src/bin/pi_probe.rs`).
 // Nothing in `pi_probe` is wired into the production app.
 pub mod pi_probe;
+
+// The `session_probe` module is the disposable SPI-004 validation probe:
+// it is exercised by the dev-only `session-probe` binary
+// (`src/bin/session_probe.rs`). Nothing in `session_probe` is wired into
+// the production app.
+pub mod session_probe;
