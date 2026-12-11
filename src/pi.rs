@@ -68,7 +68,10 @@ impl PiLaunch {
             })
     }
 
-    pub(crate) fn start(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSession, Readiness> {
+    pub(crate) fn start(&self, run: &PiRun) -> Result<PiSession, Readiness> {
+        let cwd = &run.cwd;
+        let checks = &run.checks;
+        // All launch pathways require an atomic effective-cwd claim first.
         // A restored relative path must never resolve against the app's cwd.
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(Readiness::WorkingFolderUnavailable);
@@ -312,14 +315,21 @@ impl PiSession {
         }
     }
 
-    pub(crate) fn run(&mut self, prompt: &str) -> TurnResult {
+    pub(crate) fn run(&mut self, prompt: &str, run: &PiRun) -> TurnResult {
         let mut result = TurnResult {
             messages: Vec::new(),
             error: None,
             accepted: false,
             usable: true,
         };
-        if let Err(error) = self.run_inner(prompt, &mut result) {
+        // Retained conversations must use the same guard as first launches.
+        // Future resume/fork/clone callers cannot run without a cwd claim.
+        let guarded = self.cwd == run.cwd && Arc::ptr_eq(&self.process.checks.0, &run.checks.0);
+        if let Err(error) = if guarded {
+            self.run_inner(prompt, &mut result)
+        } else {
+            Err(TurnError::WorkingFolderChanged)
+        } {
             result.usable = !matches!(
                 error,
                 TurnError::Failed | TurnError::TimedOut | TurnError::WorkingFolderChanged
@@ -478,6 +488,24 @@ pub(crate) struct PiChecks(Arc<Mutex<CheckState>>);
 struct CheckState {
     closed: bool,
     children: HashMap<u32, Child>,
+    // Pending readiness counts as active, before any child can be spawned.
+    runs: HashMap<u64, PathBuf>,
+    next_run: u64,
+}
+
+/// RAII ownership of one active IDE turn (readiness through agent_settled,
+/// or until a failed child's termination/reap). Idle RPC sessions own no claim.
+/// Runtime-only: no stale on-disk markers survive app termination.
+pub(crate) struct PiRun {
+    checks: PiChecks,
+    cwd: PathBuf,
+    id: u64,
+}
+
+impl Drop for PiRun {
+    fn drop(&mut self) {
+        self.checks.state().runs.remove(&self.id);
+    }
 }
 
 impl PiChecks {
@@ -485,6 +513,40 @@ impl PiChecks {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Check and reserve atomically, on the background executor. `None`
+    /// requires visible Continue/Cancel; only explicit Continue may override.
+    /// Use the effective directory, never a project/repository or isolation flag:
+    /// resumed/forked/cloned chats can share even an isolated source worktree.
+    pub(crate) fn claim_run(
+        &self,
+        cwd: &Path,
+        allow_concurrent: bool,
+    ) -> Result<Option<PiRun>, Readiness> {
+        if !cwd.is_absolute() {
+            return Err(Readiness::WorkingFolderUnavailable);
+        }
+        let cwd = cwd
+            .canonicalize()
+            .ok()
+            .filter(|path| path.is_dir())
+            .ok_or(Readiness::WorkingFolderUnavailable)?;
+        let mut state = self.state();
+        if state.closed {
+            return Err(Readiness::CheckFailed);
+        }
+        if !allow_concurrent && state.runs.values().any(|active| active == &cwd) {
+            return Ok(None);
+        }
+        let id = state.next_run;
+        state.next_run += 1;
+        state.runs.insert(id, cwd.clone());
+        Ok(Some(PiRun {
+            checks: self.clone(),
+            cwd,
+            id,
+        }))
     }
 
     pub(crate) fn is_closed(&self) -> bool {
@@ -500,6 +562,7 @@ impl PiChecks {
             let _ = child.kill();
             let _ = child.wait();
         }
+        state.runs.clear();
     }
 }
 
@@ -526,5 +589,93 @@ impl Drop for PiProcess {
         }
         let _ = child.kill();
         let _ = child.wait();
+    }
+}
+
+#[cfg(test)]
+mod run_guard_tests {
+    use super::*;
+
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new() -> Self {
+            static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "spi019-guard-{}-{}",
+                std::process::id(),
+                SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn spi019_simultaneous_alias_claims_admit_only_one_without_continue() {
+        let folder = Folder::new();
+        let alias = folder.0.join("alias");
+        std::os::unix::fs::symlink(&folder.0, &alias).unwrap();
+        let checks = PiChecks::default();
+        let barrier = std::sync::Barrier::new(8);
+        let claims = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|index| {
+                    let path = if index % 2 == 0 { &alias } else { &folder.0 };
+                    let checks = &checks;
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        barrier.wait();
+                        // Return (and retain) the lease until every contender
+                        // has finished, rather than releasing it in the thread.
+                        checks.claim_run(path, false).ok().unwrap()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect::<Vec<_>>()
+        });
+        assert_eq!(claims.iter().filter(|claim| claim.is_some()).count(), 1);
+        drop(claims);
+        assert!(checks.claim_run(&alias, false).ok().unwrap().is_some());
+    }
+
+    #[test]
+    fn spi019_continue_owns_an_independent_lease_and_worktrees_do_not_conflict() {
+        let folder = Folder::new();
+        let isolated = folder.0.join("worktree");
+        std::fs::create_dir(&isolated).unwrap();
+        let checks = PiChecks::default();
+        let first = checks.claim_run(&folder.0, false).ok().unwrap().unwrap();
+        assert!(checks.claim_run(&folder.0, false).ok().unwrap().is_none());
+        let continued = checks.claim_run(&folder.0, true).ok().unwrap().unwrap();
+        let separate = checks.claim_run(&isolated, false).ok().unwrap().unwrap();
+        drop(first);
+        assert!(checks.claim_run(&folder.0, false).ok().unwrap().is_none());
+        assert!(checks.claim_run(&isolated, false).ok().unwrap().is_none());
+        drop(continued);
+        assert!(checks.claim_run(&folder.0, false).ok().unwrap().is_some());
+        drop(separate);
+        assert!(checks.claim_run(&isolated, false).ok().unwrap().is_some());
+    }
+
+    #[test]
+    fn spi019_bad_paths_and_shutdown_never_admit_a_run() {
+        let folder = Folder::new();
+        let checks = PiChecks::default();
+        assert!(checks.claim_run(Path::new("relative"), false).is_err());
+        assert!(checks.claim_run(&folder.0.join("absent"), false).is_err());
+        let lease = checks.claim_run(&folder.0, false).ok().unwrap().unwrap();
+        checks.shutdown();
+        assert!(checks.claim_run(&folder.0, true).is_err());
+        drop(lease); // idempotent after window-owned children/claims are cleared
     }
 }

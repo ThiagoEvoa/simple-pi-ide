@@ -4396,3 +4396,50 @@ async fn spi018_unset_child_path_uses_native_git_lookup_not_shared(cx: &mut Test
         .unwrap();
     cx.run_until_parked();
 }
+
+/// Failed readiness, rejected prompts, provider errors, and lost connections
+/// must not leave the folder active. Both Sends use the actual UI controls and
+/// production process adapter; only the external Pi executable is controlled.
+#[gpui::test]
+async fn spi019_failed_runs_release_folder_for_another_chat(cx: &mut TestAppContext) {
+    for (outcome, expected) in [
+        ("missing", "Pi executable not found."),
+        ("no-model", "Pi has no usable configured provider/model."),
+        ("reject", "Pi did not accept the prompt."),
+        ("provider-error", "Pi could not complete the response."),
+        ("exit", "Pi stopped or returned an invalid response."),
+    ] {
+        let fixture = DisposableFixture::create();
+        if outcome == "no-model" {
+            install_readiness_pi(&fixture, outcome);
+        } else if outcome != "missing" {
+            install_chat_pi(&fixture, outcome);
+        }
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        for chat in 0..2 {
+            if chat == 1 {
+                let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+                vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+                settle_for_a11y(cx, &mut vctx);
+                let composer = vctx.debug_bounds("chat-composer").unwrap();
+                vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+                vctx.simulate_input("Other chat retry");
+                settle_for_a11y(cx, &mut vctx);
+            }
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let texts = read_a11y_texts(cx, *window);
+            assert!(
+                texts.iter().any(|text| text.starts_with(expected)),
+                "{outcome}, chat {chat}: {texts:?}"
+            );
+            assert!(vctx.debug_bounds("shared-run-warning").is_none());
+        }
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}

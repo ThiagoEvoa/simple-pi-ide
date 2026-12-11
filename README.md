@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders (SPI-015–SPI-018)
+## Per-chat working folders (SPI-015–SPI-019)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -89,10 +89,30 @@ than raw diagnostics. A lost connection requires New Chat (the transcript is
 still inspectable). Readiness is bounded to 15 seconds and a response to five
 minutes. Normal close/Quit stops and reaps only window-owned Pi children.
 
+Before starting another run in the **same canonical effective folder**, Send
+shows an inline **Continue / Cancel** warning. Cancel starts no Pi child and
+sends nothing; the draft stays editable. Continue sends the original captured
+message, preserving any newer draft edits. The warning stays with its chat when
+you navigate away. While it is open, Send is disabled; retry after Cancel checks
+again. Different worktree directories do not conflict, even in the same repo.
+The folder is atomically reserved **before readiness/child startup** through
+settlement or failure cleanup, so simultaneous Sends cannot both pass an empty
+check. Continuing one run does not release another's reservation. Idle retained
+Pi conversations are not active runs. Reservations are runtime-only and removed
+on failure, settlement, or window-owned process shutdown; no filesystem marker
+can become stale after termination.
+
+This guard tracks this IDE window's runs, not other app instances or external
+CLI writers. Both first launches and later turns require the same effective-cwd
+reservation at the production RPC boundary. Resume/fork/clone launch actions
+are not implemented yet; they must reuse the guarded Send path with the
+session's effective directory (including a shared source worktree), not bypass
+it or infer isolation from a chat flag. This card does not add those features.
+
 Completed assistant text is rendered from authoritative `message_end` records,
 and Send becomes available after `agent_settled`, not merely `agent_end`.
-Live text deltas, tool presentation, saved-session association,
-concurrent-folder warnings and stop/resume controls belong to later cards.
+Live text deltas, tool presentation, saved-session association, and stop/resume
+controls belong to later cards.
 Chat content/drafts are runtime-only; project lists and isolated working-context
 metadata are persisted.
 
@@ -106,6 +126,7 @@ cargo test --locked --test behavior
 cargo test --locked --test behavior spi016 -- --nocapture
 cargo test --locked --test behavior spi017 -- --nocapture
 cargo test --locked --test behavior spi018 -- --nocapture
+cargo test --locked spi019 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
@@ -117,6 +138,8 @@ cargo build --locked --bin simple-pi-ide
 python3 tests/native_spi015.py
 python3 tests/native_spi015.py --actual-pi /opt/homebrew/bin/pi
 python3 tests/native_spi016.py --actual-pi /opt/homebrew/bin/pi
+python3 tests/native_spi019.py
+python3 tests/native_spi019.py --actual-pi /opt/homebrew/bin/pi
 # Existing pending-readiness native close regression:
 python3 tests/native_spi014.py
 python3 tests/native_spi014.py --actual-pi /opt/homebrew/bin/pi
@@ -186,6 +209,21 @@ failure under that same PATH. Its child PATH/HOME/config are disposable,
 no credential variables are inherited, and fixture Pi children are reaped on
 close. These are macOS GPUI-backend action-path checks, not a native-window or
 VoiceOver walkthrough; no concurrency warning or later-card behavior is added.
+
+SPI-019's native script drives the real macOS Send/Continue/Cancel controls
+with a barrier-controlled executable or **actual Pi 1.9.0 + a loopback model**.
+It holds A active in a symlink-selected Shared folder, checks that B's warning
+and Cancel produce no second process-start receipt or file effect, retries with
+Continue and holds both runs concurrently, then confirms two separate Git
+worktrees run concurrently without warning. Replies and relative writes come
+from the subprocess / actual Pi's bash tool, not from the model endpoint. A
+later turn verifies settled claims are released and idle children don't warn;
+close verifies owned children are reaped while an unrelated sentinel survives.
+Auth/trust/session configuration remains unchanged. Supplemental Cargo checks
+exercise eight simultaneous canonical/alias claims, independent Continue lease
+cleanup, invalid paths/shutdown, and the production GPUI Send path after missing
+Pi, prompt rejection, provider error, and process exit. The native script still
+fails on a nonzero native close exit, separately from its acceptance report.
 
 **Known native baseline limitation on macOS 27.2.1 / GPUI 0.3:** repeated native
 close checks can abort in AppKit with `NSRangeException` in
