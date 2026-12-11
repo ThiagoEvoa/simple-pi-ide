@@ -36,7 +36,11 @@ impl RootView {
     fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.quit_generation += 1;
         self.quit_dialog = None;
-        self.composer_focus.focus(window, cx);
+        // A retained Resume chooser restores its own focus when rendered.
+        // Never focus a composer that is absent behind that modal.
+        if self.resume_chooser.is_none() {
+            self.composer_focus.focus(window, cx);
+        }
         cx.notify();
     }
 

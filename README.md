@@ -51,6 +51,9 @@ SDK diagnostics. Discovery is cancelled on dismissal and window-owned children
 are reaped on close; results are bounded to 15 seconds, 2,000 associated rows
 and 4 MiB rather than silently truncating. Tab into the list and use arrows,
 Page Up/Down, Home/End to scroll; Tab to Cancel and Enter/Space to dismiss.
+The visible chooser owns keyboard focus on initial display, Retry and return
+from Quit → Stay Open. Listing updates retain focus within its controls; Escape
+dismisses the chooser without stopping a running chat.
 
 Acceptance (disposable profiles; actual macOS/Pi + loopback model):
 
@@ -66,12 +69,17 @@ The native tests create named CLI sessions in A/B and an IDE session using
 actual Pi, then drive Resume/Cancel, process restarts and native Remove/re-add.
 External assertions check A-only identities, the retained IDE cwd/parent,
 no sidebar imports, unchanged histories/mappings/configuration and an unrelated
-sentinel process. They also exercise empty state and corrupt-mapping recovery.
+sentinel process. They also exercise empty state, mouse/keyboard Retry after
+recovery and repeated failure, and keyboard dismissal after native Close,
+Cmd-Q/Cmd-W, menu Quit or native termination → Stay Open (pointer, Enter,
+Space and Escape). The actual Pi response is held at the disposable loopback
+model during the quit-return matrix, then released to settle normally.
 Scripted SDK-boundary GPUI tests additionally cover corrupt/skipped history,
 SDK failures, invalid directories, saved-parent precedence, missing history,
 keyboard scrolling and unchanged drafts. `--check-cancellation` additionally
-uses a scripted stalled Node boundary to verify responsive Cancel and native
-close reap only the owned discovery child. Normal session enumeration still
+uses a scripted stalled Node boundary to verify loading/quit-return focus,
+list/Cancel focus retention when results or errors arrive, and responsive Cancel
+and native close reaping only the owned discovery child. Normal enumeration still
 uses the actual Pi SDK. No remote-provider, VoiceOver or
 session-opening claim is made.
 

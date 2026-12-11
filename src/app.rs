@@ -2569,7 +2569,7 @@ impl Render for RootView {
             return self.render_quit_dialog(cx);
         }
         if self.resume_chooser.is_some() {
-            return self.render_resume(cx);
+            return self.render_resume(window, cx);
         }
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
@@ -2660,16 +2660,16 @@ impl Render for RootView {
                                     .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                                     .debug_selector(|| "resume-pi-session".to_owned())
                                     .child(text!("Resume Pi Session"))
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_resume(window, cx);
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_resume(cx);
                                     }))
                                     .on_key_down(cx.listener(
-                                        |this, event: &gpui::KeyDownEvent, window, cx| {
+                                        |this, event: &gpui::KeyDownEvent, _, cx| {
                                             if matches!(
                                                 event.keystroke.key.as_str(),
                                                 "enter" | "space"
                                             ) {
-                                                this.show_resume(window, cx);
+                                                this.show_resume(cx);
                                                 cx.stop_propagation();
                                             }
                                         },

@@ -19,7 +19,7 @@ impl Drop for ResumeChooser {
 }
 
 impl RootView {
-    pub(super) fn show_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_resume(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.selected_project() else {
             return;
         };
@@ -36,9 +36,6 @@ impl RootView {
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
         let cancelled = chooser.cancelled.clone();
-        // Retry replaces the chooser too. Transfer focus before dropping the
-        // previous handle so Escape and tab navigation work on every opening.
-        chooser.focus.focus(window, cx);
         self.resume_chooser = Some(chooser);
         let token = cancelled.clone();
         let listing = cx.background_spawn(async move {
@@ -67,8 +64,19 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn render_resume(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_resume(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
         let chooser = self.resume_chooser.as_ref().expect("chooser is open");
+        // The visible modal owns focus, not the action that happened to open
+        // it. This covers initial open, either Retry, async list updates and
+        // restoration after Quit/Stay Open. Preserve focus within the subtree
+        // so re-renders never reset keyboard navigation or scrolling.
+        if !chooser.focus.contains_focused(window, cx) {
+            chooser.focus.focus(window, cx);
+        }
         div().size_full().flex().flex_col().gap_3().p_4()
             .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("resume-dialog").role(gpui::Role::Dialog).aria_label("Resume Pi Session")
@@ -130,9 +138,9 @@ impl RootView {
                     .tab_index(0).tab_stop(true).cursor_pointer().child(text!("Retry listing"))
                     .debug_selector(|| "retry-resume".to_owned())
                     .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                    .on_click(cx.listener(|this, _, window, cx| this.show_resume(window, cx)))
-                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                        if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.show_resume(window, cx); cx.stop_propagation(); }
+                    .on_click(cx.listener(|this, _, _, cx| this.show_resume(cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.show_resume(cx); cx.stop_propagation(); }
                     }))))
                 .child(div().id("cancel-resume").role(gpui::Role::Button).aria_label("Cancel")
                     .tab_index(0).tab_stop(true).cursor_pointer().child(text!("Cancel"))
