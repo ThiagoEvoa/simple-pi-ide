@@ -76,6 +76,7 @@ gpui::actions!(
         SelectLeft,
         SelectRight,
         SelectAll,
+        HoldDraft,
         FocusNext,
         FocusPrevious,
         ToolUp,
@@ -313,7 +314,7 @@ struct Chat {
     message: String,
     readiness: Option<Readiness>,
     checking_pi: bool,
-    running_pi: bool,
+    run_state: RunState,
     session: Option<PiSession>,
     messages: Vec<ChatMessage>,
     tool_details: HashMap<usize, ToolDetails>,
@@ -343,7 +344,54 @@ struct ChatMessage {
     role: &'static str,
 }
 
+/// A run remains active until settlement, including the interval after a stop
+/// request. SPI-024 owns requesting/confirming Stop; it must not unlock Send
+/// merely because cancellation was requested.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RunState {
+    Idle,
+    Running,
+    #[allow(dead_code)] // Constructed by controlled lifecycle tests until SPI-024.
+    Stopping,
+}
+
+impl RunState {
+    fn is_active(self) -> bool {
+        self != Self::Idle
+    }
+
+    fn label(self) -> Option<&'static str> {
+        match self {
+            Self::Idle => None,
+            Self::Running => Some("Running"),
+            Self::Stopping => Some("Stopping"),
+        }
+    }
+}
+
 impl Chat {
+    fn is_busy(&self) -> bool {
+        self.checking_pi || self.run_state.is_active()
+    }
+
+    fn send_activity_reason(&self) -> Option<&'static str> {
+        if self.checking_pi {
+            Some(
+                "Send unavailable while Pi is being checked. Keep editing; your draft stays in this chat. Nothing else is sent, steered, or queued.",
+            )
+        } else {
+            match self.run_state {
+                RunState::Idle => None,
+                RunState::Running => Some(
+                    "Send unavailable while Pi is running. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run finishes.",
+                ),
+                RunState::Stopping => Some(
+                    "Send unavailable while Pi is stopping. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run stops.",
+                ),
+            }
+        }
+    }
+
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
         self.messages.truncate(start);
         self.messages.extend(
@@ -472,7 +520,7 @@ impl RootView {
             message: String::new(),
             readiness: None,
             checking_pi: false,
-            running_pi: false,
+            run_state: RunState::Idle,
             session: None,
             messages: Vec::new(),
             tool_details: HashMap::new(),
@@ -809,8 +857,7 @@ impl RootView {
         if approved.as_ref().map_or_else(
             || chat.message.trim().is_empty(),
             |pending| pending.prompt.trim().is_empty(),
-        ) || chat.checking_pi
-            || chat.running_pi
+        ) || chat.is_busy()
             || chat.connection_lost
             || chat.pending_send.is_some()
         {
@@ -921,7 +968,7 @@ impl RootView {
                         cx.notify();
                         return None;
                     }
-                    chat.running_pi = true;
+                    chat.run_state = RunState::Running;
                     chat.turn_serial += 1;
                     let turn_serial = chat.turn_serial;
                     let user_index = chat.messages.len();
@@ -975,7 +1022,9 @@ impl RootView {
                             .chats
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
-                            .filter(|chat| chat.running_pi && chat.turn_serial == turn_serial)
+                            .filter(|chat| {
+                                chat.run_state.is_active() && chat.turn_serial == turn_serial
+                            })
                         {
                             chat.replace_turn_entries(response_start, messages);
                             cx.notify();
@@ -993,10 +1042,10 @@ impl RootView {
                     .get_mut(&path)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
-                    if !chat.running_pi || chat.turn_serial != turn_serial {
+                    if !chat.run_state.is_active() || chat.turn_serial != turn_serial {
                         return;
                     }
-                    chat.running_pi = false;
+                    chat.run_state = RunState::Idle;
                     chat.completed_pi = result.accepted && result.error.is_none();
                     chat.run_error = result.error;
                     chat.connection_lost = !result.usable;
@@ -1137,7 +1186,17 @@ impl RootView {
                 .and_then(|context| context.shared_reason);
             let context_failed = matches!(chat.working_context, Some(Err(_)));
             let checking_pi = chat.checking_pi;
-            let busy = checking_pi || chat.running_pi;
+            let busy = chat.is_busy();
+            let send_label = if checking_pi {
+                "Checking Pi…"
+            } else {
+                match chat.run_state {
+                    RunState::Idle => "Send",
+                    RunState::Running => "Running…",
+                    RunState::Stopping => "Stopping…",
+                }
+            };
+            let activity_reason = chat.send_activity_reason();
             let warning = chat
                 .pending_send
                 .as_ref()
@@ -1285,7 +1344,10 @@ impl RootView {
                         .text_sm()
                         .text_color(rgb(TEXT_PRIMARY))
                         .track_focus(&focus)
-                        .key_context("ChatComposer")
+                        .key_context(if busy { "ChatComposer PiBusy" } else { "ChatComposer" })
+                        // Consume submission keys while busy without inserting a
+                        // newline or touching the draft. Shift-Enter still edits.
+                        .on_action(cx.listener(|_, _: &HoldDraft, _, _| {}))
                         .on_action(cx.listener(|this, _: &Backspace, window, cx| {
                             this.delete_composer(false, window, cx)
                         }))
@@ -1444,13 +1506,13 @@ impl RootView {
                 .child(
                     div().w_full().flex().gap_3().items_center()
                         .child(div().id("send-message").role(gpui::Role::Button)
-                            .aria_label(if checking_pi { "Checking Pi…" } else if busy { "Running…" } else { "Send" })
+                            .aria_label(send_label)
                             .tab_index(0).tab_stop(can_send)
-                            .aria_description(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" })
+                            .aria_description(activity_reason.unwrap_or(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" }))
                             .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
                             .text_color(rgb(TEXT_PRIMARY))
                             .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                            .child(text!(if checking_pi { "Checking Pi…" } else if busy { "Running…" } else { "Send" }))
+                            .child(text!(send_label))
                             .debug_selector(|| "send-message".to_string())
                             .when(can_send, |button| button.cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
@@ -1461,7 +1523,8 @@ impl RootView {
                                     }
                                 }))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
-                            .child(text!(if busy { "Pi is busy. Draft edits are kept for a later Send; nothing is queued." } else { "Send runs Pi in this chat's working folder. Chat content is in memory until you quit." }))),
+                            .id("send-guidance").role(gpui::Role::Status)
+                            .child(text!(activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Chat content is in memory until you quit.")))),
                 )
                 .when(chat.completed_pi && !busy, |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_SECONDARY))
@@ -1588,10 +1651,8 @@ impl RootView {
                                         // shared-folder warning or a settled/failed turn does not.
                                         let activity = if chat.checking_pi {
                                             Some("Checking Pi")
-                                        } else if chat.running_pi {
-                                            Some("Running")
                                         } else {
-                                            None
+                                            chat.run_state.label()
                                         };
                                         div()
                                             .flex_none()
@@ -2009,6 +2070,9 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("shift-left", SelectLeft, Some("ChatComposer")),
             gpui::KeyBinding::new("shift-right", SelectRight, Some("ChatComposer")),
             gpui::KeyBinding::new("cmd-a", SelectAll, Some("ChatComposer")),
+            gpui::KeyBinding::new("enter", HoldDraft, Some("ChatComposer && PiBusy")),
+            gpui::KeyBinding::new("cmd-enter", HoldDraft, Some("ChatComposer && PiBusy")),
+            gpui::KeyBinding::new("ctrl-enter", HoldDraft, Some("ChatComposer && PiBusy")),
         ]);
         cx.set_global(ComposerKeyBindings);
     }
@@ -2026,3 +2090,7 @@ pub fn open_main_window_with_pi(
         move |window, cx| cx.new(move |cx| RootView::new(state_dir, pi_launch, window, cx)),
     )
 }
+
+#[cfg(test)]
+#[path = "app/tests.rs"]
+mod tests;

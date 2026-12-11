@@ -179,6 +179,7 @@ cargo test --locked spi019 -- --nocapture
 cargo test --locked --test behavior spi020 -- --nocapture
 cargo test --locked --test behavior spi021 -- --nocapture
 cargo test --locked --test behavior spi022 -- --nocapture
+cargo test --locked --lib spi023 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
@@ -199,6 +200,7 @@ python3 tests/native_spi021.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /
 python3 tests/native_spi022.py --evidence-dir /tmp/spi022-scripted
 python3 tests/native_spi022.py --fail-b
 python3 tests/native_spi022.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi022-actual
+python3 tests/native_spi023.py --evidence-dir /tmp/spi023-native
 # Existing pending-readiness native close regression:
 python3 tests/native_spi014.py
 python3 tests/native_spi014.py --actual-pi /opt/homebrew/bin/pi
@@ -343,6 +345,31 @@ accessibility observations and app logs outside the source tree. Config/auth/
 trust/session state stays unchanged, both owned Pi children are reaped on native
 close (exit 0), and an unrelated sentinel survives. No remote model/auth-quality
 or VoiceOver claim is made; the known native close limitation below is not fixed.
+
+SPI-023 keeps the composer editable while this chat is checking/running/stopping,
+but Send is unavailable with a visible status explanation and the same reason
+in its accessible description. Enter, Command-Enter, and Control-Enter in a busy
+composer leave its exact draft unchanged; Shift-Enter remains an editing key.
+Idle Enter retains its existing newline behavior (no new Send shortcut).
+Drafts remain in memory keyed to their chat, not persisted across app restarts;
+settlement never auto-sends them. A later explicit Send uses the exact text,
+including whitespace.
+
+The SPI-023 native script drives the production composer/Send and same-project
+A/B chat rows against a **scripted Pi executable**. It holds a streaming turn
+and its post-`agent_end`/pre-settlement interval, attempts disabled Send and
+Enter/shortcuts, switches A/B repeatedly, finishes A while B is selected, then
+manually sends A's unchanged draft. Native accessibility trees and the external
+fixture's delivered-message inbox verify that only the initial prompt and the
+later explicit draft arrive: no steering or queued messages. The owned child is
+reaped on normal native close and an unrelated sentinel survives. Optional
+`--evidence-dir` saves the trees, inbox, and app log outside the source tree.
+The focused GPUI test additionally checks Unicode/whitespace, the control's
+accessible reason, and **controlled internal Running/Stopping → Idle lifecycle
+states** through the same composer/navigation/Send paths. This is not a native
+confirmed-Stop test: the Stop action and cancellation protocol belong to
+SPI-024 and are not implemented here. No actual-Pi, remote-provider, or
+VoiceOver claim is made for SPI-023.
 
 SPI-020 native runs reproduced the intermittent AppKit abort below after
 passing streaming acceptance and reaping the owned child while the unrelated
