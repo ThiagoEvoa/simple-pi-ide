@@ -15,6 +15,66 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Resume Pi Session listing (SPI-030)
+
+Select a project, then **Resume Pi Session**. The project-level chooser lists
+Pi sessions whose canonical cwd is exactly that project, plus surviving
+IDE sessions bound to that original parent by the saved SPI-029 mapping
+(including isolated/nested worktree cwd paths). Each row shows Pi's name or
+first message, identity, working folder, updated time, message count and history
+path. Saved parent ownership takes precedence over cwd; folders merely nested
+inside a project are not implicitly its sessions. Missing histories do not
+become ghost entries, and equivalent paths are deduplicated.
+
+This card is **listing only**: rows do not open sessions, restore history or
+import chats. **Cancel** or Escape leaves the sidebar/current draft unchanged.
+Session opening belongs to SPI-031. Pi has no reliable external-writer signal;
+a future handoff must close the CLI writer before opening the same history.
+Removing/re-adding the parent project or restarting the app does not erase its
+saved worktree/session association. Launch still selects no chat.
+
+Discovery runs off the UI thread through the **Node SDK bundled with the
+PATH-selected Pi 1.9 installation** (`SessionManager.listAll`), not a second
+history parser or a writable RPC conversation. `node` must also be on that
+PATH. The adapter checks the package’s 1.9.x version before relying on its
+store convention. Other versions, standalone binaries or wrappers without a
+discoverable SDK report an error; the IDE never guesses their session store. Pi's startup session-dir
+precedence is retained (`PI_CODING_AGENT_SESSION_DIR`, then Pi's `sessionDir`
+setting, then the default per-cwd store). Saved mappings also locate histories
+outside the current default store. No auth, extensions or prompts are loaded.
+
+The chooser distinguishes **Listing…**, **No Pi sessions associated with this
+project**, and **Could not list Pi sessions** with **Retry listing**. Invalid
+mappings/settings, unreadable stores, skipped/corrupt histories and SDK/startup
+failures are errors, never a successful empty result. It does not expose raw
+SDK diagnostics. Discovery is cancelled on dismissal and window-owned children
+are reaped on close; results are bounded to 15 seconds, 2,000 associated rows
+and 4 MiB rather than silently truncating. Tab into the list and use arrows,
+Page Up/Down, Home/End to scroll; Tab to Cancel and Enter/Space to dismiss.
+
+Acceptance (disposable profiles; actual macOS/Pi + loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 tests/native_spi030.py --actual-pi /opt/homebrew/bin/pi --check-cancellation --evidence-dir /tmp/spi030-actual
+python3 tests/native_spi030.py --actual-pi /opt/homebrew/bin/pi --shared --custom-store environment --evidence-dir /tmp/spi030-shared
+python3 tests/native_spi030.py --actual-pi /opt/homebrew/bin/pi --custom-store settings --evidence-dir /tmp/spi030-settings
+cargo test --locked --test behavior spi030
+```
+
+The native tests create named CLI sessions in A/B and an IDE session using
+actual Pi, then drive Resume/Cancel, process restarts and native Remove/re-add.
+External assertions check A-only identities, the retained IDE cwd/parent,
+no sidebar imports, unchanged histories/mappings/configuration and an unrelated
+sentinel process. They also exercise empty state and corrupt-mapping recovery.
+Scripted SDK-boundary GPUI tests additionally cover corrupt/skipped history,
+SDK failures, invalid directories, saved-parent precedence, missing history,
+keyboard scrolling and unchanged drafts. `--check-cancellation` additionally
+uses a scripted stalled Node boundary to verify responsive Cancel and native
+close reap only the owned discovery child. Normal session enumeration still
+uses the actual Pi SDK. No remote-provider, VoiceOver or
+session-opening claim is made.
+
 ## Persistent session ownership (SPI-029)
 
 Send opens a **persistent Pi conversation**, reads Pi 1.9's `get_state`
@@ -29,9 +89,9 @@ chat's `effective_cwd` (including the nested directory in an isolated worktree,
 or the source directory for Shared chats). This metadata is separate from
 `projects.json` and `worktrees/*/context.json`. **Remove Project**, re-add, and
 relaunch leave it, Pi history, worktrees, and edits intact. Working folders are
-not added as projects; no session listing or automatic IDE chat restore is added
-(SPI-030+). Relaunch still selects nothing. Older memory-only conversations
-cannot be recovered or retroactively associated by guessing from a cwd.
+not added as projects. Resume now lists associated sessions (SPI-030), but does
+not open or automatically restore IDE chats. Relaunch still selects nothing.
+Older memory-only conversations cannot be recovered or retroactively associated by guessing from a cwd.
 
 Writes run off the UI thread. A complete, synced temporary file is atomically
 published without replacement; per-session files avoid losing another chat's
@@ -286,7 +346,8 @@ queueing every token. Safety bounds apply to text and tools together (see below)
 Send becomes available after `agent_settled`, not merely `agent_end`; success
 shows **Pi response complete.** Provider failure, malformed output, or process
 exit retains already received text and shows safe failure guidance. Session
-association is persisted as described below; IDE resume controls remain later work.
+association is persisted as described above; Resume lists sessions, while
+session opening/history restore remain later work.
 The displayed transcript and unsent drafts are runtime-only; Pi history, project
 lists, working-context metadata, and session associations are persisted.
 

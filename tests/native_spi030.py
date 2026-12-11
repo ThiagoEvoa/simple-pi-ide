@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""SPI-030 actual macOS/Pi UI: project-scoped CLI and saved IDE session listing.
+
+cargo build --locked --bin simple-pi-ide
+python3 tests/native_spi030.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi030-actual
+Add --shared to cover a non-Git project. Default is a nested Git project.
+Uses a disposable Pi profile and loopback model; requires GUI/Accessibility.
+Uses real Pi CLI sessions, real IDE Send, Resume/Cancel and native remove/readd.
+Opening/resuming a listed session remains out of scope (SPI-031).
+"""
+import argparse
+import contextlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+from native_spi014 import alive, wait_for
+from native_spi022 import stop_owned_process
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--actual-pi', type=Path, required=True)
+    parser.add_argument('--app-binary', type=Path)
+    parser.add_argument('--evidence-dir', type=Path, required=True)
+    parser.add_argument('--shared', action='store_true')
+    parser.add_argument('--custom-store', choices=['environment', 'settings'])
+    parser.add_argument('--check-cancellation', action='store_true',
+                        help='Also exercise cancellation/close with a scripted stalled Node boundary')
+    args = parser.parse_args()
+    repo = Path(__file__).resolve().parents[1]
+    args.evidence_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='spi030-native.') as temporary, contextlib.ExitStack() as processes:
+        root = Path(temporary).resolve()
+        for name in ['home', 'agent', 'bin', 'repository/nested-project']:
+            (root / name).mkdir(parents=True)
+        project = root / 'repository/nested-project'
+        session_store = (root / 'home/custom-session-store' if args.custom_store == 'environment'
+                         else root / 'custom-session-store' if args.custom_store else root / 'agent/sessions')
+        marker = 'SPI030 disposable content'
+        (project / 'marker.txt').write_text(marker)
+        if not args.shared:
+            def git(*argv):
+                return subprocess.check_output(['/usr/bin/git', '-C', str(root / 'repository'), *argv], text=True).strip()
+            git('init', '-b', 'fixture')
+            git('add', '.')
+            git('-c', 'user.name=SPI030 fixture', '-c', 'user.email=fixture@example.invalid',
+                '-c', 'commit.gpgsign=false', 'commit', '-m', 'Disposable baseline')
+        state = root / 'home/Library/Application Support/simple-pi-ide'
+        state.mkdir(parents=True)
+        (state / 'projects.json').write_text(json.dumps([{'name': project.name, 'path': str(project)}]))
+        (root / 'bin/pi').symlink_to(args.actual_pi.resolve(strict=True))
+        node = Path(shutil.which('node')).resolve(strict=True)
+        if args.check_cancellation:
+            # Transparent for all normal Pi/SDK calls; only an explicit fixture
+            # marker stalls the owned helper. No installed executable is edited.
+            (root / 'bin/node').write_text(f"""#!/usr/bin/python3
+import os, sys, time
+from pathlib import Path
+if '--eval' in sys.argv and Path({str(root / 'stall-helper')!r}).exists():
+    Path({str(root / 'helper.pid')!r}).write_text(str(os.getpid()))
+    time.sleep(120)
+os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
+""")
+            (root / 'bin/node').chmod(0o755)
+        else:
+            (root / 'bin/node').symlink_to(node)
+        provider = subprocess.Popen(['/usr/bin/python3', str(repo / 'tests/support/spi015_provider.py'), 'marker.txt'],
+                                    stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        processes.callback(stop_owned_process, provider)
+        port = int(provider.stdout.readline())
+        (root / 'agent/settings.json').write_text(json.dumps({
+            'defaultProvider': 'spi030-local', 'defaultModel': 'fixture-reader', 'defaultThinkingLevel': 'off',
+            'defaultProjectTrust': 'ask', 'retry': {'enabled': False},
+            **({'sessionDir': str(session_store)} if args.custom_store == 'settings' else {})}))
+        (root / 'agent/auth.json').write_text('{}')
+        (root / 'agent/models.json').write_text(json.dumps({'providers': {'spi030-local': {
+            'baseUrl': f'http://127.0.0.1:{port}/v1', 'api': 'openai-completions',
+            'apiKey': 'fixture-not-a-secret', 'models': [{'id': 'fixture-reader', 'reasoning': False,
+                'input': ['text'], 'contextWindow': 32768, 'maxTokens': 1024,
+                'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}]}}}))
+        config = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+        driver = root / 'driver'
+        subprocess.run(['xcrun', 'swiftc', str(repo / 'tests/support/native_spi014.swift'), '-o', str(driver)], check=True)
+        sentinel = subprocess.Popen(['/bin/sleep', '300'])
+        processes.callback(stop_owned_process, sentinel)
+        observations = []
+        env = {'HOME': str(root / 'home'), 'PATH': f"{root / 'bin'}:/usr/bin:/bin",
+               'PI_CODING_AGENT_DIR': str(root / 'agent')}
+        if args.custom_store == 'environment':
+            env['PI_CODING_AGENT_SESSION_DIR'] = '~/custom-session-store'
+        app = None
+
+        def save():
+            (args.evidence_dir / 'observations.json').write_text(json.dumps(observations, indent=2))
+
+        def start():
+            nonlocal app
+            log = processes.enter_context((args.evidence_dir / f'app-{len(observations)}.log').open('wb'))
+            app = subprocess.Popen([str(args.app_binary or repo / 'target/debug/simple-pi-ide')], env=env, stdout=log, stderr=log)
+            processes.callback(stop_owned_process, app)
+
+        def action(op, arg=''):
+            return subprocess.check_output([str(driver), str(app.pid), op, arg], text=True)
+
+        def observe(stage, predicate):
+            last = ''
+            def probe():
+                nonlocal last
+                last = action('window-tree')
+                return last if predicate(last) else None
+            try:
+                result = wait_for(probe, stage, timeout=30)
+            except AssertionError:
+                observations.append({'stage': 'FAILED: ' + stage, 'tree': last})
+                save()
+                raise
+            observations.append({'stage': stage, 'tree': result})
+            save()
+            return result
+
+        def close():
+            action('close')
+            app.wait(timeout=8)
+            assert app.returncode == 0
+
+        cli_histories = {}
+
+        def check_list(stage):
+            action('click', project.name)
+            action('click', 'Resume Pi Session')
+            tree = observe(stage, lambda t: binding['session_id'] in t and 'SPI030 CLI A' in t)
+            assert 'SPI030 CLI B' not in tree and cli_b['id'] not in tree, tree
+            assert f"Working folder: {cwd}" in tree, tree
+            assert 'Saved IDE association' in tree
+            assert tree.count('Session: ') == 2, tree
+            action('click', 'Cancel')
+            after = observe(stage + ' cancel without imports', lambda t: 'Resume Pi Session' in t
+                            and 'Project: ' not in t)
+            assert 'SPI030 CLI A' not in after and 'SPI030 CLI B' not in after
+            assert 'Chat 2' not in after
+
+        def check_retained(stage):
+            for path, data in cli_histories.items():
+                assert path.read_bytes() == data, 'CLI history changed during listing/removal'
+            assert (project / 'marker.txt').read_text() == marker
+            assert cwd.is_dir() and (cwd / 'marker.txt').read_text() == marker
+            assert record_path.read_bytes() == binding_bytes
+            assert session_file.read_bytes() == history_bytes
+            assert all((root / 'agent' / key).read_bytes() == value for key, value in config.items())
+            assert sentinel.poll() is None
+            observations.append({'stage': stage, 'binding': binding, 'history_unchanged': True})
+            save()
+
+        start()
+        observe('production window', lambda t: project.name in t)
+        action('click', project.name)
+        action('click', 'Resume Pi Session')
+        observe('actual SDK empty state', lambda t: 'No Pi sessions associated with this project.' in t)
+        assert not session_store.exists(), 'empty enumeration must not create a store'
+        action('click', 'Cancel')
+        other = root / 'folder-b'
+        other.mkdir()
+        (other / 'marker.txt').write_text('SPI030 CLI B content')
+
+        def create_cli(folder, name):
+            before = set(session_store.rglob('*.jsonl'))
+            result = subprocess.run([str(args.actual_pi), '--print', '--name', name, 'Read marker.txt'],
+                                    cwd=folder, env=env, capture_output=True, timeout=90)
+            (args.evidence_dir / (name.replace(' ', '-') + '.log')).write_bytes(result.stdout + result.stderr)
+            assert result.returncode == 0, 'disposable Pi CLI failed; see evidence'
+            added = set(session_store.rglob('*.jsonl')) - before
+            assert len(added) == 1, added
+            path = added.pop()
+            data = path.read_bytes()
+            header = json.loads(data.splitlines()[0])
+            assert header['cwd'] == str(folder)
+            cli_histories[path] = data
+            return header
+
+        cli_a = create_cli(project, 'SPI030 CLI A')
+        cli_b = create_cli(other, 'SPI030 CLI B')
+        action('click', 'Resume Pi Session')
+        tree = observe('actual CLI A listed without unrelated CLI B', lambda t: 'SPI030 CLI A' in t)
+        assert cli_a['id'] in tree and cli_b['id'] not in tree and 'SPI030 CLI B' not in tree
+        assert tree.count('Session: ') == 1, tree
+        action('click', 'Cancel')
+        tree = observe('cancel CLI listing without sidebar import', lambda t: 'No chat selected' in t)
+        assert 'SPI030 CLI A' not in tree and 'Unsent chat' not in tree
+        action('click', 'New Chat')
+        tree = observe('prepared working context and Pi defaults', lambda t:
+                       'Next prompt model: spi030-local/fixture-reader' in t and
+                       ('Shared · isolation unavailable' if args.shared else '\nIsolated\n') in t)
+        cwd = Path(next(line.removeprefix('Effective working path: ') for line in tree.splitlines()
+                        if line.startswith('Effective working path: ')))
+        assert cwd == project if args.shared else cwd != project and cwd.name == project.name
+        assert not (state / 'session-associations').exists(), 'preview must not bind or save a session'
+        assert len(list(session_store.rglob('*.jsonl'))) == 2, 'preview must not save history'
+        action('click', 'Message composer')
+        subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "Read marker.txt"'],
+                       check=True, capture_output=True)
+        observe('editable draft', lambda t: 'Read marker.txt' in t)
+        action('click', 'Send')
+        observe('actual Pi read and settled reply', lambda t: 'Actual Pi read result:' in t
+                and marker in t and 'Pi response complete.' in t)
+        paths = list((state / 'session-associations').glob('*.json'))
+        assert len(paths) == 1, paths
+        record_path = paths[0]
+        binding_bytes = record_path.read_bytes()
+        binding = json.loads(binding_bytes)
+        assert binding['project_path'] == str(project)
+        assert binding['effective_cwd'] == str(cwd)
+        session_file = Path(binding['session_file'])
+        assert session_file.is_relative_to(session_store)
+        history_bytes = session_file.read_bytes()
+        header = json.loads(history_bytes.splitlines()[0])
+        assert header['type'] == 'session' and header['id'] == binding['session_id']
+        assert header['cwd'] == str(cwd), header
+        (args.evidence_dir / 'binding.json').write_bytes(binding_bytes)
+        (args.evidence_dir / 'session.jsonl').write_bytes(history_bytes)
+        check_retained('Pi identity matches app-owned original parent/cwd')
+        check_list('actual CLI A and IDE session scoped to A')
+        record_path.write_text('{}')
+        action('click', 'Resume Pi Session')
+        tree = observe('corrupt mapping is an enumeration error, not empty', lambda t: 'Could not list Pi sessions' in t)
+        assert 'No Pi sessions associated with this project.' not in tree
+        record_path.write_bytes(binding_bytes)
+        action('click', 'Retry listing')
+        observe('retry after fixing mapping restores actual sessions', lambda t: binding['session_id'] in t)
+        action('click', 'Cancel')
+        close()
+        start()
+        observe('process restart without implicit chat resume', lambda t: project.name in t and 'No chat selected' in t)
+        check_list('actual Resume listing after process restart')
+        check_retained('restart retains association and Pi history')
+        action('click', 'Remove Project')
+        observe('project removed visibly', lambda t: 'No projects yet' in t)
+        assert json.loads((state / 'projects.json').read_text()) == []
+        check_retained('project removal retains association and worktree')
+        close()
+        start()
+        observe('restart while project absent', lambda t: 'No projects yet' in t)
+        check_retained('association survives restart without parent in sidebar')
+        action('click', 'Add Project')
+        # Drive the native NSOpenPanel via its normal Go to Folder keyboard flow.
+        subprocess.run(['osascript', '-e', 'tell application "System Events"', '-e', 'delay 0.5',
+                        '-e', 'keystroke "g" using {command down, shift down}', '-e', 'delay 0.4',
+                        '-e', f'keystroke {json.dumps(str(project))}', '-e', 'key code 36', '-e', 'delay 0.6',
+                        '-e', 'key code 36', '-e', 'end tell'], check=True, capture_output=True)
+        observe('project readded through native folder picker', lambda t: project.name in t and 'No projects yet' not in t)
+        projects = json.loads((state / 'projects.json').read_text())
+        assert len(projects) == 1 and projects[0]['path'] == str(project), projects
+        check_list('surviving IDE session discoverable after remove/readd')
+        check_retained('readd retains original association without extra working-folder projects')
+        if args.check_cancellation:
+            (root / 'stall-helper').touch()
+            def stalled_listing():
+                (root / 'helper.pid').unlink(missing_ok=True)
+                action('click', 'Resume Pi Session')
+                child = int(wait_for(lambda: (root / 'helper.pid').read_text() if (root / 'helper.pid').exists() else None,
+                                     'scripted stalled helper PID'))
+                parent = subprocess.check_output(['/bin/ps', '-o', 'ppid=', '-p', str(child)], text=True).strip()
+                assert int(parent) == app.pid and alive(child)
+                observe('scripted Node stall leaves listing UI responsive', lambda t: 'Listing Pi sessions…' in t)
+                return child
+            child = stalled_listing()
+            action('click', 'Cancel')
+            observe('cancel during scripted Node stall restores workspace', lambda t: 'No chat selected' in t)
+            wait_for(lambda: not alive(child), 'cancel terminates and reaps only owned helper')
+            observations.append({'stage': 'scripted Node cancellation reaped owned helper', 'pid': child})
+            assert sentinel.poll() is None
+            child = stalled_listing()
+            close()
+            assert not alive(child), 'window close must reap owned listing helper'
+            assert sentinel.poll() is None
+            observations.append({'stage': 'native close reaped scripted stalled Node helper', 'pid': child})
+        else:
+            close()
+        observations.append({'stage': 'PASS', 'pi': subprocess.check_output([str(args.actual_pi), '--version'], text=True).strip(),
+                             'mode': 'shared' if args.shared else 'nested-isolated', 'store': args.custom_store or 'default',
+                             'limits': 'Listing only; session opening remains SPI-031. No remote-provider or VoiceOver claim'})
+        save()
+        print(f'PASS SPI030 actual Pi/native {"shared" if args.shared else "nested-isolated"}: session identity, '
+              f'CLI A/B scoping, IDE listing, cancel/no imports, empty/error/retry, native remove/readd, unchanged histories; evidence {args.evidence_dir}')
+
+
+if __name__ == '__main__':
+    main()
