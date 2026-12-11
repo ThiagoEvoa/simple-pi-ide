@@ -19,6 +19,8 @@ fn main() {
         // documented command always starts a fresh app.
         .with_quit_mode(gpui::QuitMode::LastWindowClosed)
         .run(|cx: &mut gpui::App| {
+            #[cfg(target_os = "macos")]
+            app::install_native_quit_handler(cx);
             app::open_main_window(cx).detach_and_log_err(cx);
             cx.activate(true);
         });
