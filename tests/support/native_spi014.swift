@@ -103,5 +103,12 @@ if action == "click" {
         }
         for child in (attr(element, kAXChildrenAttribute) as? [AXUIElement] ?? []) { walk(child) }
     }
-    walk(app)
+    if argument.isEmpty {
+        walk(app)
+    } else {
+        guard let target = find(app, argument) else {
+            fatalError("No accessible subtree: \(argument)")
+        }
+        walk(target)
+    }
 }

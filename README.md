@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders and streaming and tools (SPI-015–SPI-021)
+## Per-chat working folders, streaming, tools and activity (SPI-015–SPI-022)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -126,6 +126,15 @@ association and stop/resume controls belong to later cards.
 Chat content/drafts are runtime-only; project lists and isolated working-context
 metadata are persisted.
 
+Sidebar chats show **Checking Pi…** during readiness and **Running…** until
+settlement or failure, including when another chat or project is selected.
+Activity, the retained Pi conversation, and incoming output belong to the
+original project/chat and turn, not the selected view. Switching via project
+headers or chat rows never cancels a run or redirects its events. Returning to
+a chat after background completion shows its full accumulated transcript and
+completion/error state; its activity indicator clears independently of other
+runs. This does not add stop controls, draft management, or session restore.
+
 Tool execution entries (SPI-021) follow Pi's `tool_execution_start/update/end`
 lifecycle, correlated by `toolCallId`, in call-start order among assistant text.
 Each shows **Running**, **Completed**, or **Error** independently of the overall
@@ -154,7 +163,7 @@ these entries. RPC safety limits are explicit: 4 MiB per record,
 8 MiB per turn (including retained progress), and 4096 entries/updates/blocks.
 Exceeding a limit closes the connection with visible guidance and retains
 previously admitted content without silently truncating it. Whole-session
-persistence, a command chooser, and run-switching controls are not added.
+persistence, a command chooser, and stop/resume controls are not added.
 
 ### Behavior checks
 
@@ -169,6 +178,7 @@ cargo test --locked --test behavior spi018 -- --nocapture
 cargo test --locked spi019 -- --nocapture
 cargo test --locked --test behavior spi020 -- --nocapture
 cargo test --locked --test behavior spi021 -- --nocapture
+cargo test --locked --test behavior spi022 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
@@ -186,6 +196,9 @@ python3 tests/native_spi020.py
 python3 tests/native_spi020.py --actual-pi /opt/homebrew/bin/pi
 python3 tests/native_spi021.py
 python3 tests/native_spi021.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi021-actual
+python3 tests/native_spi022.py --evidence-dir /tmp/spi022-scripted
+python3 tests/native_spi022.py --fail-b
+python3 tests/native_spi022.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi022-actual
 # Existing pending-readiness native close regression:
 python3 tests/native_spi014.py
 python3 tests/native_spi014.py --actual-pi /opt/homebrew/bin/pi
@@ -312,6 +325,24 @@ outside the source tree. Backend action-path
 checks also cover interleaved/nested call IDs, image JSON/empty results,
 malformed events, mismatched identity, child exit, missing terminal results,
 and transcript limits. No personal credentials or remote model calls are used.
+
+SPI-022's native script starts A and B in different disposable projects through
+production **New Chat / Send**, independently gates their streamed chunks, and
+repeatedly switches via both chat rows and project headers. Native accessibility
+asserts the scoped activity labels next to the correct chats (including readiness
+while another project is selected), no activity/output on a third unsent chat,
+and no cross-chat text or completion state. A finishes while B is selected;
+returning to A shows its entire response once while B still runs. B then settles
+or, with `--fail-b`, fails in the background without changing A's outcome. The
+scripted executable and **installed Pi 1.9.0 + a concurrent loopback SSE model**
+passed both the success and background-failure scenarios (scripted child exit,
+actual Pi SSE parsing failure). The backend behavior test covers
+completed/failed transcripts and navigation with
+pre-released gates, not concurrent timing. Optional `--evidence-dir` saves native
+accessibility observations and app logs outside the source tree. Config/auth/
+trust/session state stays unchanged, both owned Pi children are reaped on native
+close (exit 0), and an unrelated sentinel survives. No remote model/auth-quality
+or VoiceOver claim is made; the known native close limitation below is not fixed.
 
 SPI-020 native runs reproduced the intermittent AppKit abort below after
 passing streaming acceptance and reaping the owned child while the unrelated

@@ -303,8 +303,11 @@ pub struct RootView {
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
-/// Runtime chat and Pi conversation. Isolated context metadata is durable;
-/// saved sessions and chat restoration remain separate responsibilities.
+/// Runtime chat and Pi conversation. Activity/transcript state belongs here,
+/// never to the selected view. Detached Send tasks capture (project path, chat
+/// id, turn_serial), so navigation only changes which transcript is rendered.
+/// Isolated context metadata is durable; saved sessions and chat restoration
+/// remain separate responsibilities.
 struct Chat {
     id: u64,
     message: String,
@@ -1579,6 +1582,17 @@ impl RootView {
                                         let keyboard_owner = owner.clone();
                                         let selected = self.selected_chat.as_ref()
                                             .is_some_and(|(path, selected_id)| path == &owner && *selected_id == id);
+                                        let title = format!("{} {} in {}", if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }, id + 1, project.name);
+                                        // Read the owning chat even when another project/chat is
+                                        // selected. Checking counts as activity, but a dismissed
+                                        // shared-folder warning or a settled/failed turn does not.
+                                        let activity = if chat.checking_pi {
+                                            Some("Checking Pi")
+                                        } else if chat.running_pi {
+                                            Some("Running")
+                                        } else {
+                                            None
+                                        };
                                         div()
                                             .flex_none()
                                             .w_full()
@@ -1595,9 +1609,18 @@ impl RootView {
                                                 .border_color(rgb(TEXT_PRIMARY)))
                                             .child(text!(if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }))
                                             .child(text!(format!(" {}", id + 1)))
+                                            .when_some(activity, |row, activity| row.child(
+                                                div()
+                                                    .text_xs()
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .id(format!("chat-activity-{id}"))
+                                                    .role(gpui::Role::Group)
+                                                    .aria_label(format!("{activity} · {title}"))
+                                                    .child(text!(format!(" · {activity}…")))
+                                            ))
                                             .id(format!("unsent-chat-{id}"))
                                             .role(gpui::accesskit::Role::Tab)
-                                            .aria_label(format!("{} {} in {}", if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }, id + 1, project.name))
+                                            .aria_label(title)
                                             .aria_selected(selected)
                                             .tab_index(order as isize)
                                             .focus_visible(|style| style.border_color(rgb(TEXT_PRIMARY)))
