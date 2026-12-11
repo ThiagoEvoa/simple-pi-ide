@@ -19,6 +19,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from support.session_assertions import assert_bound_sessions
 from native_spi014 import alive, wait_for
 
 
@@ -64,13 +65,16 @@ def main():
         else:
             (root / 'bin/pi').write_text(f'''#!/usr/bin/python3
 import json, os, sys, time
+import uuid
+session_id = str(uuid.uuid4())
+identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 from pathlib import Path
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 selected = {{'provider':'fixture','id':'configured'}}
 for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
-    if kind == 'get_state': data = {{'model':selected, 'thinkingLevel': 'off'}}
+    if kind == 'get_state': data = {{**identity, 'model':selected, 'thinkingLevel': 'off'}}
     elif kind == 'get_available_thinking_levels': data = {{'levels':['off']}}
     elif kind == 'get_available_models': data = {{'models':[selected]}}
     else: data = {{'disposition':'started'}}
@@ -84,7 +88,7 @@ for line in sys.stdin:
         print(json.dumps({{'type':'agent_settled','aborted':False}}), flush=True)
 ''')
             (root / 'bin/pi').chmod(0o755)
-        config_before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+        config_before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
         sentinel = subprocess.Popen(['/bin/sleep', '90'])
         app = None
         try:
@@ -127,11 +131,11 @@ for line in sys.stdin:
                 assert (project / fixture_name).read_text() == fixture_text
                 assert all((root / 'agent' / name).read_bytes() == value for name, value in config_before.items())
                 assert not (root / 'agent/trust.json').exists()
-                assert not (root / 'agent/sessions').exists()
+                assert_bound_sessions(state, root / 'agent', actual_pi=bool(args.actual_pi))
                 mode = 'actual Pi + loopback model' if args.actual_pi else 'scripted Pi'
                 print(f"PASS SPI015 native Send acceptance ({mode}): cwd={project.resolve()}; "
                       f"fixture={fixture_text}; ordered transcript; edited draft retained; "
-                      "auth/trust/session unchanged", flush=True)
+                      "auth/trust unchanged; sent sessions bound", flush=True)
                 action('close')
                 app.wait(timeout=5)
                 assert all(not alive(pid) for pid in children), 'owned Pi must be reaped'

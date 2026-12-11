@@ -998,7 +998,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     );
     assert!(
         opened.iter().any(|text| text
-            == "Send runs Pi in this chat's working folder. Chat content is in memory until you quit.")
+            == "Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.")
             && vctx.debug_bounds("pi-readiness").is_none(),
         "opening a draft must not check or run Pi: {opened:?}"
     );
@@ -2054,8 +2054,11 @@ fn install_readiness_pi(fixture: &DisposableFixture, outcome: &str) {
     let script = format!(
         r#"#!/usr/bin/python3
 import json, os, sys, time
+import os, uuid
+session_id = str(uuid.uuid4())
+identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 outcome = {outcome:?}
-if sys.argv[1:] != ['--mode', 'rpc', '--no-session']:
+if sys.argv[1:] not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
     sys.exit(2)
 if not os.path.isfile('MARKER.txt'):
     sys.exit(3)
@@ -2079,7 +2082,7 @@ for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
     if kind == 'get_state':
-        data = {{}} if outcome == 'no-model' else {{'model': selected, 'thinkingLevel': 'off'}}
+        data = {{}} if outcome == 'no-model' else {{**identity, 'model': selected, 'thinkingLevel': 'off'}}
     elif kind == 'get_available_thinking_levels':
         data = {{'levels': ['off']}}
     elif kind == 'get_available_models':
@@ -2265,7 +2268,7 @@ async fn spi014_missing_pi_and_provider_have_distinct_guidance_and_draft_retries
     assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
     assert!(
         !fixture.root().join("pi-agent/sessions").exists(),
-        "shared chats are in memory only"
+        "scripted boundary does not write real Pi history"
     );
 }
 
@@ -2506,10 +2509,13 @@ fn install_chat_pi(fixture: &DisposableFixture, outcome: &str) {
     let script = format!(
         r#"#!/usr/bin/python3
 import json, os, sys
+import os, uuid
+session_id = str(uuid.uuid4())
+identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 with open({receipt:?}, 'w') as f:
     json.dump({{'pid': os.getpid(), 'cwd': os.getcwd()}}, f)
 outcome = {outcome:?}
-if sys.argv[1:] != ['--mode', 'rpc', '--no-session']:
+if sys.argv[1:] not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
     sys.exit(2)
 selected = {{'provider': 'fixture', 'id': 'configured'}}
 def emit(record):
@@ -2520,7 +2526,7 @@ for line in sys.stdin:
     kind = request['type']
     data = {{}}
     if kind == 'get_state':
-        data = {{'model': selected, 'thinkingLevel': 'off'}}
+        data = {{**identity, 'model': selected, 'thinkingLevel': 'off'}}
     elif kind == 'get_available_thinking_levels':
         data = {{'levels': ['off']}}
     elif kind == 'get_available_models':
@@ -2935,6 +2941,9 @@ fn install_inspecting_pi(fixture: &DisposableFixture, inspection: &str) {
     let script = format!(
         r#"#!/usr/bin/python3
 import json, sys
+import os, uuid
+session_id = str(uuid.uuid4())
+identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 selected = {{'provider': 'fixture', 'id': 'configured'}}
 def emit(record):
     print(json.dumps(record), flush=True)
@@ -2943,7 +2952,7 @@ for line in sys.stdin:
     kind = request['type']
     data = {{}}
     if kind == 'get_state':
-        data = {{'model': selected, 'thinkingLevel': 'off'}}
+        data = {{**identity, 'model': selected, 'thinkingLevel': 'off'}}
     elif kind == 'get_available_thinking_levels':
         data = {{'levels': ['off']}}
     elif kind == 'get_available_models':
@@ -4781,12 +4790,14 @@ async fn spi021_interleaved_tools_keep_call_identity_and_inspectable_nontext_con
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = r#"#!/usr/bin/python3
-import json, sys
+import json, sys, os, uuid
+session_id = str(uuid.uuid4())
+identity = {'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}
 def emit(v): print(json.dumps(v), flush=True)
 model = {'provider': 'fixture', 'id': 'interleaved'}
 for line in sys.stdin:
     r = json.loads(line)
-    data = {'model':model, 'thinkingLevel': 'off'} if r['type'] == 'get_state' else ({'levels':['off']} if r['type'] == 'get_available_thinking_levels' else {'models':[model]})
+    data = {**identity, 'model':model, 'thinkingLevel': 'off'} if r['type'] == 'get_state' else ({'levels':['off']} if r['type'] == 'get_available_thinking_levels' else {'models':[model]})
     emit({'id':r['id'], 'type':'response', 'command':r['type'], 'success':True, 'data':data})
     if r['type'] != 'prompt': continue
     emit({'type':'tool_execution_start','toolCallId':'outer','toolName':'one','args':{'choice':'first'}})
@@ -5070,13 +5081,16 @@ fn install_spi026_profile(fixture: &DisposableFixture, profile: serde_json::Valu
     let script = format!(
         r#"#!/usr/bin/python3
 import json, sys
+import os, uuid
+session_id = str(uuid.uuid4())
+identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 from pathlib import Path
 root = Path({root:?})
 profile = json.loads((root / 'profile.json').read_text())
 for line in sys.stdin:
     r = json.loads(line)
     kind = r['type']
-    data = {{'get_state': profile['state'], 'get_available_models': {{'models': profile['models']}},
+    data = {{'get_state': dict(profile['state'], **identity), 'get_available_models': {{'models': profile['models']}},
              'get_available_thinking_levels': {{'levels': profile['levels']}}}}.get(kind)
     if kind == 'prompt':
         (root / 'inbox.json').write_text(json.dumps({{'message': r['message'], 'state': profile['state']}}))
@@ -5816,6 +5830,239 @@ async fn spi028_removed_rejected_or_clamped_thinking_cannot_deliver_a_substitute
         window
             .update(cx, |_, window, _| window.remove_window())
             .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+fn install_spi029_boundary(fixture: &DisposableFixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("pi"), include_str!("support/spi029_rpc.py")).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// The UI creates/sends two isolated chats; external durable records, not
+/// private storage helpers, must retain their original parent across restart.
+#[gpui::test]
+async fn spi029_session_bindings_survive_restart_and_project_remove_readd(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_spi029_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch.clone()).await;
+    let state = fixture.root().join("state");
+    let bindings = state.join("session-associations");
+    assert!(
+        !bindings.exists(),
+        "New Chat preview is not a saved conversation"
+    );
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let mut records = Vec::new();
+    let mut saved_histories = Vec::new();
+    for turn in 0..2 {
+        if turn > 0 {
+            let button = vctx.debug_bounds("new-chat-action").unwrap();
+            vctx.simulate_click(button.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            vctx.simulate_input("Second isolated chat");
+        }
+        let cwd = effective_path(cx, &window);
+        settle_for_a11y(cx, &mut vctx);
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible.iter().any(|t| t.starts_with("SPI029 saved ")),
+            "{visible:?}"
+        );
+        let receipt: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.root().join("delivered.json")).unwrap())
+                .unwrap();
+        assert_eq!(receipt["cwd"], cwd.display().to_string());
+        let id = receipt["sessionId"].as_str().unwrap();
+        let path = bindings.join(format!("{id}.json"));
+        let bytes =
+            std::fs::read(&path).expect("Send must persist Pi identity -> parent project + cwd");
+        let record: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(record["session_id"], id);
+        assert_eq!(record["project_path"], project.display().to_string());
+        assert_eq!(record["effective_cwd"], cwd.display().to_string());
+        assert_eq!(record["session_file"], receipt["sessionFile"]);
+        assert_eq!(
+            record, receipt["binding_at_delivery"],
+            "ownership must already be durable at prompt delivery"
+        );
+        assert!(cwd.is_dir());
+        saved_histories.push((
+            std::path::PathBuf::from(receipt["sessionFile"].as_str().unwrap()),
+            std::fs::read(receipt["sessionFile"].as_str().unwrap()).unwrap(),
+        ));
+        records.push((path, bytes));
+    }
+    assert_ne!(records[0].0, records[1].0);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    vctx.simulate_accessibility_activation();
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *reopened)
+            .iter()
+            .any(|t| t == "No chat selected")
+    );
+    // SPI-030 listing/resume UI does not exist yet. Assert the retained mapping
+    // available to that future flow; don't implement or pretend to drive it.
+    click_sidebar_item(cx, &mut vctx, "remove-project-control");
+    assert!(
+        read_a11y_texts(cx, *reopened)
+            .iter()
+            .any(|t| t == "No projects yet")
+    );
+    for (path, bytes) in &records {
+        assert_eq!(&std::fs::read(path).unwrap(), bytes);
+    }
+    reopened
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![project.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    let projects: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("projects.json")).unwrap()).unwrap();
+    assert_eq!(
+        projects.as_array().unwrap().len(),
+        1,
+        "working folders are not extra projects"
+    );
+    assert_eq!(projects[0]["path"], project.display().to_string());
+    for (path, bytes) in records.into_iter().chain(saved_histories) {
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            bytes,
+            "removal/readd must not rewrite history or bindings"
+        );
+    }
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi029_unsavable_or_invalid_identity_blocks_delivery_and_retry_preserves_draft(
+    cx: &mut TestAppContext,
+) {
+    for blocker in [
+        "storage",
+        "missing-identity",
+        "invalid-identity",
+        "relative-session-file",
+    ] {
+        let fixture = DisposableFixture::create();
+        install_spi029_boundary(&fixture);
+        if blocker != "storage" {
+            std::fs::write(fixture.root().join(blocker), "").unwrap();
+        }
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let bindings = fixture.root().join("state/session-associations");
+        if blocker == "storage" {
+            std::fs::write(&bindings, "blocked storage").unwrap();
+        }
+        click_send_and_assert(
+            cx,
+            &window,
+            &mut vctx,
+            "Could not save this Pi session’s project association.",
+        );
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+        assert!(!fixture.root().join("delivered.json").exists());
+        assert!(!fixture.root().join("pi-agent/sessions").exists());
+        if blocker == "storage" {
+            std::fs::remove_file(&bindings).unwrap();
+        } else {
+            std::fs::remove_file(fixture.root().join(blocker)).unwrap();
+        }
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.starts_with("SPI029 saved "))
+        );
+        assert!(fixture.root().join("delivered.json").is_file());
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi029_conflicting_or_corrupt_binding_cannot_reassign_a_session_or_deliver(
+    cx: &mut TestAppContext,
+) {
+    for corrupt in [false, true] {
+        let fixture = DisposableFixture::create();
+        install_spi029_boundary(&fixture);
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let receipt = std::fs::read(fixture.root().join("delivered.json")).unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
+        let path = fixture
+            .root()
+            .join("state/session-associations")
+            .join(format!("{}.json", data["sessionId"].as_str().unwrap()));
+        let original = std::fs::read(&path).unwrap();
+        let history = std::fs::read(data["sessionFile"].as_str().unwrap()).unwrap();
+        let mut record: serde_json::Value = serde_json::from_slice(&original).unwrap();
+        record["project_path"] = serde_json::json!(fixture.root().join("other-project"));
+        let conflict = if corrupt {
+            b"broken json".to_vec()
+        } else {
+            serde_json::to_vec(&record).unwrap()
+        };
+        std::fs::write(&path, &conflict).unwrap();
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+        vctx.simulate_input("Second prompt must wait");
+        settle_for_a11y(cx, &mut vctx);
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.starts_with("Could not save this Pi session’s project association."))
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), conflict);
+        assert_eq!(
+            std::fs::read(fixture.root().join("delivered.json")).unwrap(),
+            receipt
+        );
+        assert_eq!(
+            std::fs::read(data["sessionFile"].as_str().unwrap()).unwrap(),
+            history
+        );
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "Second prompt must wait", 23);
+        // The user repairs their disposable metadata; retry must retain the
+        // same Pi conversation/identity, not create another history.
+        std::fs::write(&path, original).unwrap();
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let retry: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(fixture.root().join("delivered.json")).unwrap())
+                .unwrap();
+        assert_eq!(retry["sessionId"], data["sessionId"]);
+        assert_eq!(retry["prompt"], "Second prompt must wait");
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
         cx.run_until_parked();
     }
 }

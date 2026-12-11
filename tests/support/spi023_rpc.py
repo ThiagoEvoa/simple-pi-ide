@@ -4,11 +4,14 @@ import json
 import os
 from pathlib import Path
 import sys
+import uuid
+session_id = str(uuid.uuid4())
+identity = {'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}
 import threading
 import time
 
 root = Path(os.environ['SPI023_CONTROL_DIR'])
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 model = {'provider': 'spi023-fixture', 'id': 'drafts'}
 lock = threading.Lock()
 inbox = []
@@ -45,7 +48,7 @@ for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
     if kind == 'get_state':
-        data = {'model': model, 'thinkingLevel': 'off'}
+        data = {**identity, 'model': model, 'thinkingLevel': 'off'}
     elif kind == 'get_available_thinking_levels':
         data = {'levels': ['off']}
     elif kind == 'get_available_models':

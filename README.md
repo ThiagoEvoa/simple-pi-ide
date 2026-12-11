@@ -15,6 +15,54 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Persistent session ownership (SPI-029)
+
+Send opens a **persistent Pi conversation**, reads Pi 1.9's `get_state`
+`sessionId`/`sessionFile`, and saves an app-owned association **before delivering
+a prompt**. Read-only New Chat/model previews remain `--no-session` and create
+neither a binding nor saved history. Pi alone writes its normal JSONL history;
+the IDE never rewrites its header, cwd, or messages.
+
+Each app-local `session-associations/<Pi-session-UUID>.json` contains `version: 1`,
+`session_id`, `session_file`, the original canonical `project_path`, and the
+chat's `effective_cwd` (including the nested directory in an isolated worktree,
+or the source directory for Shared chats). This metadata is separate from
+`projects.json` and `worktrees/*/context.json`. **Remove Project**, re-add, and
+relaunch leave it, Pi history, worktrees, and edits intact. Working folders are
+not added as projects; no session listing or automatic IDE chat restore is added
+(SPI-030+). Relaunch still selects nothing. Older memory-only conversations
+cannot be recovered or retroactively associated by guessing from a cwd.
+
+Writes run off the UI thread. A complete, synced temporary file is atomically
+published without replacement; per-session files avoid losing another chat's
+binding. Repeated Sends verify the same binding rather than rewriting it. A
+missing/invalid Pi identity, storage error, or corrupt/conflicting existing
+binding blocks delivery, retains the draft and idle conversation for retry, and
+shows safe guidance. Check app-state storage permissions/free space first; Pi
+must expose a UUID `sessionId` and absolute `sessionFile`. Never delete or change
+an association merely to resolve a conflict without checking its original owner.
+A lazily allocated Pi session file need not exist before its first conversation
+entry; metadata can therefore precede saved history after a rejected Send.
+
+Acceptance (disposable profiles; actual macOS/Pi + loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 tests/native_spi029.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi029-actual
+python3 tests/native_spi029.py --actual-pi /opt/homebrew/bin/pi --shared --evidence-dir /tmp/spi029-shared
+cargo test --locked --test behavior spi029
+```
+
+The native tests drive New Chat/Send, process restarts, Remove Project, and
+re-add via the native folder picker. External assertions match the real Pi
+history's identity/cwd to the original parent binding and verify byte-unchanged
+history/metadata across removal/re-add. Supplemental actual Pi RPC resumes use
+the retained file/cwd and recover the same identity/messages after restart and
+re-add; this is **not** a claim of an unavailable IDE resume UI. Scripted GPUI
+action-path checks additionally cover two isolated chats, Shared retry after
+storage failure, missing/invalid identities, and corrupt/conflicting bindings.
+No remote-provider, VoiceOver, or later-card session-listing claim is made.
+
 ## Pi defaults, choices, and next-prompt settings (SPI-026–SPI-028)
 
 New Chat reads Pi's effective startup model and thinking level in the chat's
@@ -186,7 +234,7 @@ thread, bounded to 60 seconds per command. Partial worktrees are preserved on
 failure; retry allocates a fresh context rather than erasing a partial checkout.
 
 The app discovers `pi` on its inherited `PATH` and starts
-`pi --mode rpc --no-session` in the chat's effective working directory, never in
+`pi --mode rpc` in the chat's effective working directory, never in
 the app's cwd. Relative/missing saved paths cannot send. A retained conversation
 also rejects a moved/replaced folder rather than continuing at a stale cwd.
 Pi retains control of inherited settings, providers, and project trust; the IDE
@@ -195,7 +243,8 @@ Readiness checks configured availability, not remote credential validity.
 Missing/unlaunchable Pi, unavailable provider/model, startup/protocol failure,
 and timeout show distinct guidance and leave the draft editable for retry.
 
-Each chat keeps one in-memory Pi conversation until quit. On submission the
+Each chat keeps one live Pi process until quit; Pi saves sent conversations in
+its normal session store. Read-only previews still use `--no-session`. On submission the
 captured draft is cleared; newer edits made during readiness or a run remain
 editable and are never queued or sent automatically. A rejected prompt is
 retained, with acceptance status shown; provider errors use safe guidance rather
@@ -236,10 +285,10 @@ queueing every token. Safety bounds apply to text and tools together (see below)
 
 Send becomes available after `agent_settled`, not merely `agent_end`; success
 shows **Pi response complete.** Provider failure, malformed output, or process
-exit retains already received text and shows safe failure guidance. Saved-session
-association and resume controls belong to later cards.
-Chat content/drafts are runtime-only; project lists and isolated working-context
-metadata are persisted.
+exit retains already received text and shows safe failure guidance. Session
+association is persisted as described below; IDE resume controls remain later work.
+The displayed transcript and unsent drafts are runtime-only; Pi history, project
+lists, working-context metadata, and session associations are persisted.
 
 Sidebar chats show **Checking Pi…** during readiness and **Running…** until
 settlement or failure, including when another chat or project is selected.
@@ -272,13 +321,13 @@ generic display content. Pi 1.9 has no dedicated progress-summary field.
 Pi emits execution-start arguments **before** its tool-specific validation;
 these are complete reported arguments, not a claim that execution succeeded.
 Pi validation/rejection errors arrive through the tool error result. Tool
-content can itself be sensitive: it is displayed locally in memory, not logged,
-persisted or sent elsewhere by the IDE; the app never reads credentials to fill
-these entries. RPC safety limits are explicit: 4 MiB per record,
+content can itself be sensitive: the IDE does not copy it into app logs or
+association metadata, but Pi's normal saved history can contain it. The app
+never reads credentials to fill these entries. RPC safety limits are explicit: 4 MiB per record,
 8 MiB per turn (including retained progress), and 4096 entries/updates/blocks.
 Exceeding a limit closes the connection with visible guidance and retains
-previously admitted content without silently truncating it. Whole-session
-persistence, a command chooser, and stop/resume controls are not added.
+previously admitted content without silently truncating it. IDE whole-session
+restoration and a command chooser remain later work; Stop is described below.
 
 ### Behavior checks
 
@@ -395,7 +444,7 @@ worktrees run concurrently without warning. Replies and relative writes come
 from the subprocess / actual Pi's bash tool, not from the model endpoint. A
 later turn verifies settled claims are released and idle children don't warn;
 close verifies owned children are reaped while an unrelated sentinel survives.
-Auth/trust/session configuration remains unchanged. Supplemental Cargo checks
+Auth/trust configuration remains unchanged; sent sessions now persist (SPI-029). Supplemental Cargo checks
 exercise eight simultaneous canonical/alias claims, independent Continue lease
 cleanup, invalid paths/shutdown, and the production GPUI Send path after missing
 Pi, prompt rejection, provider error, and process exit. The native script still
@@ -411,7 +460,7 @@ updates. Both the scripted RPC executable and **installed Pi 1.9.0 + a loopback
 streaming model** passed these acceptance assertions. The actual-Pi model emits
 three SSE text chunks, then a second response with two chunks and a deliberate
 SSE parsing error; this verifies real Pi wire events, not remote model quality.
-Disposable settings/auth/trust/session state remain unchanged. Supplemental
+Disposable settings/auth/trust remain unchanged; sent sessions now persist (SPI-029). Supplemental
 Cargo Send-path checks cover wire deltas, cumulative snapshots, multiple text
 blocks separated by hidden thinking, provider failure, child exit, and malformed
 output. No tool actions, persistence, or new run-switching controls are added.
@@ -457,7 +506,7 @@ actual Pi SSE parsing failure). The backend behavior test covers
 completed/failed transcripts and navigation with
 pre-released gates, not concurrent timing. Optional `--evidence-dir` saves native
 accessibility observations and app logs outside the source tree. Config/auth/
-trust/session state stays unchanged, both owned Pi children are reaped on native
+trust stay unchanged; sent sessions now persist (SPI-029). Both owned Pi children are reaped on native
 close (exit 0), and an unrelated sentinel survives. No remote model/auth-quality
 or VoiceOver claim is made; the known native close limitation below is not fixed.
 

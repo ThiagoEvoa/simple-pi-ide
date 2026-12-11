@@ -1,7 +1,8 @@
 //! Production Pi RPC boundary (SPI-014/015).
 //!
 //! Pi owns configuration, available models, and trust. Each chat retains one
-//! in-memory RPC conversation; no saved session/worktree integration yet.
+//! persistent RPC conversation; discovery previews remain memory-only.
+//! App-owned session associations never modify Pi history.
 //! Never inspect auth files or surface raw diagnostics as UI/log text.
 
 use std::collections::{BTreeMap, HashMap};
@@ -14,6 +15,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
+
+use crate::session_association::SessionIdentity;
 
 /// How the Pi child inherits its environment. Normal app launches inherit all
 /// configuration unchanged. Isolated launches let integration tests supply a
@@ -83,7 +86,7 @@ impl PiLaunch {
         let mut session = match existing {
             Some(session) => session,
             None => self
-                .open(&run.cwd, &run.checks)
+                .open(&run.cwd, &run.checks, true)
                 .map_err(PreparationFailure::without_catalog)?,
         };
         session.selections = Some(
@@ -123,7 +126,7 @@ impl PiLaunch {
     /// reserves a writer slot. The temporary, window-owned child is reaped on
     /// return; Send opens and validates its own actual conversation again.
     pub(crate) fn inspect(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSelections, Readiness> {
-        self.open(cwd, checks)?
+        self.open(cwd, checks, false)?
             .read_selections(Instant::now() + Duration::from_secs(15))
     }
 
@@ -136,13 +139,18 @@ impl PiLaunch {
         model: &PiModel,
     ) -> Result<PiSelections, Readiness> {
         let deadline = Instant::now() + Duration::from_secs(15);
-        let mut session = self.open(cwd, checks)?;
+        let mut session = self.open(cwd, checks, false)?;
         session.selections = Some(session.read_selections(deadline)?);
         session.select_model(model, deadline)?;
         Ok(session.selections().clone())
     }
 
-    fn open(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSession, Readiness> {
+    fn open(
+        &self,
+        cwd: &Path,
+        checks: &PiChecks,
+        persistent: bool,
+    ) -> Result<PiSession, Readiness> {
         // Only prepare(run) may launch a conversation that can submit prompts.
         // A restored relative path must never resolve against the app's cwd.
         if !cwd.is_absolute() || !cwd.is_dir() {
@@ -157,11 +165,14 @@ impl PiLaunch {
         let mut command = Command::new(executable);
         command
             .current_dir(cwd)
-            .args(["--mode", "rpc", "--no-session"])
+            .args(["--mode", "rpc"])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             // Raw startup diagnostics may include secrets. Do not retain them.
             .stderr(Stdio::null());
+        if !persistent {
+            command.arg("--no-session");
+        }
         self.configure_command(&mut command);
         // Spawn and register under the same lock as shutdown. Once closing
         // begins, a queued background task cannot start another child.
@@ -185,6 +196,7 @@ impl PiLaunch {
             cwd: cwd.to_path_buf(),
             directory,
             selections: None,
+            identity: None,
             process: PiProcess {
                 checks: checks.clone(),
                 id,
@@ -206,6 +218,7 @@ pub(crate) enum Readiness {
     CheckFailed,
     TimedOut,
     ThinkingUnavailable,
+    AssociationUnavailable,
 }
 
 impl Readiness {
@@ -229,6 +242,9 @@ impl Readiness {
             Self::TimedOut => {
                 "Pi readiness check timed out. Open Pi in this working folder and resolve startup or extension problems there, then retry Send. Your draft is unchanged."
             }
+            Self::AssociationUnavailable => {
+                "Could not save this Pi session’s project association. No prompt was sent; your draft is unchanged. Check app-state storage permissions/free space and retry. Existing associations are never overwritten."
+            }
             Self::ThinkingUnavailable => {
                 "Pi's selected thinking level is unavailable. Choose an offered next-prompt thinking level, then retry Send. No replacement was selected by the IDE. Your draft is unchanged."
             }
@@ -246,6 +262,7 @@ pub(crate) struct PiSession {
     cwd: PathBuf,
     directory: std::fs::Metadata,
     process: PiProcess,
+    identity: Option<SessionIdentity>,
     selections: Option<PiSelections>,
 }
 
@@ -253,6 +270,16 @@ const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_TURN: usize = 8 * 1024 * 1024;
 
 impl PiSession {
+    /// A failed save keeps the conversation idle for retry, never sends first
+    /// and attempts to repair ownership afterward.
+    pub(crate) fn bind(&self, state_dir: &Path, project: &Path) -> Result<(), Readiness> {
+        self.identity
+            .as_ref()
+            .ok_or(Readiness::AssociationUnavailable)?
+            .bind(state_dir, project, &self.cwd)
+            .map_err(|_| Readiness::AssociationUnavailable)
+    }
+
     /// A long-lived child must not keep running in a moved/replaced directory
     /// while the UI advertises the old path. This is cwd identity, not a sandbox.
     fn working_folder_is_current(&self) -> bool {
@@ -515,6 +542,11 @@ impl PiSession {
                 _ => unreachable!(),
             }
             if let (Some(state), Some(models), Some(levels)) = (&state, &models, &levels) {
+                let identity = SessionIdentity::from_state(state);
+                if self.identity.is_some() && self.identity != identity {
+                    return Err(Readiness::AssociationUnavailable);
+                }
+                self.identity = identity;
                 let model = match state.get("model").filter(|v| !v.is_null()) {
                     Some(value) => Some(PiModel::parse(value).ok_or(Readiness::CheckFailed)?),
                     None => None,

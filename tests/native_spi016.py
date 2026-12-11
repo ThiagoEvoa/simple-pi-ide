@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+from support.session_assertions import assert_bound_sessions
 from native_spi014 import alive, wait_for
 
 
@@ -76,7 +77,7 @@ def main():
                 'apiKey': 'fixture-not-a-secret', 'models': [{'id': 'fixture-filesystem',
                     'reasoning': False, 'input': ['text'], 'contextWindow': 32768,
                     'maxTokens': 2048, 'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}]}}}))
-            config = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+            config = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
             driver = root / 'driver'
             subprocess.run(['xcrun', 'swiftc', str(repo / 'tests/support/native_spi014.swift'), '-o', str(driver)], check=True)
             with (root / 'app.log').open('wb') as log:
@@ -139,7 +140,8 @@ def main():
                 assert {r['effective_path'] for r in records} == {str(a), str(b)}
                 assert all(r['state'] == 'Isolated' and r['commit'] == head for r in records)
                 assert all((root / 'agent' / key).read_bytes() == value for key, value in config.items())
-                assert not (root / 'agent/trust.json').exists() and not (root / 'agent/sessions').exists()
+                assert not (root / 'agent/trust.json').exists()
+                assert_bound_sessions(state, root / 'agent', actual_pi=bool(args.actual_pi))
                 print(f'PASS SPI016 native actual Pi: A={first_a}; B={first_b}; A edited/reused={edited_a}; '
                       'B/original unchanged; dirty/index preserved; durable context records', flush=True)
                 processes = subprocess.check_output(['/bin/ps', '-axo', 'pid=,ppid='], text=True)

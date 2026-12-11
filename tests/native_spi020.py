@@ -20,6 +20,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from support.session_assertions import assert_bound_sessions
 from native_spi014 import alive, wait_for
 
 
@@ -63,7 +64,7 @@ def main():
             }}}))
         else:
             (root / 'bin/pi').symlink_to(repo / 'tests/support/spi020_rpc.py')
-        config_before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+        config_before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
         driver = root / 'driver'
         subprocess.run(['xcrun', 'swiftc', str(repo / 'tests/support/native_spi014.swift'),
                         '-o', str(driver)], check=True)
@@ -146,8 +147,9 @@ def main():
                 action('click', 'Unsent chat 2 in SPI020 stream fixture')
                 tree = observe('Other chat draft', 'unrelated chat still unchanged after both turns')
                 assert 'First second third.' not in tree and 'Error partial.' not in tree, tree
-                config_after = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
-                assert config_after == config_before, 'Disposable config/auth/session changed'
+                config_after = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
+                assert config_after == config_before, 'Disposable config/auth changed'
+                assert_bound_sessions(state, root / 'agent', actual_pi=bool(args.actual_pi))
                 print(json.dumps({'result': 'PASS SPI020 native Send/stream/error acceptance',
                                   'mode': 'actual Pi + loopback model' if args.actual_pi else 'scripted Pi',
                                   'observations': observations}, indent=2), flush=True)

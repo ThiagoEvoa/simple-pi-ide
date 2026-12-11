@@ -17,6 +17,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+from support.session_assertions import assert_bound_sessions
 from native_spi014 import alive, wait_for
 from native_spi022 import stop_owned_process
 
@@ -67,7 +68,7 @@ def main():
             f'Path({str(root / "children")!r}, str(os.getpid())).write_text(os.getcwd())\n' +
             f'os.execv({str(executable)!r}, [{str(executable)!r}] + sys.argv[1:])\n')
         (root / 'bin/pi').chmod(0o755)
-        before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+        before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
         driver = root / 'driver'
         subprocess.run(['xcrun', 'swiftc', str(repo / 'tests/support/native_spi014.swift'), '-o', str(driver)], check=True)
         sentinel = subprocess.Popen(['/bin/sleep', '300'])
@@ -201,7 +202,7 @@ def main():
                     (root / 'A2-release').touch()
                     observe('A second turn settled', lambda t: 'Pi response complete.' in t)
                 assert all((root / 'agent' / name).read_bytes() == value for name, value in before.items())
-                assert not list((root / 'agent').glob('sessions/**/*.jsonl'))
+                assert_bound_sessions(state, root / 'agent', actual_pi=bool(args.actual_pi))
                 assert sentinel.poll() is None
                 action('close')
                 app.wait(timeout=10)

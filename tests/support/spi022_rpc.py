@@ -4,10 +4,13 @@ import json
 import os
 from pathlib import Path
 import sys
+import uuid
+session_id = str(uuid.uuid4())
+identity = {'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}
 import time
 
 root = Path(os.environ['SPI022_CONTROL_DIR'])
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 selected = {'provider': 'spi022-fixture', 'id': 'concurrent-streams'}
 
 
@@ -29,7 +32,7 @@ for line in sys.stdin:
     kind = request['type']
     if kind == 'get_state':
         gate(Path.cwd().name + '-startup')
-        data = {'model': selected, 'thinkingLevel': 'off'}
+        data = {**identity, 'model': selected, 'thinkingLevel': 'off'}
     elif kind == 'get_available_thinking_levels':
         data = {'levels': ['off']}
     elif kind == 'get_available_models':

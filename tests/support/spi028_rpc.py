@@ -4,6 +4,9 @@ import json
 import os
 from pathlib import Path
 import sys
+import uuid
+session_id = str(uuid.uuid4())
+identity = {'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}
 import time
 
 root = Path(os.environ['SPI028_CONTROL_DIR'])
@@ -11,7 +14,7 @@ selected = {'provider': 'spi028-local', 'id': 'reasoner'}
 models = [dict(selected, id=name) for name in ['reasoner', 'plain']]
 level = 'off'
 history = []
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 for line in sys.stdin:
     r = json.loads(line)
     kind = r['type']
@@ -20,7 +23,7 @@ for line in sys.stdin:
     if (root / 'remove-high').exists():
         levels = [x for x in levels if x != 'high']
     if kind == 'get_state':
-        data = {'model': selected, 'thinkingLevel': level}
+        data = {**identity, 'model': selected, 'thinkingLevel': level}
     elif kind == 'get_available_models':
         data = {'models': models}
     elif kind == 'get_available_thinking_levels':

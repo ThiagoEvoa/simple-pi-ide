@@ -11,9 +11,10 @@
 // the behavior-test runner (`tests/behavior.rs`) drives the same path.
 pub mod app;
 
-/// Pi RPC discovery, credential-safe readiness, and in-memory chat execution.
+/// Pi RPC discovery, credential-safe readiness, and persistent chat execution.
 pub mod pi;
 
+mod session_association;
 mod worktree;
 
 pub mod spike;

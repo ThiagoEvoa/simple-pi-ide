@@ -1589,6 +1589,7 @@ impl RootView {
         chat.completed_pi = false;
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
+        let association_state = self.state_dir.clone();
         let claim_cwd = cwd.clone();
         let claim =
             cx.background_spawn(async move { checks.claim_run(&claim_cwd, allow_concurrent) });
@@ -1645,9 +1646,22 @@ impl RootView {
                 return;
             };
             let had_session = existing.is_some();
+            let owner = path.clone();
             let check = cx.background_spawn(async move {
-                let ready =
-                    launch.prepare(&active_run, existing, model.as_ref(), thinking.as_deref());
+                let ready = launch
+                    .prepare(&active_run, existing, model.as_ref(), thinking.as_deref())
+                    .and_then(|session| {
+                        if session.selections().available()
+                            && let Err(error) = session.bind(&association_state, &owner)
+                        {
+                            return Err(Box::new(crate::pi::PreparationFailure {
+                                selections: Some(session.selections().clone()),
+                                session: Some(Box::new(session)),
+                                error,
+                            }));
+                        }
+                        Ok(session)
+                    });
                 (ready, active_run)
             });
             let (ready, active_run) = check.await;
@@ -2325,7 +2339,7 @@ impl RootView {
                                     })))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
-                            .child(text!(activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Chat content is in memory until you quit.")))),
+                            .child(text!(activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.")))),
                 )
                 .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))

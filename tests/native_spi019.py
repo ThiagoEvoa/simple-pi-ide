@@ -14,6 +14,7 @@ import sys
 import tempfile
 
 sys.dont_write_bytecode = True
+from support.session_assertions import assert_bound_sessions
 from native_spi014 import alive, wait_for
 
 
@@ -65,6 +66,9 @@ def main():
         executable = root / 'bin/pi'
         script = f'''#!/usr/bin/python3
 import json, os, sys
+import uuid
+session_id = str(uuid.uuid4())
+identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 from pathlib import Path
 Path({str(root / 'starts')!r}, str(os.getpid()) + '.json').write_text(json.dumps(
     {{'pid':os.getpid(), 'cwd':os.getcwd()}}))
@@ -74,13 +78,13 @@ Path({str(root / 'starts')!r}, str(os.getpid()) + '.json').write_text(json.dumps
         else:
             inspection = (repo / 'tests/support/spi019_effect.py').read_text()
             script += f'''
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 selected = {{'provider':'fixture','id':'configured'}}
 def emit(record): print(json.dumps(record), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
-    if kind == 'get_state': data = {{'model':selected, 'thinkingLevel': 'off'}}
+    if kind == 'get_state': data = {{**identity, 'model':selected, 'thinkingLevel': 'off'}}
     elif kind == 'get_available_thinking_levels': data = {{'levels':['off']}}
     elif kind == 'get_available_models': data = {{'models':[selected]}}
     elif kind == 'prompt': data = {{'disposition':'started'}}
@@ -96,7 +100,7 @@ for line in sys.stdin:
 '''
         executable.write_text(script)
         executable.chmod(0o755)
-        before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+        before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
         driver = root / 'driver'
         subprocess.run(['xcrun', 'swiftc', str(repo / 'tests/support/native_spi014.swift'),
                         '-o', str(driver)], check=True)
@@ -216,11 +220,11 @@ for line in sys.stdin:
                 assert not (root / 'git/.spi019-F.txt').exists()
                 assert all((root / 'agent' / name).read_bytes() == value for name, value in before.items())
                 assert not (root / 'agent/trust.json').exists()
-                assert not (root / 'agent/sessions').exists()
+                assert_bound_sessions(state, root / 'agent', actual_pi=bool(args.actual_pi))
                 mode = 'actual Pi + loopback model' if args.actual_pi else 'controlled executable + production RPC'
                 print(f'PASS SPI019 native acceptance ({mode}): A active; B Cancel no child/no run; '
                       'retry Continue concurrent; canonical alias warns; settled/idle releases guard; '
-                      f'E/F concurrent isolated cwd={e["cwd"]}, {f["cwd"]}; auth/trust/session unchanged', flush=True)
+                      f'E/F concurrent isolated cwd={e["cwd"]}, {f["cwd"]}; auth/trust unchanged; sent sessions bound', flush=True)
                 children = [json.loads(p.read_text())['pid'] for p in (root / 'starts').iterdir()]
                 action('close')
                 app.wait(timeout=10)
