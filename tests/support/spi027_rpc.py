@@ -4,19 +4,22 @@ import json
 import os
 from pathlib import Path
 import sys
+import uuid
+session_id = str(uuid.uuid4())
+identity = {'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}
 import time
 
 root = Path(os.environ['SPI027_CONTROL_DIR'])
 selected = {'provider': 'spi027-local', 'id': 'original'}
 models = [dict(selected, id=name) for name in ['original', 'next-model']]
 history = []
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 for line in sys.stdin:
     r = json.loads(line)
     kind = r['type']
     success = True
     if kind == 'get_state':
-        data = {'model': selected, 'thinkingLevel': 'off'}
+        data = {**identity, 'model': selected, 'thinkingLevel': 'off'}
     elif kind == 'get_available_models':
         data = {'models': models if not (root / 'remove-model').exists() else models[:1]}
     elif kind == 'get_available_thinking_levels':

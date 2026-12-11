@@ -22,6 +22,7 @@ import tempfile
 import time
 
 sys.dont_write_bytecode = True
+from support.session_assertions import assert_bound_sessions
 from native_spi014 import alive, wait_for
 
 
@@ -84,7 +85,7 @@ def main():
             f'Path({str(root / "children")!r}, str(os.getpid())).write_text(os.getcwd())\n' +
             f'os.execv({str(executable)!r}, [{str(executable)!r}] + sys.argv[1:])\n')
         (root / 'bin/pi').chmod(0o755)
-        config_before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir()}
+        config_before = {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()}
         # Scripted startup gates also establish that checking activity belongs
         # to A after navigation; actual Pi startup is not artificially delayed.
         (root / 'project-b-startup').touch()
@@ -235,11 +236,15 @@ def main():
                 observe('idle C remains empty after both runs', lambda t:
                         indicators(t, set()) and 'SPI022 run A' not in t and 'SPI022 run B' not in t and
                         'Pi response complete.' not in t and 'Pi stopped' not in t)
-                assert {p.name: p.read_bytes() for p in (root / 'agent').iterdir()} == config_before
+                assert {p.name: p.read_bytes() for p in (root / 'agent').iterdir() if p.is_file()} == config_before
+                assert_bound_sessions(state, root / 'agent', actual_pi=bool(args.actual_pi))
                 receipts = list((root / 'children').iterdir())
                 children = [int(p.name) for p in receipts]
-                assert len(children) == 2, children
-                assert {Path(p.read_text()).resolve() for p in receipts} == {
+                # New Chat's read-only previews are already reaped. Only the
+                # two persistent conversations should remain live after runs.
+                retained = [p for p in receipts if alive(int(p.name))]
+                assert len(retained) == 2, [p.name for p in retained]
+                assert {Path(p.read_text()).resolve() for p in retained} == {
                     (root / 'project-a').resolve(), (root / 'project-b').resolve()}
                 action('close')
                 app.wait(timeout=5)
