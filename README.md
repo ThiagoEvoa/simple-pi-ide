@@ -15,24 +15,34 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Pi defaults, choices, and next-prompt model picker (SPI-026–SPI-027)
+## Pi defaults, choices, and next-prompt settings (SPI-026–SPI-028)
 
 New Chat reads Pi's effective startup model and thinking level in the chat's
 prepared working folder, before any Send. The composer shows **Next prompt model** and
-**Thinking**; **Inspect Pi choices** opens a read-only list of the models and
+**Next thinking**; **Inspect Pi choices** opens a read-only list of the models and
 thinking levels Pi offers. No catalog, ranking, or Recommended choice is
 invented by the IDE. Tab/Space opens the disclosure; Tab into its list and use
 arrows, Page Up/Down, Home/End to inspect long lists without changing selections.
-**Change model** opens the models Pi offers for this chat. Click an option,
+**Model…** opens the models Pi offers for this chat. Click an option,
 or Tab into the picker and use Up/Down, Home/End to browse and Enter/Space to
 select. The selected model is used on this chat's next explicit Send and remains
 selected for subsequent Sends until changed. It never changes or steers a
 response already running, even if selected mid-stream; other chats are untouched.
-Each response's **Pi · provider/model** label retains the model captured for that
-turn, distinct from the composer's next-prompt selection.
+Each response's **Pi · provider/model · thinking level** label retains the settings
+captured for that turn, distinct from the composer's next-prompt selections.
 
-Send captures both draft and model, including before a concurrency warning or
-readiness check. Later edits remain for a future Send. Before delivery, the
+Click **Next thinking** to choose from Pi's supported levels for the selected
+next-prompt model. The picker focuses its list when opened: Up/Down, Home/End
+browse and scroll; Enter/Space selects. Choosing thinking while a response runs
+changes only this chat's next explicit Send, never the active turn or another
+chat. Switching models preserves the thinking intent, even if Pi would reset or
+clamp it. A disposable Pi preview reads that model's supported choices without
+touching the running conversation. While discovery is pending, choices are
+unverified; incompatible intent stays visible as **unavailable**. Explicitly
+choose an offered level to recover; no substitute is silently selected.
+
+Send captures the draft and explicit model/thinking intent, including before a
+concurrency warning or readiness check. Later edits remain for a future Send. Before delivery, the
 adapter rereads Pi's available models, applies the captured selection via
 `set_model`, and verifies Pi's effective state. A removed/rejected selection
 submits nothing and retains the draft for retry; no substitute is chosen.
@@ -40,8 +50,14 @@ The latest validated model catalog remains available after rejection: explicitly
 choose another offered model to continue the same chat, even if the rejected
 model remains unavailable. Retrying without changing the choice never substitutes
 another model.
-Thinking support is reread from Pi after a model change; there is no IDE-selected
-thinking override. The thinking-level picker and slash wiring remain later cards.
+Thinking support is reread from the actual conversation after applying a model
+change. Before any prompt, the adapter validates the captured thinking intent,
+applies it with `set_thinking_level`, and rereads effective state: RPC success
+alone is insufficient because Pi may clamp a level. Rejected, removed, or clamped
+levels retain the draft and conversation without delivery. Newer edits during
+readiness remain future intent. Without an explicit selection the chat still
+uses Pi's freshly resolved defaults. Settings are per-chat/in-memory, not global
+Pi settings or restored chat preferences. Slash-command wiring remains SPI-041.
 
 Discovery uses the SPI-003/SPI-004 Pi 1.9 RPC contract: `get_state`,
 `get_available_models`, and `get_available_thinking_levels`. It runs off the UI
@@ -49,7 +65,9 @@ thread in a temporary window-owned `pi --mode rpc --no-session` child, with the
 same inherited profile/trust rules as Send, and never submits a prompt or
 reserves an active-writer slot. Quit/close reaps these owned discovery children.
 Each Send rereads the actual conversation's selections. An earlier preview
-cannot overwrite that session or a newer user model choice.
+cannot overwrite that session or newer model/thinking intent. Model-support
+previews coalesce rapid changes to the latest choice, with at most one active
+support preview per chat.
 
 If a reported model or thinking level is absent from Pi's offered choices, the
 composer explicitly says **unavailable**. No IDE replacement is chosen, Send
@@ -72,6 +90,9 @@ python3 tests/native_spi027.py --evidence-dir /tmp/spi027-scripted
 python3 tests/native_spi027.py --recover-selection remove-model --evidence-dir /tmp/spi027-recover-removed
 python3 tests/native_spi027.py --recover-selection reject-model --evidence-dir /tmp/spi027-recover-rejected
 cargo test --locked --test behavior spi027
+python3 tests/native_spi028.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi028-actual
+python3 tests/native_spi028.py --evidence-dir /tmp/spi028-scripted
+cargo test --locked --test behavior spi028
 ```
 
 The actual-Pi run checks a distinct local model / `high` default before Send,
@@ -94,6 +115,18 @@ user explicitly selects the still-offered original model; they assert the fresh
 picker catalog, no silent substitution, and retained conversation history.
 Actual Pi uses disposable profiles and a
 loopback SSE endpoint, not personal credentials or a remote provider.
+
+SPI-028 native acceptance streams A1 and B1 at `off`, changes A to `high`
+while A1 runs, and verifies immutable response labels and unchanged B. Provider
+request inboxes prove A1/B1 stayed `off` and A2 used `high`. While A2 runs,
+selecting a non-reasoning model exposes only Pi's offered `off`; retained `high`
+is explicitly unavailable. Two Sends deliver nothing and retain the draft;
+explicit `off` recovers the same conversation for A3. The actual-Pi run uses
+Pi 1.9.0, disposable profiles and loopback SSE, including external request
+assertions and unchanged settings/auth/model files. Scripted GPUI checks also
+cover removed/rejected levels, a success response with clamped effective state,
+keyboard selection, fresh catalogs, and retained history. These are not remote
+provider, VoiceOver, or chat-restoration claims.
 
 ## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-025)
 
