@@ -51,10 +51,12 @@
 //!   production path, user-visible empty-state text via the a11y tree,
 //!   fixture isolation from personal state, scripted Pi success/failure
 //!   event scripts.
-//! - Manual/smoke (NOT automated here; no real Pi or macOS session is
-//!   driven by this runner): launching the real installed `pi` and its
-//!   actual event stream, real macOS window-server/titlebar behavior, and
-//!   real screen-reader (VoiceOver) interaction. The a11y assertions here
+//! - Opt-in actual Pi: `spi014_actual_pi_without_credentials_respects_trust_and_retains_draft`
+//!   (run with `--ignored`) drives Send using the installed Pi and a fully
+//!   disposable environment, empty auth, and trust canary. It makes no model
+//!   request and does not verify remote credentials.
+//! - Native macOS window-server/titlebar behavior and real screen-reader
+//!   (VoiceOver) interaction remain separate smoke/manual checks. The a11y assertions here
 //!   use gpui's debug a11y tree, which is the same tree a screen reader
 //!   consumes, but they are not a substitute for a real assistive-technology
 //!   session.
@@ -913,7 +915,7 @@ async fn moved_project_remains_visible_but_unavailable_after_restart(cx: &mut Te
 /// SPI-013: New Chat is available only in the selected project context. The
 /// draft is visible under project A, accepts text through GPUI's text-input
 /// event path, and remains attached to A after selecting B; switching never
-/// displays A's text in B or exposes a send action.
+/// displays A's text in B; opening a draft alone never checks or runs Pi.
 #[gpui::test]
 async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
@@ -995,8 +997,11 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "draft should appear under project A in the sidebar: {opened:?}"
     );
     assert!(
-        !opened.iter().any(|text| text == "Send" || text == "Prompt"),
-        "opening a draft must not expose a run action: {opened:?}"
+        opened
+            .iter()
+            .any(|text| text == "Send checks Pi configuration; it does not send the draft yet.")
+            && vctx.debug_bounds("pi-readiness").is_none(),
+        "opening a draft must not check or run Pi; Send is a readiness gate: {opened:?}"
     );
 
     // Focus the actual composer and type through GPUI's platform text input
@@ -2002,4 +2007,472 @@ fn read_a11y_texts(cx: &mut TestAppContext, window_entity: gpui::AnyWindowHandle
     let mut texts = Vec::new();
     collect_a11y_texts(&tree, &mut texts);
     texts
+}
+
+/// SPI-014: sending starts readiness validation without losing the draft.
+#[gpui::test]
+async fn send_exposes_pi_readiness_action_without_consuming_the_draft(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    vctx.simulate_input("Keep this retry draft");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("send-message").is_some(),
+        "an unsent chat must expose the production Send readiness action"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+}
+
+// SPI-014 drives the real Send control and real subprocess adapter. Only the
+// external executable is substituted; no owned readiness/view logic is mocked.
+fn isolated_pi_environment(
+    fixture: &DisposableFixture,
+    path: std::ffi::OsString,
+) -> app_pi::PiLaunch {
+    let home = fixture.root().join("pi-home");
+    let agent = fixture.root().join("pi-agent");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&agent).unwrap();
+    app_pi::PiLaunch::isolated(vec![
+        ("PATH".into(), path),
+        ("HOME".into(), home.into_os_string()),
+        ("PI_CODING_AGENT_DIR".into(), agent.into_os_string()),
+    ])
+}
+
+use simple_pi_ide::pi as app_pi;
+
+fn install_readiness_pi(fixture: &DisposableFixture, outcome: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Synthetic secret used only to prove raw stdout/stderr is never presented.
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, os, sys, time
+outcome = {outcome:?}
+if sys.argv[1:] != ['--mode', 'rpc', '--no-session']:
+    sys.exit(2)
+if not os.path.isfile('MARKER.txt'):
+    sys.exit(3)
+if outcome == 'exit':
+    sys.stderr.write('synthetic-secret-SPI014\n')
+    sys.exit(1)
+if outcome == 'timeout':
+    with open('SPI014_CHILD_PID', 'w') as f:
+        f.write(str(os.getpid()))
+    time.sleep(60)
+    sys.exit(1)
+if outcome == 'malformed':
+    print('synthetic-secret-SPI014', flush=True)
+    sys.exit(1)
+if outcome == 'oversized':
+    sys.stdout.write('x' * (2 * 1024 * 1024))
+    sys.stdout.flush()
+    sys.exit(1)
+selected = {{'provider': 'fixture', 'id': 'configured'}}
+for line in sys.stdin:
+    request = json.loads(line)
+    kind = request['type']
+    if kind == 'get_state':
+        data = {{}} if outcome == 'no-model' else {{'model': selected}}
+    elif kind == 'get_available_models':
+        data = {{'models': [selected] if outcome == 'ready' else []}}
+    else:
+        sys.exit(4)
+    print(json.dumps({{'id': request['id'], 'type': 'response', 'command': kind,
+        'success': outcome != 'rpc-error', 'data': data,
+        'error': 'synthetic-secret-SPI014'}}), flush=True)
+"#
+    );
+    let executable = bin.join("pi");
+    std::fs::write(&executable, script).unwrap();
+    std::fs::set_permissions(executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn open_readiness_composer(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+    launch: app_pi::PiLaunch,
+) -> (gpui::WindowHandle<app::RootView>, VisualTestContext) {
+    let task =
+        cx.update(|cx| app::open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let window = task.await.expect("production window opens");
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(action.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Keep this retry draft");
+    settle_for_a11y(cx, &mut vctx);
+    (window, vctx)
+}
+
+fn click_send_and_assert(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<app::RootView>,
+    vctx: &mut VisualTestContext,
+    expected: &str,
+) -> Vec<String> {
+    let send = vctx
+        .debug_bounds("send-message")
+        .expect("production Send control");
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, vctx);
+    let visible = read_a11y_texts(cx, **window);
+    let status = vctx
+        .debug_bounds("pi-readiness")
+        .expect("visible readiness guidance");
+    assert!(
+        status.right() <= gpui::px(960.) && status.bottom() <= gpui::px(640.),
+        "guidance must fit the window: {status:?}"
+    );
+    assert!(
+        visible.iter().any(|text| text.starts_with(expected)),
+        "expected {expected:?}; visible {visible:?}"
+    );
+    assert!(
+        visible
+            .iter()
+            .all(|text| !text.contains("synthetic-secret-SPI014")),
+        "raw child diagnostics must not be visible"
+    );
+    assert_composer_text_and_caret(cx, vctx, window, "Keep this retry draft", 21);
+    visible
+}
+
+/// Tab must leave the editable composer for Send; Space activates only there.
+#[gpui::test]
+async fn spi014_tab_to_send_and_back_preserves_space_editing_and_retry(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("space");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft ", 22);
+    assert!(
+        vctx.debug_bounds("pi-readiness").is_none(),
+        "Space in composer edits, not sends"
+    );
+    vctx.simulate_keystrokes("tab space");
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Pi executable not found.")),
+        "Tab then Space must activate Send, visible: {visible:?}"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft ", 22);
+    vctx.simulate_keystrokes("shift-tab");
+    vctx.simulate_input("still editable");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        "Keep this retry draft still editable",
+        36,
+    );
+    install_readiness_pi(&fixture, "no-provider");
+    vctx.simulate_keystrokes("tab enter");
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Pi has no usable configured provider/model.")),
+        "keyboard retry must expose the new result, visible: {visible:?}"
+    );
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        "Keep this retry draft still editable",
+        36,
+    );
+}
+
+#[gpui::test]
+async fn spi014_missing_pi_and_provider_have_distinct_guidance_and_draft_retries(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let missing = click_send_and_assert(cx, &window, &mut vctx, "Pi executable not found.");
+    let status = vctx.debug_bounds("pi-readiness").unwrap();
+    assert!(
+        status.right() <= gpui::px(960.),
+        "actionable guidance must fit inside the window: {status:?}"
+    );
+    assert!(
+        status.bottom() <= gpui::px(640.),
+        "guidance must remain visible: {status:?}"
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|text| text.contains("`pi --version`") && text.contains("PATH"))
+    );
+    // A real subprocess becomes discoverable on retry without recreating the
+    // window or moving the draft. No global PATH mutation is needed.
+    install_readiness_pi(&fixture, "no-provider");
+    let provider = click_send_and_assert(
+        cx,
+        &window,
+        &mut vctx,
+        "Pi has no usable configured provider/model.",
+    );
+    assert!(
+        provider
+            .iter()
+            .any(|text| text.contains("sign in there") && text.contains("/model"))
+    );
+    assert!(
+        !provider
+            .iter()
+            .any(|text| text.starts_with("Pi executable not found."))
+    );
+    install_readiness_pi(&fixture, "ready");
+    let ready = click_send_and_assert(cx, &window, &mut vctx, "Pi configuration is available.");
+    assert!(
+        ready
+            .iter()
+            .any(|text| text.contains("not been verified remotely")
+                && text.contains("draft was not sent"))
+    );
+    assert!(
+        !ready
+            .iter()
+            .any(|text| text.starts_with("Pi has no usable configured provider/model."))
+    );
+    assert!(
+        !fixture.root().join("pi-agent/sessions").exists(),
+        "readiness never saves a chat session"
+    );
+}
+
+#[gpui::test]
+async fn spi014_no_selected_model_keeps_the_draft_and_points_to_pi(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_readiness_pi(&fixture, "no-model");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    click_send_and_assert(
+        cx,
+        &window,
+        &mut vctx,
+        "Pi has no usable configured provider/model.",
+    );
+}
+
+#[gpui::test]
+async fn spi014_startup_rpc_and_malformed_failures_are_safe_and_retryable(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_readiness_pi(&fixture, "exit");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    for outcome in ["exit", "rpc-error", "malformed", "oversized"] {
+        install_readiness_pi(&fixture, outcome);
+        let visible = click_send_and_assert(cx, &window, &mut vctx, "Pi readiness check failed.");
+        assert!(
+            visible
+                .iter()
+                .any(|text| text.contains("/trust") && text.contains("never approves"))
+        );
+    }
+}
+
+#[gpui::test]
+async fn spi014_executable_with_broken_interpreter_has_install_guidance(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("pi"), "#!/nonexistent-spi014-interpreter\n").unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    click_send_and_assert(cx, &window, &mut vctx, "Pi could not start.");
+}
+
+#[gpui::test]
+async fn spi014_nonresponsive_pi_times_out_and_retry_still_works(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_readiness_pi(&fixture, "timeout");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let start = std::time::Instant::now();
+    click_send_and_assert(cx, &window, &mut vctx, "Pi readiness check timed out.");
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(20),
+        "bounded child lifetime"
+    );
+    let child_pid =
+        std::fs::read_to_string(fixture.project_dir().join("SPI014_CHILD_PID")).unwrap();
+    assert!(
+        !std::process::Command::new("/bin/kill")
+            .args(["-0", child_pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success(),
+        "timed-out Pi child must be terminated and reaped before retry is offered"
+    );
+    install_readiness_pi(&fixture, "ready");
+    click_send_and_assert(cx, &window, &mut vctx, "Pi configuration is available.");
+}
+
+/// Opt-in actual Pi integration: uses the production Send path, actual installed
+/// executable, empty disposable HOME/agent directory, and no inherited keys.
+/// No network provider request or real user auth/config is used.
+#[gpui::test]
+#[ignore = "requires actual locally installed Pi; run explicitly on macOS"]
+async fn spi014_actual_pi_without_credentials_respects_trust_and_retains_draft(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    assert!(fixture.is_isolated_from_personal_state());
+    let pi = simple_pi_ide::pi_probe::discover_pi().expect("actual Pi installed on PATH");
+    let actual_bin = fixture.root().join("actual-bin");
+    std::fs::create_dir_all(&actual_bin).unwrap();
+    std::os::unix::fs::symlink(&pi, actual_bin.join("pi")).unwrap();
+    let path = std::env::join_paths([
+        actual_bin,
+        "/opt/homebrew/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ])
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, path);
+    std::fs::write(
+        fixture.root().join("pi-agent/settings.json"),
+        r#"{"defaultProvider":"openai","defaultModel":"gpt-4o","defaultProjectTrust":"ask"}"#,
+    )
+    .unwrap();
+    std::fs::write(fixture.root().join("pi-agent/auth.json"), "{}").unwrap();
+    // Project extension would leave an observable marker if the IDE bypassed
+    // Pi's default ask/skip decision in noninteractive RPC mode.
+    let extensions = fixture.project_dir().join(".pi/extensions");
+    std::fs::create_dir_all(&extensions).unwrap();
+    std::fs::write(
+        extensions.join("trust-canary.js"),
+        r#"import fs from 'node:fs';
+export default function () { fs.writeFileSync('UNTRUSTED_EXTENSION_EXECUTED', 'unsafe'); }
+"#,
+    )
+    .unwrap();
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    click_send_and_assert(
+        cx,
+        &window,
+        &mut vctx,
+        "Pi has no usable configured provider/model.",
+    );
+    assert!(
+        !fixture
+            .project_dir()
+            .join("UNTRUSTED_EXTENSION_EXECUTED")
+            .exists(),
+        "untrusted project extension must not execute"
+    );
+    assert!(
+        !fixture.root().join("pi-agent/trust.json").exists(),
+        "IDE must not write trust approvals"
+    );
+    assert!(
+        !fixture.root().join("pi-agent/sessions").exists(),
+        "no saved session in a readiness check"
+    );
+    // Positive control: an explicitly saved decision in the disposable Pi
+    // configuration is inherited on retry. The IDE adds no trust flags or
+    // decisions, and the same canary must now execute.
+    let trust = serde_json::json!({
+        std::fs::canonicalize(fixture.project_dir()).unwrap().display().to_string(): true
+    })
+    .to_string();
+    std::fs::write(fixture.root().join("pi-agent/trust.json"), &trust).unwrap();
+    click_send_and_assert(
+        cx,
+        &window,
+        &mut vctx,
+        "Pi has no usable configured provider/model.",
+    );
+    assert!(
+        fixture
+            .project_dir()
+            .join("UNTRUSTED_EXTENSION_EXECUTED")
+            .exists(),
+        "saved Pi trust must allow the canary (positive control)"
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("pi-agent/trust.json")).unwrap(),
+        trust
+    );
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("pi-agent/auth.json")).unwrap(),
+        "{}"
+    );
+}
+
+#[gpui::test]
+async fn spi014_readiness_errors_stay_with_their_own_draft(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    click_send_and_assert(cx, &window, &mut vctx, "Pi executable not found.");
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("pi-readiness").is_none(),
+        "a new draft must not inherit another draft's error"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Pi executable not found."))
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+}
+
+#[gpui::test]
+async fn spi014_empty_draft_or_missing_working_folder_cannot_check_pi(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a backspace");
+    vctx.simulate_input("  ");
+    settle_for_a11y(cx, &mut vctx);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("pi-readiness").is_none(),
+        "blank draft must not launch Pi"
+    );
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("draft");
+    std::fs::remove_dir_all(fixture.project_dir()).unwrap();
+    // Force a normal render after an outside folder removal.
+    window.update(cx, |_, _, cx| cx.notify()).unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("pi-readiness").is_none(),
+        "missing folder must not fall back to app cwd"
+    );
 }
