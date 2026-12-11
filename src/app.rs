@@ -53,6 +53,7 @@
 
 use crate::pi::{PiChecks, PiLaunch, PiSession, Readiness, TurnError};
 use crate::worktree::WorkingContext;
+use futures::StreamExt;
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
@@ -60,6 +61,7 @@ use gpui::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
 
 // GPUI supplies text insertion, but editing/selection commands belong to the
@@ -304,6 +306,8 @@ struct Chat {
     session: Option<PiSession>,
     messages: Vec<ChatMessage>,
     run_error: Option<TurnError>,
+    completed_pi: bool,
+    turn_serial: u64,
     connection_lost: bool,
     // None while New Chat prepares the context. Errors block Send, never fall back.
     working_context: Option<Result<WorkingContext, String>>,
@@ -319,6 +323,17 @@ struct PendingSend {
 struct ChatMessage {
     role: &'static str,
     text: String,
+}
+
+impl Chat {
+    fn replace_turn_text(&mut self, start: usize, messages: Vec<String>) {
+        self.messages.truncate(start);
+        self.messages.extend(
+            messages
+                .into_iter()
+                .map(|text| ChatMessage { role: "Pi", text }),
+        );
+    }
 }
 
 impl RootView {
@@ -443,6 +458,8 @@ impl RootView {
             session: None,
             messages: Vec::new(),
             run_error: None,
+            completed_pi: false,
+            turn_serial: 0,
             connection_lost: false,
             working_context: None,
             pending_send: None,
@@ -796,6 +813,7 @@ impl RootView {
         chat.checking_pi = true;
         chat.readiness = None;
         chat.run_error = None;
+        chat.completed_pi = false;
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
         let claim_cwd = cwd.clone();
@@ -868,15 +886,12 @@ impl RootView {
             let dispatched = this
                 .update(cx, |this, cx| {
                     if this.pi_checks.is_closed() {
-                        return false;
+                        return None;
                     }
-                    let Some(chat) = this
+                    let chat = this
                         .chats
                         .get_mut(&path)
-                        .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
-                    else {
-                        return false;
-                    };
+                        .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
                     chat.checking_pi = false;
                     if !path.is_dir()
                         || !chat.working_context.as_ref().is_some_and(|context| {
@@ -885,9 +900,12 @@ impl RootView {
                     {
                         chat.readiness = Some(Readiness::WorkingFolderUnavailable);
                         cx.notify();
-                        return false;
+                        return None;
                     }
                     chat.running_pi = true;
+                    chat.turn_serial += 1;
+                    let turn_serial = chat.turn_serial;
+                    let user_index = chat.messages.len();
                     chat.messages.push(ChatMessage {
                         role: "You",
                         text: prompt.clone(),
@@ -902,21 +920,50 @@ impl RootView {
                         this.reset_composer_selection();
                     }
                     cx.notify();
-                    true
+                    Some((turn_serial, user_index))
                 })
-                .unwrap_or(false);
-            if !dispatched {
+                .ok()
+                .flatten();
+            let Some((turn_serial, user_index)) = dispatched else {
                 return;
-            }
+            };
             let submitted = prompt.clone();
+            // Coalesce snapshots in one bounded mailbox. A fast provider cannot
+            // queue an unbounded transcript copy per token or block the UI.
+            let latest = Arc::new(Mutex::new(None));
+            let pending = latest.clone();
+            let (mut wake, mut updates) = futures::channel::mpsc::channel(1);
             let run = cx.background_spawn(async move {
-                let result = session.run(&submitted, &active_run);
+                let result = session.run(&submitted, &active_run, |messages| {
+                    *pending.lock().unwrap() = Some(messages.to_vec());
+                    let _ = wake.try_send(());
+                });
                 let session = result.usable.then_some(session);
                 // An unusable child has been dropped/reaped before releasing
                 // its path. Settled usable children stay idle between turns.
                 drop(active_run);
                 (session, result)
             });
+            let assistant_start = user_index + 1;
+            while updates.next().await.is_some() {
+                let snapshot = latest.lock().unwrap().take();
+                if let Some(messages) = snapshot {
+                    let _ = this.update(cx, |this, cx| {
+                        if this.pi_checks.is_closed() {
+                            return;
+                        }
+                        if let Some(chat) = this
+                            .chats
+                            .get_mut(&path)
+                            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                            .filter(|chat| chat.running_pi && chat.turn_serial == turn_serial)
+                        {
+                            chat.replace_turn_text(assistant_start, messages);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
             let (session, result) = run.await;
             let _ = this.update(cx, |this, cx| {
                 if this.pi_checks.is_closed() {
@@ -927,7 +974,11 @@ impl RootView {
                     .get_mut(&path)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
+                    if !chat.running_pi || chat.turn_serial != turn_serial {
+                        return;
+                    }
                     chat.running_pi = false;
+                    chat.completed_pi = result.accepted && result.error.is_none();
                     chat.run_error = result.error;
                     chat.connection_lost = !result.usable;
                     chat.session = session;
@@ -935,19 +986,16 @@ impl RootView {
                     if !result.accepted {
                         // Acceptance was not confirmed. Retain the captured text
                         // even if the user has already started another draft.
-                        if let Some(message) = chat.messages.last_mut() {
+                        if let Some(message) = chat.messages.get_mut(user_index) {
                             message.role = "Not sent (acceptance unconfirmed)";
                         }
                         if restored {
                             chat.message = prompt;
                         }
                     }
-                    chat.messages.extend(
-                        result
-                            .messages
-                            .into_iter()
-                            .map(|text| ChatMessage { role: "Pi", text }),
-                    );
+                    // Final result replaces only this turn's assistant rows,
+                    // including any snapshot coalesced just before completion.
+                    chat.replace_turn_text(assistant_start, result.messages);
                     if restored && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
                         this.reset_composer_selection();
                     }
@@ -1288,6 +1336,12 @@ impl RootView {
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .child(text!(if busy { "Pi is busy. Draft edits are kept for a later Send; nothing is queued." } else { "Send runs Pi in this chat's working folder. Chat content is in memory until you quit." }))),
                 )
+                .when(chat.completed_pi && !busy, |view| view.child(
+                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_SECONDARY))
+                        .id("pi-run-complete").role(gpui::Role::Status)
+                        .child(text!("Pi response complete."))
+                        .debug_selector(|| "pi-run-complete".to_string()),
+                ))
                 .when(run_error.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
                         .id("pi-run-error").role(gpui::Role::Status)

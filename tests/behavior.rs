@@ -4443,3 +4443,115 @@ async fn spi019_failed_runs_release_folder_for_another_chat(cx: &mut TestAppCont
         cx.run_until_parked();
     }
 }
+
+// SPI-020: all owned Send/RPC/transcript components are real. Native SPI-020
+// separately asserts each delayed render before releasing the next event;
+// this backend runner also covers snapshot compatibility and transport errors.
+#[gpui::test]
+async fn spi020_send_keeps_streamed_text_once_and_previous_turn_on_failure(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    for mode in ["wire", "snapshots", "blocks"] {
+        for failure in ["provider", "exit", "malformed"] {
+            let fixture = DisposableFixture::create();
+            let bin = fixture.root().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let script = include_str!("support/spi020_rpc.py").replace(
+                "os.environ['SPI020_CONTROL_DIR']",
+                &format!("{:?}", fixture.root().to_str().unwrap()),
+            );
+            std::fs::write(bin.join("pi"), script).unwrap();
+            std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+            if mode == "snapshots" {
+                std::fs::write(fixture.root().join("snapshot-mode"), "").unwrap();
+            }
+            if mode == "blocks" {
+                std::fs::write(fixture.root().join("blocks-mode"), "").unwrap();
+            }
+            let first_answer = if mode == "blocks" {
+                "First second \nthird."
+            } else {
+                "First second third."
+            };
+            if failure != "provider" {
+                std::fs::write(fixture.root().join("error-mode"), failure).unwrap();
+            }
+            // No timed sleeps in backend checks. Native checks hold these gates
+            // until the actual preceding text is visible via macOS accessibility.
+            for name in [
+                "1-chunk-1",
+                "1-chunk-2",
+                "1-chunk-3",
+                "1-end",
+                "1-settle",
+                "2-chunk-1",
+                "2-chunk-2",
+                "2-end",
+                "2-settle",
+            ] {
+                std::fs::write(fixture.root().join(name), "").unwrap();
+            }
+            let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+            let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let visible = read_a11y_texts(cx, *window);
+            assert_eq!(
+                visible.iter().filter(|text| *text == first_answer).count(),
+                1,
+                "{visible:?}"
+            );
+            assert!(
+                visible.iter().any(|text| text == "Pi response complete."),
+                "{visible:?}"
+            );
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            vctx.simulate_input("Second prompt fails");
+            settle_for_a11y(cx, &mut vctx);
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let visible = read_a11y_texts(cx, *window);
+            for text in [
+                "Keep this retry draft",
+                first_answer,
+                "Second prompt fails",
+                "Error partial.",
+            ] {
+                assert_eq!(
+                    visible.iter().filter(|value| *value == text).count(),
+                    1,
+                    "{failure}/{mode}: {visible:?}"
+                );
+            }
+            let expected = if failure == "provider" {
+                "Pi could not complete the response."
+            } else {
+                "Pi stopped or returned an invalid response."
+            };
+            assert!(
+                visible.iter().any(|text| text.starts_with(expected)),
+                "{visible:?}"
+            );
+            assert!(
+                !visible.iter().any(|text| text.contains("STALE-SPI020")
+                    || text.contains("SPI020-secret-diagnostic")),
+                "{visible:?}"
+            );
+            assert!(
+                !visible
+                    .iter()
+                    .any(|text| text == "Pi response complete." || text == "Running…"),
+                "{visible:?}"
+            );
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+}

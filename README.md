@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders (SPI-015–SPI-019)
+## Per-chat working folders and streaming (SPI-015–SPI-020)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -109,10 +109,21 @@ are not implemented yet; they must reuse the guarded Send path with the
 session's effective directory (including a shared source worktree), not bypass
 it or infer isolation from a chat flag. This card does not add those features.
 
-Completed assistant text is rendered from authoritative `message_end` records,
-and Send becomes available after `agent_settled`, not merely `agent_end`.
-Live text deltas, tool presentation, saved-session association, and stop/resume
-controls belong to later cards.
+Assistant text appears incrementally in the active turn without replacing
+previous turns. Pi 1.9 RPC `text_delta` updates append to their indexed text
+block; cumulative `text_end` content and authoritative `message_end` reconcile
+the same displayed message, never append a second accumulated copy. Cumulative
+SDK-style message snapshots are also reconciled without adding their delta
+twice. Thinking/tool content and raw provider diagnostics are not rendered.
+Updates remain attached to their owning chat and turn even when another draft
+is selected. Foreground notifications coalesce bounded snapshots rather than
+queueing every token. The existing 8 MiB per-turn text bound remains enforced.
+
+Send becomes available after `agent_settled`, not merely `agent_end`; success
+shows **Pi response complete.** Provider failure, malformed output, or process
+exit retains already received text and shows safe failure guidance. Tool
+presentation, saved-session association, and stop/resume controls belong to
+later cards.
 Chat content/drafts are runtime-only; project lists and isolated working-context
 metadata are persisted.
 
@@ -127,6 +138,7 @@ cargo test --locked --test behavior spi016 -- --nocapture
 cargo test --locked --test behavior spi017 -- --nocapture
 cargo test --locked --test behavior spi018 -- --nocapture
 cargo test --locked spi019 -- --nocapture
+cargo test --locked --test behavior spi020 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
@@ -140,6 +152,8 @@ python3 tests/native_spi015.py --actual-pi /opt/homebrew/bin/pi
 python3 tests/native_spi016.py --actual-pi /opt/homebrew/bin/pi
 python3 tests/native_spi019.py
 python3 tests/native_spi019.py --actual-pi /opt/homebrew/bin/pi
+python3 tests/native_spi020.py
+python3 tests/native_spi020.py --actual-pi /opt/homebrew/bin/pi
 # Existing pending-readiness native close regression:
 python3 tests/native_spi014.py
 python3 tests/native_spi014.py --actual-pi /opt/homebrew/bin/pi
@@ -224,6 +238,28 @@ exercise eight simultaneous canonical/alias claims, independent Continue lease
 cleanup, invalid paths/shutdown, and the production GPUI Send path after missing
 Pi, prompt rejection, provider error, and process exit. The native script still
 fails on a nonzero native close exit, separately from its acceptance report.
+
+SPI-020's native script clicks production Send and holds each of three chunks
+until the preceding partial text is visible through native macOS accessibility.
+It holds completion separately, checks that the combined response appears once,
+then fails a second response after two chunks and checks both retained partial
+text and visible failure. It also selects another unsent chat during a stream:
+that chat's draft stays unchanged, while the originating chat receives its own
+updates. Both the scripted RPC executable and **installed Pi 1.9.0 + a loopback
+streaming model** passed these acceptance assertions. The actual-Pi model emits
+three SSE text chunks, then a second response with two chunks and a deliberate
+SSE parsing error; this verifies real Pi wire events, not remote model quality.
+Disposable settings/auth/trust/session state remain unchanged. Supplemental
+Cargo Send-path checks cover wire deltas, cumulative snapshots, multiple text
+blocks separated by hidden thinking, provider failure, child exit, and malformed
+output. No tool actions, persistence, or new run-switching controls are added.
+
+The SPI-020 native runs still fail their separate normal-close assertion with
+the known AppKit abort below, despite passing streaming acceptance and reaping
+the owned child while the unrelated sentinel survives. This same close abort
+was freshly reproduced with unchanged `main` (`8ff9ced`) using the SPI-015
+native script in an exported disposable base checkout. It is not a streaming
+regression or a passing full native check.
 
 **Known native baseline limitation on macOS 27.2.1 / GPUI 0.3:** repeated native
 close checks can abort in AppKit with `NSRangeException` in

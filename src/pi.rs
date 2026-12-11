@@ -4,7 +4,7 @@
 //! in-memory RPC conversation; no saved session/worktree integration yet.
 //! Never inspect auth files or surface raw diagnostics as UI/log text.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -315,7 +315,12 @@ impl PiSession {
         }
     }
 
-    pub(crate) fn run(&mut self, prompt: &str, run: &PiRun) -> TurnResult {
+    pub(crate) fn run(
+        &mut self,
+        prompt: &str,
+        run: &PiRun,
+        mut progress: impl FnMut(&[String]),
+    ) -> TurnResult {
         let mut result = TurnResult {
             messages: Vec::new(),
             error: None,
@@ -326,7 +331,7 @@ impl PiSession {
         // Future resume/fork/clone callers cannot run without a cwd claim.
         let guarded = self.cwd == run.cwd && Arc::ptr_eq(&self.process.checks.0, &run.checks.0);
         if let Err(error) = if guarded {
-            self.run_inner(prompt, &mut result)
+            self.run_inner(prompt, &mut result, &mut progress)
         } else {
             Err(TurnError::WorkingFolderChanged)
         } {
@@ -339,7 +344,12 @@ impl PiSession {
         result
     }
 
-    fn run_inner(&mut self, prompt: &str, result: &mut TurnResult) -> Result<(), TurnError> {
+    fn run_inner(
+        &mut self,
+        prompt: &str,
+        result: &mut TurnResult,
+        progress: &mut impl FnMut(&[String]),
+    ) -> Result<(), TurnError> {
         if !self.working_folder_is_current() {
             return Err(TurnError::WorkingFolderChanged);
         }
@@ -349,6 +359,8 @@ impl PiSession {
         self.write(json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
         let mut settled = false;
         let mut last_message_failed = false;
+        let mut active_message = None;
+        let mut streaming = None;
         let mut total_text = 0;
         loop {
             let record = self.read(deadline)?;
@@ -368,6 +380,30 @@ impl PiSession {
                         return Ok(()); // no run or agent_settled for handled commands
                     }
                 }
+                // Pi's events have no prompt ID. Only consume text/settlement after
+                // this request's authoritative acceptance; old buffered events and
+                // unrelated command responses must not become this turn's output.
+                _ if !result.accepted => {}
+                Some("message_start")
+                    if record.pointer("/message/role").and_then(Value::as_str)
+                        == Some("assistant") =>
+                {
+                    active_message = None;
+                    streaming = Some(StreamingText::default());
+                }
+                Some("message_update") if streaming.is_some() => {
+                    // Pi 1.9 wire events are delta-only; older SDK-style records
+                    // include cumulative message snapshots. Normalize both once.
+                    if let Some(text) = streaming.as_mut().unwrap().update(&record)? {
+                        update_turn_text(
+                            result,
+                            &mut active_message,
+                            &mut total_text,
+                            text,
+                            progress,
+                        )?;
+                    }
+                }
                 Some("message_end")
                     if record.pointer("/message/role").and_then(Value::as_str)
                         == Some("assistant") =>
@@ -377,25 +413,20 @@ impl PiSession {
                         message.get("stopReason").and_then(Value::as_str),
                         Some("error" | "aborted")
                     );
-                    // Error messages/diagnostics can contain provider credentials.
-                    // Only render normal assistant text, never raw errorMessage.
-                    if !last_message_failed
-                        && let Some(content) = message.get("content").and_then(Value::as_array)
-                    {
-                        let text: String = content
-                            .iter()
-                            .filter(|block| block["type"] == "text")
-                            .filter_map(|block| block["text"].as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        total_text += text.len();
-                        if total_text > MAX_TRANSCRIPT_TURN {
-                            return Err(TurnError::Failed);
-                        }
-                        if !text.is_empty() {
-                            result.messages.push(text);
-                        }
+                    // Reconcile successful authoritative text into the same row.
+                    // On provider error, retain already streamed normal text,
+                    // never raw provider diagnostics or error-message content.
+                    if !last_message_failed && let Some(text) = assistant_text(message) {
+                        update_turn_text(
+                            result,
+                            &mut active_message,
+                            &mut total_text,
+                            text,
+                            progress,
+                        )?;
                     }
+                    active_message = None;
+                    streaming = None;
                 }
                 Some("agent_settled") => {
                     settled = true;
@@ -403,7 +434,7 @@ impl PiSession {
                         return Err(TurnError::Provider);
                     }
                 }
-                _ => {} // deltas, tool events, and agent_end are not final text/completion
+                _ => {} // tool events and agent_end do not settle the turn
             }
             if settled && result.accepted {
                 return if last_message_failed {
@@ -414,6 +445,103 @@ impl PiSession {
             }
         }
     }
+}
+
+/// Pi RPC's text blocks are identified by contentIndex, not update order.
+/// Thinking/tool content is intentionally outside this card's presentation.
+#[derive(Default)]
+struct StreamingText {
+    blocks: BTreeMap<u64, String>,
+}
+
+impl StreamingText {
+    fn update(&mut self, record: &Value) -> Result<Option<String>, TurnError> {
+        if record.pointer("/message/role").and_then(Value::as_str) == Some("assistant")
+            && let Some(content) = record.pointer("/message/content").and_then(Value::as_array)
+        {
+            // Compatibility with cumulative SDK/older RPC records: don't also
+            // append assistantMessageEvent.delta from the very same record.
+            self.blocks = content
+                .iter()
+                .enumerate()
+                .filter(|(_, block)| block["type"] == "text")
+                .filter_map(|(index, block)| {
+                    Some((index as u64, block["text"].as_str()?.to_owned()))
+                })
+                .collect();
+        } else {
+            let event = &record["assistantMessageEvent"];
+            let Some(index) = event.get("contentIndex").and_then(Value::as_u64) else {
+                return Ok(None);
+            };
+            match event.get("type").and_then(Value::as_str) {
+                Some("text_delta") => {
+                    let Some(delta) = event.get("delta").and_then(Value::as_str) else {
+                        return Ok(None);
+                    };
+                    if delta.is_empty() {
+                        return Ok(None);
+                    }
+                    self.blocks.entry(index).or_default().push_str(delta);
+                }
+                Some("text_end") => {
+                    let Some(text) = event.get("content").and_then(Value::as_str) else {
+                        return Ok(None);
+                    };
+                    self.blocks.insert(index, text.to_owned());
+                }
+                _ => return Ok(None),
+            }
+        }
+        // Bound bookkeeping too, including a stream of empty text_end records.
+        if self.blocks.len() > 4096 {
+            return Err(TurnError::Failed);
+        }
+        Ok(Some(
+            self.blocks.values().cloned().collect::<Vec<_>>().join("\n"),
+        ))
+    }
+}
+
+/// Extract only visible assistant text from the installed Pi RPC schema.
+fn assistant_text(message: &Value) -> Option<String> {
+    Some(
+        message
+            .get("content")?
+            .as_array()?
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
+}
+
+fn update_turn_text(
+    result: &mut TurnResult,
+    active: &mut Option<usize>,
+    total: &mut usize,
+    text: String,
+    progress: &mut impl FnMut(&[String]),
+) -> Result<(), TurnError> {
+    // Empty/error completions must not erase already visible partial output.
+    if text.is_empty() || active.is_some_and(|index| result.messages[index] == text) {
+        return Ok(());
+    }
+    let previous = active.map_or(0, |index| result.messages[index].len());
+    let size = *total - previous + text.len();
+    if size > MAX_TRANSCRIPT_TURN {
+        return Err(TurnError::Failed);
+    }
+    if let Some(index) = *active {
+        result.messages[index] = text;
+    } else {
+        *active = Some(result.messages.len());
+        result.messages.push(text);
+    }
+    *total = size;
+    progress(&result.messages);
+    Ok(())
 }
 
 pub(crate) struct TurnResult {
