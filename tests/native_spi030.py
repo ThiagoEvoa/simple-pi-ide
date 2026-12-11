@@ -225,14 +225,43 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
         (args.evidence_dir / 'session.jsonl').write_bytes(history_bytes)
         check_retained('Pi identity matches app-owned original parent/cwd')
         check_list('actual CLI A and IDE session scoped to A')
-        record_path.write_text('{}')
-        action('click', 'Resume Pi Session')
-        tree = observe('corrupt mapping is an enumeration error, not empty', lambda t: 'Could not list Pi sessions' in t)
-        assert 'No Pi sessions associated with this project.' not in tree
+        def keys(*codes):
+            # Native keyboard events, sent only while our disposable app is active.
+            script = ['osascript', '-e', 'tell application "System Events"']
+            for code in codes:
+                script += ['-e', f'key code {code}', '-e', 'delay 0.2']
+            subprocess.run([*script, '-e', 'end tell'], check=True, capture_output=True)
+
+        for retry in ['mouse', 'keyboard']:
+            for recover in [True, False]:
+                for dismiss in ['Escape', 'keyboard Cancel']:
+                    stage = f'{retry} Retry / {"recovery" if recover else "repeated failure"} / {dismiss}'
+                    record_path.write_text('{}')
+                    action('click', 'Resume Pi Session')
+                    tree = observe(stage + ' initial error', lambda t: 'Could not list Pi sessions' in t)
+                    assert 'No Pi sessions associated with this project.' not in tree
+                    if recover:
+                        record_path.write_bytes(binding_bytes)
+                    if retry == 'keyboard':
+                        keys(48, 48, 36)  # Tab to list, Tab to Retry, Enter
+                    else:
+                        action('click', 'Retry listing')
+                    if recover:
+                        observe(stage + ' restored sessions', lambda t: binding['session_id'] in t)
+                    else:
+                        observe(stage + ' error again', lambda t: 'Could not list Pi sessions' in t)
+                    if dismiss == 'Escape':
+                        keys(53)
+                    elif recover:
+                        keys(48, 48, 36)  # list, Cancel, Enter
+                    else:
+                        keys(48, 48, 48, 36)  # list, Retry, Cancel, Enter
+                    after = observe(stage + ' dismissed without pointer',
+                                    lambda t: 'Project: ' not in t and 'Resume Pi Session' in t)
+                    assert 'SPI030 CLI A' not in after and 'SPI030 CLI B' not in after
+                    assert 'Chat 2' not in after
         record_path.write_bytes(binding_bytes)
-        action('click', 'Retry listing')
-        observe('retry after fixing mapping restores actual sessions', lambda t: binding['session_id'] in t)
-        action('click', 'Cancel')
+        check_retained('all retry keyboard paths retain histories and associations')
         close()
         start()
         observe('process restart without implicit chat resume', lambda t: project.name in t and 'No chat selected' in t)

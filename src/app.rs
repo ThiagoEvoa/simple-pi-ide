@@ -2661,10 +2661,7 @@ impl Render for RootView {
                                     .debug_selector(|| "resume-pi-session".to_owned())
                                     .child(text!("Resume Pi Session"))
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.show_resume(cx);
-                                        if let Some(chooser) = &this.resume_chooser {
-                                            chooser.focus.focus(window, cx);
-                                        }
+                                        this.show_resume(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -2672,10 +2669,7 @@ impl Render for RootView {
                                                 event.keystroke.key.as_str(),
                                                 "enter" | "space"
                                             ) {
-                                                this.show_resume(cx);
-                                                if let Some(chooser) = &this.resume_chooser {
-                                                    chooser.focus.focus(window, cx);
-                                                }
+                                                this.show_resume(window, cx);
                                                 cx.stop_propagation();
                                             }
                                         },

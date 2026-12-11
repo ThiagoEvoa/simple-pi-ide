@@ -6377,6 +6377,92 @@ async fn spi030_empty_failure_retry_and_keyboard_cancel_leave_no_sidebar_imports
 }
 
 #[gpui::test]
+async fn spi030_retry_keeps_keyboard_access_after_recovery_and_repeated_failure(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let project = fixture.project_dir().canonicalize().unwrap();
+    for index in 0..24 {
+        spi030_cli_history(
+            &fixture,
+            &project,
+            &format!("00000000-0000-4000-8000-{index:012}"),
+            &format!("CLI {index:02}"),
+        );
+    }
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let failure = fixture.root().join("sdk-fail");
+    for keyboard_retry in [false, true] {
+        for recover in [true, false] {
+            for keyboard_cancel in [false, true] {
+                std::fs::write(&failure, "").unwrap();
+                spi030_click(cx, &mut vctx, "resume-pi-session");
+                assert!(vctx.debug_bounds("retry-resume").is_some());
+                if recover {
+                    std::fs::remove_file(&failure).unwrap();
+                }
+                // Exercise both production handlers, never call show_resume directly.
+                if keyboard_retry {
+                    vctx.simulate_keystrokes("tab tab enter");
+                    settle_for_a11y(cx, &mut vctx);
+                } else {
+                    spi030_click(cx, &mut vctx, "retry-resume");
+                }
+                let texts = read_a11y_texts(cx, *window);
+                assert!(
+                    if recover {
+                        texts.iter().any(|t| t == "CLI 23")
+                    } else {
+                        texts
+                            .iter()
+                            .any(|t| t.contains("Could not list Pi sessions"))
+                    },
+                    "keyboard_retry={keyboard_retry}, recover={recover}: {texts:?}"
+                );
+                if keyboard_cancel {
+                    vctx.simulate_keystrokes("tab"); // focus the list after retry
+                    if recover {
+                        vctx.simulate_keystrokes("end");
+                        settle_for_a11y(cx, &mut vctx);
+                        let viewport = vctx.debug_bounds("resume-session-list").unwrap();
+                        let last = vctx.debug_bounds("resume-session-23").unwrap();
+                        assert!(
+                            viewport.contains(&last.center()),
+                            "retry must allow list scrolling"
+                        );
+                        vctx.simulate_keystrokes("home");
+                        settle_for_a11y(cx, &mut vctx);
+                        assert!(
+                            viewport
+                                .contains(&vctx.debug_bounds("resume-session-0").unwrap().center())
+                        );
+                    } else {
+                        vctx.simulate_keystrokes("tab"); // skip Retry to reach Cancel
+                    }
+                    vctx.simulate_keystrokes("tab enter");
+                } else {
+                    vctx.simulate_keystrokes("escape");
+                }
+                settle_for_a11y(cx, &mut vctx);
+                assert!(
+                    vctx.debug_bounds("resume-pi-session").is_some(),
+                    "retry must retain dismissal focus: keyboard_retry={keyboard_retry}, recover={recover}, keyboard_cancel={keyboard_cancel}"
+                );
+                assert!(
+                    read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t == "Keep this retry draft")
+                );
+                assert!(!fixture.root().join("state/session-associations").exists());
+            }
+        }
+    }
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
 async fn spi030_saved_parent_wins_over_cwd_and_missing_history_is_not_a_ghost(
     cx: &mut TestAppContext,
 ) {
