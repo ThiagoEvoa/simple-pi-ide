@@ -52,6 +52,7 @@
 //! row keeps its own accessibility node.
 
 use crate::pi::{PiChecks, PiLaunch, PiSession, Readiness, TurnError};
+use crate::worktree::WorkingContext;
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
@@ -292,8 +293,8 @@ pub struct RootView {
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
-/// Runtime-only shared-folder chat. Pi keeps conversation context in its RPC
-/// child; saved sessions, streaming presentation, and worktrees are later cards.
+/// Runtime chat and Pi conversation. Isolated context metadata is durable;
+/// saved sessions and chat restoration remain separate responsibilities.
 struct Chat {
     id: u64,
     message: String,
@@ -304,6 +305,8 @@ struct Chat {
     messages: Vec<ChatMessage>,
     run_error: Option<TurnError>,
     connection_lost: bool,
+    // None while New Chat prepares the context. Errors block Send, never fall back.
+    working_context: Option<Result<WorkingContext, &'static str>>,
 }
 
 struct ChatMessage {
@@ -368,7 +371,8 @@ impl RootView {
 
     /// Opens a fresh unsent chat in the selected available project.
     ///
-    /// Chats and drafts are intentionally in-memory only. Selecting another
+    /// Chat/draft content is in-memory; worktree context metadata is persisted.
+    /// Selecting another
     /// project clears the active chat view while keeping this draft attached
     /// to its original project.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
@@ -391,7 +395,27 @@ impl RootView {
             messages: Vec::new(),
             run_error: None,
             connection_lost: false,
+            working_context: None,
         });
+        let owner = path.clone();
+        let state_dir = self.state_dir.clone();
+        let prepare =
+            cx.background_spawn(async move { WorkingContext::create(&owner, &state_dir) });
+        let owner = path.clone();
+        cx.spawn(async move |this, cx| {
+            let context = prepare.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this
+                    .chats
+                    .get_mut(&owner)
+                    .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                {
+                    chat.working_context = Some(context);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
         self.reset_composer_selection();
@@ -701,13 +725,21 @@ impl RootView {
         {
             return;
         }
+        let Some(Ok(context)) = &chat.working_context else {
+            return;
+        };
+        if !context.path.is_absolute() || !context.path.is_dir() {
+            chat.readiness = Some(Readiness::WorkingFolderUnavailable);
+            cx.notify();
+            return;
+        }
+        let cwd = context.path.clone();
         let prompt = chat.message.clone();
         let existing = chat.session.take();
         chat.checking_pi = true;
         chat.readiness = None;
         chat.run_error = None;
         let launch = self.pi_launch.clone();
-        let cwd = path.clone();
         let checks = self.pi_checks.clone();
         let check = cx.background_spawn(async move {
             match existing {
@@ -747,7 +779,11 @@ impl RootView {
                         return false;
                     };
                     chat.checking_pi = false;
-                    if !path.is_dir() {
+                    if !path.is_dir()
+                        || !chat.working_context.as_ref().is_some_and(|context| {
+                            context.as_ref().is_ok_and(|context| context.path.is_dir())
+                        })
+                    {
                         chat.readiness = Some(Readiness::WorkingFolderUnavailable);
                         cx.notify();
                         return false;
@@ -855,6 +891,19 @@ impl RootView {
                 .as_ref()
                 .and_then(|(path, id)| self.chats.get(path)?.iter().find(|chat| chat.id == *id))
                 .expect("active chat");
+            let (context_state, effective_path, context_ready) = match &chat.working_context {
+                None => ("Preparing working context…", "Not ready".to_owned(), false),
+                Some(Err(error)) => (*error, "Not ready".to_owned(), false),
+                Some(Ok(context)) => (
+                    if context.isolated {
+                        "Isolated"
+                    } else {
+                        "Shared · isolation unavailable"
+                    },
+                    context.path.display().to_string(),
+                    true,
+                ),
+            };
             let checking_pi = chat.checking_pi;
             let busy = checking_pi || chat.running_pi;
             let has_messages = !chat.messages.is_empty();
@@ -864,7 +913,8 @@ impl RootView {
             let can_send = !message.trim().is_empty()
                 && !busy
                 && !chat.connection_lost
-                && project.is_available();
+                && project.is_available()
+                && context_ready;
             let is_empty = message.is_empty();
             let selection = self.composer_selection.clone();
             let cursor = self.composer_cursor();
@@ -902,9 +952,9 @@ impl RootView {
                         .debug_selector(|| "working-context".to_string()),
                 )
                 .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
-                    .child(text!("Shared · isolation unavailable")))
+                    .child(text!(context_state)))
                 .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
-                    .child(text!(format!("Effective working path: {project_path}"))))
+                    .child(text!(format!("Effective working path: {effective_path}"))))
                 .child(
                     div().id("chat-transcript").debug_selector(|| "chat-transcript".to_string())
                         .flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
@@ -1067,7 +1117,7 @@ impl RootView {
                         .child(div().id("send-message").role(gpui::Role::Button)
                             .aria_label(if checking_pi { "Checking Pi…" } else if busy { "Running…" } else { "Send" })
                             .tab_index(0).tab_stop(can_send)
-                            .aria_description(if can_send { "Send this message to Pi in the selected shared folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" })
+                            .aria_description(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" })
                             .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
                             .text_color(rgb(TEXT_PRIMARY))
                             .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
@@ -1082,7 +1132,7 @@ impl RootView {
                                     }
                                 }))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
-                            .child(text!(if busy { "Pi is busy. Draft edits are kept for a later Send; nothing is queued." } else { "Send runs Pi in this shared folder. Chats are in memory until you quit." }))),
+                            .child(text!(if busy { "Pi is busy. Draft edits are kept for a later Send; nothing is queued." } else { "Send runs Pi in this chat's working folder. Chat content is in memory until you quit." }))),
                 )
                 .when(run_error.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))

@@ -14,6 +14,8 @@ pub mod app;
 /// Pi RPC discovery, credential-safe readiness, and in-memory chat execution.
 pub mod pi;
 
+mod worktree;
+
 pub mod spike;
 
 // The `pi_probe` module is the disposable SPI-003 validation probe: it is

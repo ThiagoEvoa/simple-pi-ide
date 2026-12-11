@@ -15,17 +15,42 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Shared-folder chat (SPI-015)
+## Per-chat working folders (SPI-015, SPI-016)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
-The first Send validates Pi configuration, then submits the captured prompt.
-The workspace shows **Shared · isolation unavailable**, the effective working
-path, and user/assistant messages in order. This milestone is validated with
-non-Git folders; Git worktree isolation is not implemented yet.
+New Chat prepares its working context before enabling Send; the first Send
+validates Pi configuration, then submits the captured prompt. The workspace
+shows the working state, effective path, and user/assistant messages in order.
+
+For an eligible **Git repository root** (including a linked worktree root),
+New Chat resolves its checked-out `HEAD` to a commit and creates a separate,
+detached Git worktree from that exact commit. Each chat displays **Isolated**
+and its own effective working path. Staged/unstaged changes and staged-only,
+untracked, or ignored files are **not copied**. A later Send reuses the same
+worktree and Pi conversation, even if the original repository's HEAD changes.
+This is independent working-copy isolation, not a filesystem security sandbox;
+Git history/configuration remain shared. Automatic checkout hooks, fsmonitor,
+and recursive submodule checkout are disabled during worktree creation.
+
+Worktrees live under app-local `worktrees/chat-<unique>/worktree`; their atomic
+`context.json` records persist the project path, effective path, Isolated state,
+and creation commit. Quit and Remove Project **never delete these directories
+or chat edits**. No automatic cleanup is performed: preserve any edits before
+manually removing a retained worktree with Git. Chat/transcript/session restore
+is not implemented by this card; relaunch still selects nothing, and New Chat
+allocates a fresh context rather than reusing an old chat's directory.
+
+Ordinary non-Git folders retain **Shared · isolation unavailable** and run in
+the selected folder. Repository-subfolder mapping (SPI-017) and differentiated
+unavailable-isolation states (SPI-018) remain later cards. A repository with
+Git metadata but no valid commit, a failed checkout, or failed context-state
+write blocks Send with guidance and retains the draft; it never silently runs
+in the original folder or app cwd. Git work runs off the UI thread, bounded to
+60 seconds per command. Partial worktrees are preserved on failure.
 
 The app discovers `pi` on its inherited `PATH` and starts
-`pi --mode rpc --no-session` in the exact selected project directory, never in
+`pi --mode rpc --no-session` in the chat's effective working directory, never in
 the app's cwd. Relative/missing saved paths cannot send. A retained conversation
 also rejects a moved/replaced folder rather than continuing at a stale cwd.
 Pi retains control of inherited settings, providers, and project trust; the IDE
@@ -44,9 +69,10 @@ minutes. Normal close/Quit stops and reaps only window-owned Pi children.
 
 Completed assistant text is rendered from authoritative `message_end` records,
 and Send becomes available after `agent_settled`, not merely `agent_end`.
-Live text deltas, tool presentation, saved-session association, worktrees,
+Live text deltas, tool presentation, saved-session association,
 concurrent-folder warnings and stop/resume controls belong to later cards.
-Chats/drafts are runtime-only; only the project list is currently persisted.
+Chat content/drafts are runtime-only; project lists and isolated working-context
+metadata are persisted.
 
 ### Behavior checks
 
@@ -55,13 +81,16 @@ cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets
 cargo test --locked --workspace
 cargo test --locked --test behavior
+cargo test --locked --test behavior spi016 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
+cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
 cargo test --locked --test behavior spi014_actual_pi_without_credentials_respects_trust_and_retains_draft -- --ignored --nocapture
 # Actual macOS UI + Send click; requires GUI and terminal Accessibility permission:
 cargo build --locked --bin simple-pi-ide
 python3 tests/native_spi015.py
 python3 tests/native_spi015.py --actual-pi /opt/homebrew/bin/pi
+python3 tests/native_spi016.py --actual-pi /opt/homebrew/bin/pi
 # Existing pending-readiness native close regression:
 python3 tests/native_spi014.py
 python3 tests/native_spi014.py --actual-pi /opt/homebrew/bin/pi
@@ -86,6 +115,18 @@ The SPI-014 opt-in checks separately verify untrusted extensions are skipped,
 explicit saved Pi trust is respected, and pending readiness children are reaped.
 VoiceOver usability remains separate from AX tree/action assertions.
 
+The SPI-016 scenarios drive production New Chat/composer/Send actions with a
+dirty disposable Git repository and two actual worktrees. They assert committed
+content, absence of every dirty-only category, A-only edits, unchanged B/original
+(including the source index bytes), stable cwd on subsequent Sends, and durable
+metadata/edit preservation across close/removal/relaunch. They also move the
+original HEAD after chat creation, verify linked-root support and checkout-hook
+suppression, and verify failures cannot fall back to Shared. Scripted Pi checks
+replace only the executable boundary. The opt-in SPI-016 check and native script
+use **actual Pi's bash tool** with a controlled loopback model endpoint; only Pi
+executes the inspection/writes, and the endpoint reports only Pi's tool result.
+This verifies actual Pi/RPC/tool/cwd behavior, not remote model/auth quality.
+
 **Known native baseline limitation on macOS 27.2.1 / GPUI 0.3:** repeated native
 close checks can abort in AppKit with `NSRangeException` in
 `_NSTouchBarFinderObservation` while removing `nextResponder` observation.
@@ -93,3 +134,9 @@ This was also reproduced with the unchanged SPI-014 base `7eed599`; it is not
 fixed here. The native script reports Send acceptance and child cleanup
 separately, and still fails if the app does not exit normally. Cargo/GPUI-backend
 checks do not establish that this intermittent native close issue is resolved.
+SPI-016's native actual-Pi isolation acceptance also passed, followed by this
+same close abort (exit -6); both Pi children were reaped, the unrelated sentinel
+survived, and worktrees were preserved. The unchanged SPI-015 base `08eacac`
+reproduced the same exception in a disposable exported checkout (two normal
+close passes followed by one abort). The native script deliberately still
+fails on a nonzero exit; this card does not fix that AppKit/GPUI limitation.

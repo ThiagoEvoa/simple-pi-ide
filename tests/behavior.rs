@@ -998,7 +998,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     );
     assert!(
         opened.iter().any(|text| text
-            == "Send runs Pi in this shared folder. Chats are in memory until you quit.")
+            == "Send runs Pi in this chat's working folder. Chat content is in memory until you quit.")
             && vctx.debug_bounds("pi-readiness").is_none(),
         "opening a draft must not check or run Pi: {opened:?}"
     );
@@ -2846,4 +2846,516 @@ async fn spi015_restored_relative_path_is_unavailable_not_app_cwd(cx: &mut TestA
     assert!(visible.iter().any(|text| text == "Project unavailable"));
     assert!(vctx.debug_bounds("chat-composer").is_none());
     assert!(vctx.debug_bounds("send-message").is_none());
+}
+
+// SPI-016: actual Git and production New Chat / composer / Send; only Pi is
+// replaced at its external executable boundary for the deterministic check.
+fn fixture_git(fixture: &DisposableFixture, args: &[&str]) -> String {
+    let output = std::process::Command::new("/usr/bin/git")
+        .current_dir(fixture.project_dir())
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+}
+
+fn dirty_git_fixture(fixture: &DisposableFixture) -> String {
+    fixture_git(fixture, &["init", "-b", "fixture"]);
+    fixture_git(fixture, &["config", "user.name", "Disposable SPI016"]);
+    fixture_git(
+        fixture,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    for (name, content) in [
+        ("committed.txt", "committed content"),
+        ("staged-tracked.txt", "committed staged baseline"),
+        ("removed.txt", "committed removed baseline"),
+        (".gitignore", "ignored-only.txt\n"),
+    ] {
+        std::fs::write(fixture.project_dir().join(name), content).unwrap();
+    }
+    fixture_git(fixture, &["add", "."]);
+    fixture_git(fixture, &["commit", "-m", "Disposable committed baseline"]);
+    let head = fixture_git(fixture, &["rev-parse", "HEAD"]);
+    std::fs::write(
+        fixture.project_dir().join("committed.txt"),
+        "UNSTAGED DIRTY",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.project_dir().join("staged-tracked.txt"),
+        "STAGED DIRTY",
+    )
+    .unwrap();
+    std::fs::write(fixture.project_dir().join("staged-only.txt"), "STAGED ONLY").unwrap();
+    fixture_git(fixture, &["add", "staged-tracked.txt", "staged-only.txt"]);
+    std::fs::remove_file(fixture.project_dir().join("removed.txt")).unwrap();
+    std::fs::write(
+        fixture.project_dir().join("untracked-only.txt"),
+        "UNTRACKED ONLY",
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.project_dir().join("ignored-only.txt"),
+        "IGNORED ONLY",
+    )
+    .unwrap();
+    head
+}
+
+// This exact inspection is executed in the subprocess cwd, not in the test or
+// model endpoint. A relative write proves which filesystem Pi can change.
+const SPI016_INSPECT: &str = include_str!("support/spi016_inspect.py");
+
+fn install_worktree_pi(fixture: &DisposableFixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, sys
+selected = {{'provider': 'fixture', 'id': 'configured'}}
+def emit(record):
+    print(json.dumps(record), flush=True)
+for line in sys.stdin:
+    request = json.loads(line)
+    kind = request['type']
+    data = {{}}
+    if kind == 'get_state':
+        data = {{'model': selected}}
+    elif kind == 'get_available_models':
+        data = {{'models': [selected]}}
+    elif kind == 'prompt':
+        import contextlib, io
+        result = io.StringIO()
+        with contextlib.redirect_stdout(result):
+            exec({inspect:?}, {{'mutate': request['message'] == 'mutate A'}})
+        emit({{'id':request['id'], 'type':'response','command':kind,'success':True,'data':{{'disposition':'started'}}}})
+        emit({{'type':'message_end', 'message':{{'role':'assistant','content':[{{'type':'text','text':result.getvalue().strip()}}], 'stopReason':'stop'}}}})
+        emit({{'type':'agent_settled','aborted':False}})
+        continue
+    else:
+        sys.exit(4)
+    emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
+"#,
+        inspect = SPI016_INSPECT
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn effective_path(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<app::RootView>,
+) -> std::path::PathBuf {
+    let texts = read_a11y_texts(cx, **window);
+    assert!(
+        texts.iter().any(|text| text == "Isolated"),
+        "must display Isolated before first Send: {texts:?}"
+    );
+    texts
+        .iter()
+        .find_map(|text| text.strip_prefix("Effective working path: "))
+        .unwrap()
+        .into()
+}
+
+fn send_worktree_prompt(
+    cx: &mut TestAppContext,
+    window: &gpui::WindowHandle<app::RootView>,
+    vctx: &mut VisualTestContext,
+    prompt: &str,
+) -> serde_json::Value {
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("cmd-a backspace");
+    vctx.simulate_input(prompt);
+    settle_for_a11y(cx, vctx);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, vctx);
+    let texts = read_a11y_texts(cx, **window);
+    let snapshot = texts
+        .iter()
+        .rev()
+        .find_map(|text| text.trim().strip_prefix("SPI016 snapshot: "))
+        .unwrap_or_else(|| panic!("expected observable Pi filesystem reply: {texts:?}"));
+    let snapshot: serde_json::Value = serde_json::from_str(snapshot).unwrap();
+    assert_composer_text_and_caret(cx, vctx, window, "", 0);
+    snapshot
+}
+
+async fn worktree_chat_scenario(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+    launch: app_pi::PiLaunch,
+    head: &str,
+) {
+    let original = fixture.project_dir().canonicalize().unwrap();
+    let original_status = fixture_git(fixture, &["status", "--porcelain", "--ignored"]);
+    let original_index = std::fs::read(original.join(".git/index")).unwrap();
+    let (window, mut vctx) = open_readiness_composer(cx, fixture, launch).await;
+    let a = effective_path(cx, &window);
+    assert_ne!(a, original);
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let b = effective_path(cx, &window);
+    assert_ne!(b, a);
+    assert_ne!(b, original);
+    for path in [&a, &b] {
+        assert!(
+            path.starts_with(fixture.root().canonicalize().unwrap()),
+            "fixture-only worktrees"
+        );
+        assert_eq!(
+            std::fs::read_to_string(path.join("committed.txt")).unwrap(),
+            "committed content"
+        );
+    }
+    // Move the original HEAD after chat creation without changing its dirty
+    // index/worktree. Later Sends must still use the captured creation commit.
+    let new_head = fixture_git(
+        fixture,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit-tree",
+            &format!("{head}^{{tree}}"),
+            "-p",
+            head,
+            "-m",
+            "Later commit",
+        ],
+    );
+    fixture_git(fixture, &["update-ref", "HEAD", &new_head, head]);
+    assert_ne!(&new_head, head);
+    let first_b = send_worktree_prompt(cx, &window, &mut vctx, "inspect B");
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    assert_eq!(effective_path(cx, &window), a);
+    let first_a = send_worktree_prompt(cx, &window, &mut vctx, "inspect A");
+    for (snapshot, path) in [(&first_a, &a), (&first_b, &b)] {
+        assert_eq!(snapshot["cwd"], path.display().to_string());
+        assert_eq!(snapshot["head"], head);
+        assert_eq!(snapshot["committed.txt"], "committed content");
+        assert_eq!(snapshot["staged-tracked.txt"], "committed staged baseline");
+        assert_eq!(snapshot["removed.txt"], "committed removed baseline");
+        for name in ["staged-only.txt", "untracked-only.txt", "ignored-only.txt"] {
+            assert!(
+                snapshot[name].is_null(),
+                "dirty-only {name} leaked: {snapshot}"
+            );
+        }
+    }
+    let edited = send_worktree_prompt(cx, &window, &mut vctx, "mutate A");
+    assert_eq!(edited["committed.txt"], "chat A edit");
+    assert_eq!(edited["cwd"], first_a["cwd"]);
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-1");
+    let unchanged_b = send_worktree_prompt(cx, &window, &mut vctx, "inspect B again");
+    assert_eq!(unchanged_b, first_b);
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    let again_a = send_worktree_prompt(cx, &window, &mut vctx, "inspect A again");
+    assert_eq!(again_a, edited);
+    assert_eq!(
+        std::fs::read_to_string(original.join("committed.txt")).unwrap(),
+        "UNSTAGED DIRTY"
+    );
+    assert_eq!(
+        fixture_git(fixture, &["status", "--porcelain", "--ignored"]),
+        original_status
+    );
+    assert_eq!(
+        std::fs::read(original.join(".git/index")).unwrap(),
+        original_index
+    );
+    // Metadata survives the window; closing/removing project never deletes edits.
+    let records: Vec<serde_json::Value> = std::fs::read_dir(fixture.root().join("state/worktrees"))
+        .unwrap()
+        .map(|entry| {
+            serde_json::from_str(
+                &std::fs::read_to_string(entry.unwrap().path().join("context.json")).unwrap(),
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_eq!(records.len(), 2);
+    for path in [&a, &b] {
+        assert!(records.iter().any(|record| record["effective_path"]
+            == path.display().to_string()
+            && record["project_path"] == original.display().to_string()
+            && record["state"] == "Isolated"
+            && record["commit"] == head));
+    }
+    window
+        .update(cx, |root, _, cx| root.remove_project(&original, cx))
+        .unwrap();
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        std::fs::read_to_string(a.join("committed.txt")).unwrap(),
+        "chat A edit"
+    );
+    assert_eq!(
+        std::fs::read_to_string(b.join("committed.txt")).unwrap(),
+        "committed content"
+    );
+    eprintln!(
+        "SPI016 observable isolation: A={first_a}; B={first_b}; A edited/reused={again_a}; B unchanged={unchanged_b}; original dirty/index preserved; durable records={records:?}"
+    );
+}
+
+#[gpui::test]
+async fn spi016_new_chats_isolate_committed_head_and_reuse_worktrees(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let head = dirty_git_fixture(&fixture);
+    install_worktree_pi(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    worktree_chat_scenario(cx, &fixture, launch, &head).await;
+}
+
+#[gpui::test]
+async fn spi016_creation_failure_blocks_send_without_fallback_and_keeps_draft(
+    cx: &mut TestAppContext,
+) {
+    for no_commit in [true, false] {
+        let fixture = DisposableFixture::create();
+        if no_commit {
+            fixture_git(&fixture, &["init", "-b", "empty-fixture"]);
+        } else {
+            dirty_git_fixture(&fixture);
+            let state = fixture.root().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            // Fail allocation deterministically without relying on root/uid
+            // permission behavior. Must not launch Pi in the source instead.
+            std::fs::write(state.join("worktrees"), "blocked allocation").unwrap();
+        }
+        install_worktree_pi(&fixture);
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(texts.iter().any(|text| text.starts_with("Could not prepare or save this chat's Git worktree.")), "{texts:?}");
+        assert!(
+            texts
+                .iter()
+                .any(|text| text == "Effective working path: Not ready")
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Shared · isolation unavailable"
+                    || text.starts_with("SPI016 snapshot:"))
+        );
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+        assert!(vctx.debug_bounds("pi-readiness").is_none());
+        assert_eq!(
+            std::fs::read_to_string(fixture.project_dir().join("MARKER.txt")).unwrap(),
+            "disposable SPI-008 fixture; safe to delete"
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi016_linked_worktree_root_is_eligible_and_checkout_hooks_are_not_run(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    let head = dirty_git_fixture(&fixture);
+    // Hook writes into its checkout; suppressing it keeps newly materialized
+    // worktrees strictly at committed content and avoids automatic hook code.
+    let hook = fixture.project_dir().join(".git/hooks/post-checkout");
+    std::fs::write(&hook, "#!/bin/sh\nprintf unsafe > HOOK_EXECUTED\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let linked = fixture.root().join("linked root with spaces");
+    fixture_git(
+        &fixture,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            &head,
+        ],
+    );
+    assert!(linked.join(".git").is_file());
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("projects.json"),
+        serde_json::json!([{"path":linked, "name":"linked root"}]).to_string(),
+    )
+    .unwrap();
+    let window = cx
+        .update(|cx| app::open_main_window_with_state_dir(&state, cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    click_sidebar_item(cx, &mut vctx, "project-entry-0");
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let isolated = effective_path(cx, &window);
+    assert_ne!(isolated, linked);
+    assert_eq!(
+        std::fs::read_to_string(isolated.join("committed.txt")).unwrap(),
+        "committed content"
+    );
+    assert!(!isolated.join("HOOK_EXECUTED").exists());
+    assert!(!linked.join("HOOK_EXECUTED").exists());
+    assert!(!fixture.project_dir().join("HOOK_EXECUTED").exists());
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+#[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
+async fn spi016_actual_pi_reads_and_changes_only_its_chat_worktree(cx: &mut TestAppContext) {
+    use std::io::BufRead;
+    struct Provider(std::process::Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = DisposableFixture::create();
+    let head = dirty_git_fixture(&fixture);
+    let mut provider = Provider(
+        std::process::Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi016_provider.py"
+            ))
+            .arg(SPI016_INSPECT)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    std::io::BufReader::new(provider.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    let pi = simple_pi_ide::pi_probe::discover_pi().expect("actual Pi installed on PATH");
+    let version = std::process::Command::new(&pi)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let bin = fixture.root().join("actual-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::os::unix::fs::symlink(&pi, bin.join("pi")).unwrap();
+    let launch = isolated_pi_environment(
+        &fixture,
+        std::env::join_paths([
+            bin,
+            "/opt/homebrew/bin".into(),
+            "/usr/bin".into(),
+            "/bin".into(),
+        ])
+        .unwrap(),
+    );
+    std::fs::write(fixture.root().join("pi-agent/settings.json"), r#"{"defaultProvider":"spi016-local","defaultModel":"fixture-filesystem","defaultProjectTrust":"ask"}"#).unwrap();
+    std::fs::write(fixture.root().join("pi-agent/auth.json"), "{}").unwrap();
+    std::fs::write(fixture.root().join("pi-agent/models.json"), serde_json::json!({"providers":{
+        "spi016-local": {"baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions",
+        "apiKey":"fixture-not-a-secret","models":[{"id":"fixture-filesystem","reasoning":false,
+        "input":["text"],"contextWindow":32768,"maxTokens":2048,
+        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}
+    }}).to_string()).unwrap();
+    worktree_chat_scenario(cx, &fixture, launch, &head).await;
+    assert!(!fixture.root().join("pi-agent/trust.json").exists());
+    assert!(!fixture.root().join("pi-agent/sessions").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("pi-agent/auth.json")).unwrap(),
+        "{}"
+    );
+    eprintln!(
+        "SPI016 actual Pi {} at {}; real bash tool executed fixture inspection/writes; model provider controlled loopback only; disposable config/no personal credentials",
+        String::from_utf8_lossy(&version.stdout).trim(),
+        pi.display()
+    );
+}
+
+#[gpui::test]
+async fn spi016_context_metadata_and_edits_survive_relaunch_without_reusing_an_old_chat(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let head = dirty_git_fixture(&fixture);
+    let state = fixture.root().join("state");
+    let window = cx
+        .update(|cx| app::open_main_window_with_state_dir(&state, cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let old = effective_path(cx, &window);
+    std::fs::write(old.join("committed.txt"), "preserve on relaunch").unwrap();
+    let record_path = old.parent().unwrap().join("context.json");
+    let record = std::fs::read(&record_path).unwrap();
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    let reopened = cx
+        .update(|cx| app::open_main_window_with_state_dir(&state, cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *reopened);
+    assert!(texts.iter().any(|text| text == "No chat selected"));
+    assert!(vctx.debug_bounds("chat-composer").is_none());
+    click_sidebar_item(cx, &mut vctx, "project-entry-0");
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let new = effective_path(cx, &reopened);
+    assert_ne!(
+        old, new,
+        "relaunch resets runtime IDs, not the durable namespace"
+    );
+    assert_eq!(std::fs::read(&record_path).unwrap(), record);
+    assert_eq!(
+        std::fs::read_to_string(old.join("committed.txt")).unwrap(),
+        "preserve on relaunch"
+    );
+    assert_eq!(
+        std::fs::read_to_string(new.join("committed.txt")).unwrap(),
+        "committed content"
+    );
+    let record: serde_json::Value = serde_json::from_slice(&record).unwrap();
+    assert_eq!(record["commit"], head);
+    reopened
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
 }
