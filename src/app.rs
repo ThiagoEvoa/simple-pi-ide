@@ -307,6 +307,13 @@ struct Chat {
     connection_lost: bool,
     // None while New Chat prepares the context. Errors block Send, never fall back.
     working_context: Option<Result<WorkingContext, String>>,
+    pending_send: Option<PendingSend>,
+}
+
+// A warning owns the original click's snapshot, not any edits made afterward.
+struct PendingSend {
+    cwd: PathBuf,
+    prompt: String,
 }
 
 struct ChatMessage {
@@ -438,6 +445,7 @@ impl RootView {
             run_error: None,
             connection_lost: false,
             working_context: None,
+            pending_send: None,
         });
         self.prepare_working_context(path.clone(), id, cx);
         self.last_selected_chat.insert(path.clone(), id);
@@ -729,6 +737,26 @@ impl RootView {
     /// One click captures one prompt. Readiness failures don't consume it;
     /// later edits never get submitted implicitly. RPC I/O stays off the UI.
     fn send(&mut self, cx: &mut Context<Self>) {
+        self.submit_send(None, cx);
+    }
+
+    fn resolve_shared_run(&mut self, proceed: bool, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let pending = self
+            .chats
+            .get_mut(path)
+            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+            .and_then(|chat| chat.pending_send.take());
+        if proceed && let Some(pending) = pending {
+            self.submit_send(Some(pending), cx);
+        }
+        // Cancel only dismisses: no readiness, child, prompt, or draft change.
+        cx.notify();
+    }
+
+    fn submit_send(&mut self, approved: Option<PendingSend>, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
         };
@@ -742,10 +770,13 @@ impl RootView {
         else {
             return;
         };
-        if chat.message.trim().is_empty()
-            || chat.checking_pi
+        if approved.as_ref().map_or_else(
+            || chat.message.trim().is_empty(),
+            |pending| pending.prompt.trim().is_empty(),
+        ) || chat.checking_pi
             || chat.running_pi
             || chat.connection_lost
+            || chat.pending_send.is_some()
         {
             return;
         }
@@ -757,22 +788,66 @@ impl RootView {
             cx.notify();
             return;
         }
-        let cwd = context.path.clone();
-        let prompt = chat.message.clone();
-        let existing = chat.session.take();
+        let allow_concurrent = approved.is_some();
+        let PendingSend { cwd, prompt } = approved.unwrap_or_else(|| PendingSend {
+            cwd: context.path.clone(),
+            prompt: chat.message.clone(),
+        });
         chat.checking_pi = true;
         chat.readiness = None;
         chat.run_error = None;
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
-        let check = cx.background_spawn(async move {
-            match existing {
-                Some(session) => Ok(session),
-                None => launch.start(&cwd, &checks),
-            }
-        });
+        let claim_cwd = cwd.clone();
+        let claim =
+            cx.background_spawn(async move { checks.claim_run(&claim_cwd, allow_concurrent) });
         cx.spawn(async move |this, cx| {
-            let ready = check.await;
+            // Reservation precedes both child startup and retained-session I/O.
+            // Keep it through failures/reaping as well as a normal settled turn.
+            let active_run = match claim.await {
+                Ok(Some(run)) => run,
+                result => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(chat) = this
+                            .chats
+                            .get_mut(&path)
+                            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                        {
+                            chat.checking_pi = false;
+                            match result {
+                                Ok(None) => chat.pending_send = Some(PendingSend { cwd, prompt }),
+                                Err(error) => chat.readiness = Some(error),
+                                Ok(Some(_)) => unreachable!(),
+                            }
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            let existing = this
+                .update(cx, |this, _| {
+                    if this.pi_checks.is_closed() {
+                        return None;
+                    }
+                    this.chats
+                        .get_mut(&path)
+                        .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                        .map(|chat| chat.session.take())
+                })
+                .ok()
+                .flatten();
+            let Some(existing) = existing else {
+                return;
+            };
+            let check = cx.background_spawn(async move {
+                let ready = match existing {
+                    Some(session) => Ok(session),
+                    None => launch.start(&active_run),
+                };
+                (ready, active_run)
+            });
+            let (ready, active_run) = check.await;
             let mut session = match ready {
                 Ok(session) => session,
                 Err(error) => {
@@ -835,8 +910,11 @@ impl RootView {
             }
             let submitted = prompt.clone();
             let run = cx.background_spawn(async move {
-                let result = session.run(&submitted);
+                let result = session.run(&submitted, &active_run);
                 let session = result.usable.then_some(session);
+                // An unusable child has been dropped/reaped before releasing
+                // its path. Settled usable children stay idle between turns.
+                drop(active_run);
                 (session, result)
             });
             let (session, result) = run.await;
@@ -936,12 +1014,17 @@ impl RootView {
             let context_failed = matches!(chat.working_context, Some(Err(_)));
             let checking_pi = chat.checking_pi;
             let busy = checking_pi || chat.running_pi;
+            let warning = chat
+                .pending_send
+                .as_ref()
+                .map(|pending| pending.cwd.display().to_string());
             let has_messages = !chat.messages.is_empty();
             let run_error = chat.run_error;
             let readiness = chat.readiness;
             let message = chat.message.clone();
             let can_send = !message.trim().is_empty()
                 && !busy
+                && warning.is_none()
                 && !chat.connection_lost
                 && project.is_available()
                 && context_ready;
@@ -1160,6 +1243,29 @@ impl RootView {
                             }),
                         ),
                 )
+                .when_some(warning, |view, cwd| view.child(
+                    div().id("shared-run-warning").role(gpui::Role::Alert)
+                        .debug_selector(|| "shared-run-warning".to_string())
+                        .flex_none().w_full().flex().flex_col().gap_2().p_2()
+                        .bg(rgb(0x383126)).text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .child(text!(format!("Another IDE run is active in this working folder: {cwd}. Concurrent runs can change the same files. Continue with the captured message, or Cancel without sending.")))
+                        .child(div().flex().gap_3().children([(false, "Cancel"), (true, "Continue")].map(|(proceed, label)| {
+                            div().id(if proceed { "shared-run-continue" } else { "shared-run-cancel" })
+                                .role(gpui::Role::Button).aria_label(label)
+                                .aria_description(if proceed { "Allow this message to run concurrently in the same working folder" } else { "Do not start Pi or send this message; keep the draft" })
+                                .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                .child(text!(label))
+                                .debug_selector(move || if proceed { "shared-run-continue".to_string() } else { "shared-run-cancel".to_string() })
+                                .on_click(cx.listener(move |this, _, _, cx| this.resolve_shared_run(proceed, cx)))
+                                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                        this.resolve_shared_run(proceed, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                        })))
+                ))
                 .child(
                     div().w_full().flex().gap_3().items_center()
                         .child(div().id("send-message").role(gpui::Role::Button)
