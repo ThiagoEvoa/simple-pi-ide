@@ -2913,6 +2913,10 @@ fn dirty_git_fixture(fixture: &DisposableFixture) -> String {
 const SPI016_INSPECT: &str = include_str!("support/spi016_inspect.py");
 
 fn install_worktree_pi(fixture: &DisposableFixture) {
+    install_inspecting_pi(fixture, SPI016_INSPECT);
+}
+
+fn install_inspecting_pi(fixture: &DisposableFixture, inspection: &str) {
     use std::os::unix::fs::PermissionsExt;
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
@@ -2943,7 +2947,7 @@ for line in sys.stdin:
         sys.exit(4)
     emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
 "#,
-        inspect = SPI016_INSPECT
+        inspect = inspection
     );
     std::fs::write(bin.join("pi"), script).unwrap();
     std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3358,4 +3362,424 @@ async fn spi016_context_metadata_and_edits_survive_relaunch_without_reusing_an_o
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
     cx.run_until_parked();
+}
+
+// SPI-017: picker/New Chat/Send must map a nested project, not the repo root.
+const SPI017_RELATIVE: &str = "packages/selected project";
+const SPI017_INSPECT: &str = r#"
+import json, os, subprocess
+from pathlib import Path
+print('SPI016 snapshot: ' + json.dumps({
+    'cwd': os.getcwd(),
+    'head': subprocess.check_output(['/usr/bin/git', 'rev-parse', 'HEAD'], text=True).strip(),
+    'chosen.txt': Path('chosen.txt').read_text(),
+    'dirty-only': Path('dirty-only.txt').exists()
+}, sort_keys=True))
+"#;
+
+fn nested_git_fixture(fixture: &DisposableFixture) -> (std::path::PathBuf, String) {
+    fixture_git(fixture, &["init", "-b", "fixture"]);
+    fixture_git(fixture, &["config", "user.name", "Disposable SPI017"]);
+    fixture_git(
+        fixture,
+        &["config", "user.email", "fixture@example.invalid"],
+    );
+    let nested = fixture.project_dir().join(SPI017_RELATIVE);
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("chosen.txt"), "nested committed SPI017 content").unwrap();
+    // A wrong cwd cannot accidentally produce the expected relative read.
+    std::fs::write(fixture.project_dir().join("chosen.txt"), "WRONG ROOT").unwrap();
+    fixture_git(fixture, &["add", "."]);
+    fixture_git(
+        fixture,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Nested baseline",
+        ],
+    );
+    let head = fixture_git(fixture, &["rev-parse", "HEAD"]);
+    std::fs::write(nested.join("chosen.txt"), "DIRTY SOURCE").unwrap();
+    std::fs::write(nested.join("dirty-only.txt"), "SOURCE ONLY").unwrap();
+    (nested, head)
+}
+
+async fn open_nested_composer(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+    project: &std::path::Path,
+    launch: app_pi::PiLaunch,
+) -> (gpui::WindowHandle<app::RootView>, VisualTestContext) {
+    let window = cx
+        .update(|cx| app::open_main_window_with_pi(&fixture.root().join("state"), launch, cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![project.to_path_buf()]));
+    settle_for_a11y(cx, &mut vctx);
+    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Keep this retry draft");
+    settle_for_a11y(cx, &mut vctx);
+    (window, vctx)
+}
+
+async fn nested_chat_scenario(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+    project: &std::path::Path,
+    head: &str,
+    launch: app_pi::PiLaunch,
+) {
+    let status = fixture_git(fixture, &["status", "--porcelain", "--ignored"]);
+    let index = std::fs::read(fixture.project_dir().join(".git/index")).unwrap();
+    let (window, mut vctx) = open_nested_composer(cx, fixture, project, launch).await;
+    let cwd = effective_path(cx, &window);
+    assert!(
+        cwd.ends_with(SPI017_RELATIVE),
+        "nested effective cwd: {cwd:?}"
+    );
+    assert!(
+        cwd.starts_with(
+            fixture
+                .root()
+                .canonicalize()
+                .unwrap()
+                .join("state/worktrees")
+        )
+    );
+    assert_ne!(cwd, project.canonicalize().unwrap());
+    let snapshot = send_worktree_prompt(
+        cx,
+        &window,
+        &mut vctx,
+        "Inspect chosen.txt relative to this project and report cwd",
+    );
+    assert_eq!(snapshot["cwd"], cwd.display().to_string());
+    assert_eq!(snapshot["head"], head);
+    assert_eq!(snapshot["chosen.txt"], "nested committed SPI017 content");
+    assert_eq!(snapshot["dirty-only"], false);
+    // Same chat and later Send must keep the same nested context, including edits.
+    std::fs::write(cwd.join("chosen.txt"), "retained nested chat edit").unwrap();
+    let second = send_worktree_prompt(
+        cx,
+        &window,
+        &mut vctx,
+        "Inspect chosen.txt again relative to this project",
+    );
+    assert_eq!(second["cwd"], snapshot["cwd"]);
+    assert_eq!(second["chosen.txt"], "retained nested chat edit");
+    let worktree = cwd.parent().unwrap().parent().unwrap();
+    let record: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(worktree.parent().unwrap().join("context.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        record["project_path"],
+        project.canonicalize().unwrap().display().to_string()
+    );
+    assert_eq!(record["effective_path"], cwd.display().to_string());
+    assert_eq!(record["commit"], head);
+    assert_eq!(
+        fixture_git(fixture, &["status", "--porcelain", "--ignored"]),
+        status
+    );
+    assert_eq!(
+        std::fs::read(fixture.project_dir().join(".git/index")).unwrap(),
+        index
+    );
+    assert_eq!(
+        std::fs::read_to_string(project.join("chosen.txt")).unwrap(),
+        "DIRTY SOURCE"
+    );
+    eprintln!(
+        "SPI017 nested cwd/relative read: {snapshot}; reused: {second}; durable project association: {record}; source/index unchanged"
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi017_nested_project_reads_committed_relative_file_and_reuses_cwd(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let (nested, head) = nested_git_fixture(&fixture);
+    install_inspecting_pi(&fixture, SPI017_INSPECT);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    nested_chat_scenario(cx, &fixture, &nested, &head, launch).await;
+}
+
+async fn assert_nested_setup_failure(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+    nested: &std::path::Path,
+    launch: app_pi::PiLaunch,
+) {
+    let status = fixture_git(fixture, &["status", "--porcelain", "--ignored"]);
+    let index = std::fs::read(fixture.project_dir().join(".git/index")).unwrap();
+    let (window, mut vctx) = open_nested_composer(cx, fixture, nested, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Could not prepare or save this chat's Git worktree.")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Effective working path: Not ready")
+    );
+    assert!(!texts.iter().any(
+        |text| text == "Shared · isolation unavailable" || text.starts_with("SPI016 snapshot:")
+    ));
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+    assert!(vctx.debug_bounds("pi-readiness").is_none());
+    // The executable boundary leaves a durable process-start receipt if run.
+    assert!(
+        !fixture.root().join("pi-started").exists(),
+        "Pi must not launch after setup failure"
+    );
+    assert_eq!(
+        fixture_git(fixture, &["status", "--porcelain", "--ignored"]),
+        status
+    );
+    assert_eq!(
+        std::fs::read(fixture.project_dir().join(".git/index")).unwrap(),
+        index
+    );
+    assert_eq!(
+        std::fs::read_to_string(nested.join("chosen.txt")).unwrap(),
+        "DIRTY SOURCE"
+    );
+    eprintln!(
+        "SPI017 rejected nested setup at {}; draft retained; effective cwd Not ready; no Pi process-start receipt; source/index unchanged",
+        nested.display()
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn nested_failure_launch(fixture: &DisposableFixture) -> app_pi::PiLaunch {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("pi"), format!("#!/usr/bin/python3\nfrom pathlib import Path\nPath({:?}).write_text('unexpected Pi process')\n", fixture.root().join("pi-started"))).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    isolated_pi_environment(fixture, bin.into_os_string())
+}
+
+#[gpui::test]
+async fn spi017_missing_file_or_escaping_symlink_at_commit_blocks_pi_and_retains_draft(
+    cx: &mut TestAppContext,
+) {
+    for variant in ["dirty-only", "file", "symlink", "ancestor-symlink"] {
+        let fixture = DisposableFixture::create();
+        let (nested, _) = nested_git_fixture(&fixture);
+        fixture_git(&fixture, &["rm", "-rf", SPI017_RELATIVE]);
+        // git rm preserves the untracked dirty-only file; remove it only in
+        // this disposable fixture to construct each committed-path variant.
+        std::fs::remove_dir_all(&nested).unwrap();
+        let outside = fixture.root().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("chosen.txt"), "OUTSIDE SENTINEL").unwrap();
+        match variant {
+            "file" => std::fs::write(&nested, "committed file, not folder").unwrap(),
+            "symlink" => std::os::unix::fs::symlink(&outside, &nested).unwrap(),
+            "ancestor-symlink" => {
+                std::fs::remove_dir(nested.parent().unwrap()).unwrap();
+                std::os::unix::fs::symlink(&outside, nested.parent().unwrap()).unwrap();
+            }
+            _ => {}
+        }
+        fixture_git(&fixture, &["add", "-A"]);
+        fixture_git(
+            &fixture,
+            &[
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "Nested path absent or unsafe at commit",
+            ],
+        );
+        match variant {
+            "file" | "symlink" => std::fs::remove_file(&nested).unwrap(),
+            "ancestor-symlink" => std::fs::remove_file(nested.parent().unwrap()).unwrap(),
+            _ => {}
+        }
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("chosen.txt"), "DIRTY SOURCE").unwrap();
+        assert_nested_setup_failure(cx, &fixture, &nested, nested_failure_launch(&fixture)).await;
+        assert_eq!(
+            std::fs::read_to_string(outside.join("chosen.txt")).unwrap(),
+            "OUTSIDE SENTINEL"
+        );
+        eprintln!("SPI017 setup rejection variant: {variant}");
+    }
+}
+
+#[gpui::test]
+#[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
+async fn spi017_actual_pi_uses_nested_cwd_and_dirty_only_folder_never_launches(
+    cx: &mut TestAppContext,
+) {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    struct Provider(std::process::Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = DisposableFixture::create();
+    let (nested, head) = nested_git_fixture(&fixture);
+    let mut provider = Provider(
+        std::process::Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi016_provider.py"
+            ))
+            .arg(SPI017_INSPECT)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    std::io::BufReader::new(provider.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    let pi = simple_pi_ide::pi_probe::discover_pi().expect("actual Pi installed on PATH");
+    let version = std::process::Command::new(&pi)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let bin = fixture.root().join("actual-bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    // Launch audit only: exec the actual Pi with unchanged argv/environment.
+    // The receipt proves both the positive process cwd and no negative launch.
+    let receipt = fixture.root().join("pi-started");
+    std::fs::write(
+        bin.join("pi"),
+        format!(
+            r#"#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+Path({receipt:?}).write_text(json.dumps({{'cwd': os.getcwd(), 'pid': os.getpid()}}))
+os.execv({pi:?}, [{pi:?}] + sys.argv[1:])
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = isolated_pi_environment(
+        &fixture,
+        std::env::join_paths([
+            bin,
+            "/opt/homebrew/bin".into(),
+            "/usr/bin".into(),
+            "/bin".into(),
+        ])
+        .unwrap(),
+    );
+    std::fs::write(fixture.root().join("pi-agent/settings.json"), r#"{"defaultProvider":"spi016-local","defaultModel":"fixture-filesystem","defaultProjectTrust":"ask"}"#).unwrap();
+    std::fs::write(fixture.root().join("pi-agent/auth.json"), "{}").unwrap();
+    std::fs::write(fixture.root().join("pi-agent/models.json"), serde_json::json!({"providers":{
+        "spi016-local": {"baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions",
+        "apiKey":"fixture-not-a-secret","models":[{"id":"fixture-filesystem","reasoning":false,
+        "input":["text"],"contextWindow":32768,"maxTokens":2048,
+        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}
+    }}).to_string()).unwrap();
+    nested_chat_scenario(cx, &fixture, &nested, &head, launch.clone()).await;
+    let started: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+    assert!(std::path::Path::new(started["cwd"].as_str().unwrap()).ends_with(SPI017_RELATIVE));
+    let pid = started["pid"].as_i64().unwrap() as libc::pid_t;
+    // Only query this fixture-owned PID; do not touch unrelated user processes.
+    assert_eq!(
+        unsafe { libc::kill(pid, 0) },
+        -1,
+        "closed window must reap actual Pi"
+    );
+    std::fs::remove_file(&receipt).unwrap();
+    let dirty_only = fixture
+        .project_dir()
+        .join("dirty source only/nested project");
+    std::fs::create_dir_all(&dirty_only).unwrap();
+    std::fs::write(dirty_only.join("chosen.txt"), "DIRTY SOURCE").unwrap();
+    assert_nested_setup_failure(cx, &fixture, &dirty_only, launch).await;
+    assert!(!fixture.root().join("pi-agent/trust.json").exists());
+    assert!(!fixture.root().join("pi-agent/sessions").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("pi-agent/auth.json")).unwrap(),
+        "{}"
+    );
+    eprintln!(
+        "SPI017 actual Pi {} at {}; real bash tool inspected chosen.txt relative to nested cwd; launch receipt={started}; dirty-only project rejected with no Pi launch; disposable config/no personal credentials; loopback model, not remote authentication/model quality",
+        String::from_utf8_lossy(&version.stdout).trim(),
+        pi.display()
+    );
+}
+
+#[gpui::test]
+async fn spi017_linked_checkout_nested_project_preserves_context(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (_, head) = nested_git_fixture(&fixture);
+    let linked = fixture.root().join("linked checkout");
+    fixture_git(
+        &fixture,
+        &[
+            "-c",
+            "core.hooksPath=/dev/null",
+            "worktree",
+            "add",
+            "--detach",
+            linked.to_str().unwrap(),
+            &head,
+        ],
+    );
+    let nested = linked.join(SPI017_RELATIVE);
+    std::fs::write(nested.join("chosen.txt"), "DIRTY SOURCE").unwrap();
+    install_inspecting_pi(&fixture, SPI017_INSPECT);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    nested_chat_scenario(cx, &fixture, &nested, &head, launch).await;
+}
+
+#[gpui::test]
+async fn spi017_storage_cannot_escape_into_source_repository_outside_selected_subfolder(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let (nested, _) = nested_git_fixture(&fixture);
+    let forbidden = fixture.project_dir().join("source sibling storage");
+    std::fs::create_dir_all(&forbidden).unwrap();
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::os::unix::fs::symlink(&forbidden, state.join("worktrees")).unwrap();
+    assert_nested_setup_failure(cx, &fixture, &nested, nested_failure_launch(&fixture)).await;
+    assert_eq!(
+        std::fs::read_dir(forbidden).unwrap().count(),
+        0,
+        "no allocation anywhere in source checkout"
+    );
 }

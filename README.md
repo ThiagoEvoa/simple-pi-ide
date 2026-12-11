@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders (SPI-015, SPI-016)
+## Per-chat working folders (SPI-015–SPI-017)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -23,11 +23,14 @@ New Chat prepares its working context before enabling Send; the first Send
 validates Pi configuration, then submits the captured prompt. The workspace
 shows the working state, effective path, and user/assistant messages in order.
 
-For an eligible **Git repository root** (including a linked worktree root),
-New Chat resolves its checked-out `HEAD` to a commit and creates a separate,
-detached Git worktree from that exact commit. Each chat displays **Isolated**
-and its own effective working path. Staged/unstaged changes and staged-only,
-untracked, or ignored files are **not copied**. A later Send reuses the same
+For an eligible **Git project** (a repository root or nested folder, including
+inside a linked worktree), New Chat resolves its checked-out `HEAD` to a commit
+and creates a separate, detached Git worktree from that exact commit. A nested
+project keeps its canonical repository-relative directory: selecting
+`repo/packages/my-app` starts Pi at `<chat-worktree>/packages/my-app`, not at
+the checkout root. Each chat displays **Isolated** and its own effective
+working path. Staged/unstaged changes and staged-only, untracked, or ignored
+files are **not copied**. A later Send reuses the same
 worktree and Pi conversation, even if the original repository's HEAD changes.
 This is independent working-copy isolation, not a filesystem security sandbox;
 Git history/configuration remain shared. Automatic checkout hooks, fsmonitor,
@@ -42,12 +45,14 @@ is not implemented by this card; relaunch still selects nothing, and New Chat
 allocates a fresh context rather than reusing an old chat's directory.
 
 Ordinary non-Git folders retain **Shared · isolation unavailable** and run in
-the selected folder. Repository-subfolder mapping (SPI-017) and differentiated
-unavailable-isolation states (SPI-018) remain later cards. A repository with
-Git metadata but no valid commit, a failed checkout, or failed context-state
-write blocks Send with guidance and retains the draft; it never silently runs
-in the original folder or app cwd. Git work runs off the UI thread, bounded to
-60 seconds per command. Partial worktrees are preserved on failure.
+the selected folder. Differentiated unavailable-isolation states (SPI-018)
+remain a later card. If the nested directory is absent from the creation
+commit (for example, an untracked/dirty-only folder), is a file, or traverses
+a symlink in the new checkout, setup fails before Pi launches. It never falls
+back to the repository root, source folder, or app cwd. Git metadata without
+a valid commit, a failed checkout, or failed context-state write likewise
+blocks Send with guidance and retains the draft. Git work runs off the UI
+thread, bounded to 60 seconds per command. Partial worktrees are preserved on failure.
 
 The app discovers `pi` on its inherited `PATH` and starts
 `pi --mode rpc --no-session` in the chat's effective working directory, never in
@@ -82,9 +87,11 @@ cargo clippy --locked --workspace --all-targets
 cargo test --locked --workspace
 cargo test --locked --test behavior
 cargo test --locked --test behavior spi016 -- --nocapture
+cargo test --locked --test behavior spi017 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
+cargo test --locked --test behavior spi017_actual_pi_uses_nested_cwd_and_dirty_only_folder_never_launches -- --ignored --nocapture
 cargo test --locked --test behavior spi014_actual_pi_without_credentials_respects_trust_and_retains_draft -- --ignored --nocapture
 # Actual macOS UI + Send click; requires GUI and terminal Accessibility permission:
 cargo build --locked --bin simple-pi-ide
@@ -126,6 +133,20 @@ replace only the executable boundary. The opt-in SPI-016 check and native script
 use **actual Pi's bash tool** with a controlled loopback model endpoint; only Pi
 executes the inspection/writes, and the endpoint reports only Pi's tool result.
 This verifies actual Pi/RPC/tool/cwd behavior, not remote model/auth quality.
+
+SPI-017 drives the same production picker/New Chat/composer/Send actions with a
+tracked nested folder (including spaces and a linked-checkout variant). The
+relative file has different source/root/committed contents, so the returned
+cwd and file bytes establish the nested worktree context. A second Send reuses
+that cwd and its chat edits; persisted metadata keeps the selected nested
+project association. Dirty-only, file, and leaf/ancestor symlink variants block
+setup, preserve the draft/source/index, and leave no Pi process-start receipt.
+The opt-in actual-Pi check verifies the positive relative read through Pi's bash
+tool, then repeats the dirty-only rejection with the same actual-Pi launcher.
+Its disposable launcher records cwd/PID before execing Pi unchanged; the
+positive child is reaped on close, and the negative case never starts one.
+These are GPUI-backend action-path checks on macOS, not a native-window or
+VoiceOver walkthrough. No later-card behavior is implemented.
 
 **Known native baseline limitation on macOS 27.2.1 / GPUI 0.3:** repeated native
 close checks can abort in AppKit with `NSRangeException` in

@@ -1,6 +1,6 @@
 //! Per-chat working contexts. Git worktrees and their metadata outlive windows:
 //! neither Drop nor Remove Project may erase a user's chat edits.
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -13,29 +13,41 @@ pub(crate) struct WorkingContext {
 }
 
 impl WorkingContext {
-    /// Called once by New Chat, off the UI thread, never by Send. Only root
-    /// repositories are handled here; subfolder mapping belongs to SPI-017.
+    /// Called once by New Chat, off the UI thread, never by Send. A nested
+    /// project keeps its repository-relative directory in the new worktree.
     pub fn create(project: &Path, state_dir: &Path) -> Result<Self, &'static str> {
         if !project.is_absolute() || !project.is_dir() {
             return Err(
                 "Working folder unavailable. Open New Chat in an existing project folder. Your draft is unchanged.",
             );
         }
-        match std::fs::symlink_metadata(project.join(".git")) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(Self {
-                    path: project.to_path_buf(),
-                    isolated: false,
-                });
+        let project = project.canonicalize().map_err(|_| {
+            "Working folder unavailable. Open New Chat in an existing project folder. Your draft is unchanged."
+        })?;
+        // Discover the enclosing checkout, including linked worktrees (.git
+        // file). A missing .git in the selected subfolder is not Shared.
+        let mut repository = None;
+        for ancestor in project.ancestors() {
+            match std::fs::symlink_metadata(ancestor.join(".git")) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => {
+                    return Err(
+                        "Could not inspect this project's Git metadata. Open New Chat after checking folder permissions. No prompt was sent.",
+                    );
+                }
+                Ok(_) => {
+                    repository = Some(ancestor);
+                    break;
+                }
             }
-            Err(_) => {
-                return Err(
-                    "Could not inspect this project's Git metadata. Open New Chat after checking folder permissions. No prompt was sent.",
-                );
-            }
-            Ok(_) => {}
         }
-        Self::isolate(project, state_dir).map_err(|error| {
+        let Some(repository) = repository else {
+            return Ok(Self {
+                path: project,
+                isolated: false,
+            });
+        };
+        Self::isolate(&project, repository, state_dir).map_err(|error| {
             eprintln!("simple-pi-ide: chat isolation failed for {project:?}: {error}");
             // Never render subprocess stderr (paths/config/filter errors can
             // contain private data), nor silently run in the source/app cwd.
@@ -43,23 +55,41 @@ impl WorkingContext {
         })
     }
 
-    fn isolate(project: &Path, state_dir: &Path) -> Result<Self, String> {
+    fn isolate(project: &Path, repository: &Path, state_dir: &Path) -> Result<Self, String> {
+        let root = git(project, &["rev-parse", "--show-toplevel"])?;
+        let root = Path::new(
+            root.strip_suffix('\n')
+                .ok_or("Git root output is incomplete")?,
+        )
+        .canonicalize()
+        .map_err(|e| e.to_string())?;
+        if root != repository {
+            return Err("Git root does not match the discovered checkout".into());
+        }
+        let relative = project.strip_prefix(&root).map_err(|e| e.to_string())?;
+        // strip_prefix is component-aware. Explicitly forbid absolute paths,
+        // parent traversal and other non-normal components before joining.
+        if relative
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        {
+            return Err("Project directory is not safely relative to its Git root".into());
+        }
         // Resolve once to an immutable commit before any checkout. No index,
         // stash, file copy, branch switch, or source worktree mutation occurs.
-        let commit = git(project, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let commit = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
         let commit = commit.trim();
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("Git returned an invalid commit ID".into());
         }
-        let project = project.canonicalize().map_err(|e| e.to_string())?;
         let state_dir = state_dir.canonicalize().map_err(|e| e.to_string())?;
-        if state_dir.starts_with(&project) {
+        if state_dir.starts_with(&root) {
             return Err("Worktree storage must be outside the original working copy".into());
         }
         let storage = state_dir.join("worktrees");
         std::fs::create_dir_all(&storage).map_err(|e| e.to_string())?;
         let storage = storage.canonicalize().map_err(|e| e.to_string())?;
-        if storage.starts_with(&project) {
+        if storage.starts_with(&root) {
             return Err("Worktree storage must be outside the original working copy".into());
         }
         // Atomic directory allocation, not an exists-then-create race. Each
@@ -83,9 +113,28 @@ impl WorkingContext {
         let path = allocation.join("worktree");
         let path_str = path.to_str().ok_or("Worktree path is not UTF-8")?;
         git(
-            &project,
+            &root,
             &["worktree", "add", "--quiet", "--detach", path_str, commit],
         )?;
+        // Check every directory before descending so no committed symlink can
+        // route Pi into another directory (even one that happens to exist).
+        // Missing/dirty-only directories and files are setup failures, never
+        // grounds for falling back to the checkout root or the source folder.
+        let worktree = path.canonicalize().map_err(|e| e.to_string())?;
+        let mut path = worktree.clone();
+        for component in relative.components() {
+            path.push(component.as_os_str());
+            let metadata = std::fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            if !metadata.is_dir() || metadata.file_type().is_symlink() {
+                return Err(
+                    "Project directory is absent or symlinked in the committed worktree".into(),
+                );
+            }
+        }
+        let path = path.canonicalize().map_err(|e| e.to_string())?;
+        if !path.starts_with(&worktree) {
+            return Err("Project directory escapes the committed worktree".into());
+        }
         let record = serde_json::json!({
             "project_path": project,
             "effective_path": path,
