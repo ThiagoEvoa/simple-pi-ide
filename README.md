@@ -49,7 +49,13 @@ repositories** (a symbolic HEAD whose branch has no first commit) use
 **Shared · isolation unavailable**, explain why isolation is unavailable, and
 run directly in the canonical selected folder. This choice stays attached to
 the chat; open a new chat after installing Git or creating a first commit if
-you want isolation.
+you want isolation. Git lookup uses the window's child environment. Relative
+and empty `PATH` entries are anchored to the canonical selected project for
+all Git setup commands, including commands run at an enclosing repository
+root. An unset `PATH` retains native OS default lookup; it is not assumed to
+mean Git is missing. Only a failed launch with confirmed absent candidates
+on an explicit `PATH` selects the missing-Git Shared case; uncertain lookup
+or installed-but-unlaunchable tools block instead.
 
 Unexpected setup failures **block Send**, keep **Effective working path: Not
 ready**, and retain the editable draft. The original local Git diagnostic is
@@ -172,7 +178,11 @@ draft. Additional failures cover an unlaunchable/non-executable Git, a corrupt
 HEAD, and a Git shim emitting oversized worktree-error stderr (bounded without
 blocking or hiding the composer). The opt-in actual-Pi test repeats all three
 Shared cases through Pi's real bash tool/loopback model, then confirms the real
-Git failure never launches actual Pi. Its child PATH/HOME/config are disposable,
+Git failure never launches actual Pi. Relative/empty Git PATH regressions send
+in isolation (including nested projects whose Git cwd changes to the root);
+unset PATH still uses native Git lookup. The actual-Pi check also sends with
+project-relative Git PATH in an isolated worktree and blocks the real Git
+failure under that same PATH. Its child PATH/HOME/config are disposable,
 no credential variables are inherited, and fixture Pi children are reaped on
 close. These are macOS GPUI-backend action-path checks, not a native-window or
 VoiceOver walkthrough; no concurrency warning or later-card behavior is added.
