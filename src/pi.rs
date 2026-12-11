@@ -9,6 +9,7 @@ use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -229,9 +230,21 @@ impl PiSession {
     }
 
     fn read(&mut self, deadline: Instant) -> Result<Value, TurnError> {
+        self.read_inner(deadline, |_| Ok(()))
+    }
+
+    /// Reads one record while a run is active. Between polls, drains pending
+    /// stop requests so an `abort` reaches Pi promptly even while the agent is
+    /// silent (SPI-024).
+    fn read_inner(
+        &mut self,
+        deadline: Instant,
+        mut poll: impl FnMut(&mut Self) -> Result<(), TurnError>,
+    ) -> Result<Value, TurnError> {
         let mut buffer = [0; 8192];
         loop {
             self.check_deadline(deadline)?;
+            poll(self)?;
             if let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
                 if newline > MAX_RECORD {
                     return Err(TurnError::TranscriptLimit);
@@ -252,6 +265,25 @@ impl PiSession {
                 Err(_) => return Err(TurnError::Failed),
             }
         }
+    }
+
+    /// Writes one `abort` per pending stop request (SPI-024). Idempotent per
+    /// request: the attempt counter advances only after a successful write, so
+    /// a retry writes a fresh command instead of reusing a stale one.
+    fn drain_stop_request(
+        &mut self,
+        stop: &StopControl,
+        deadline: Instant,
+    ) -> Result<Option<String>, TurnError> {
+        if !stop.pending_request() {
+            return Ok(None);
+        }
+        let request = stop.requests();
+        let id = format!("ide-abort-{}", self.next_request);
+        self.next_request += 1;
+        self.write(json!({"id": id, "type": "abort"}), deadline)?;
+        stop.begin_attempt(request);
+        Ok(Some(id))
     }
 
     fn check(&mut self) -> Readiness {
@@ -319,6 +351,7 @@ impl PiSession {
         &mut self,
         prompt: &str,
         run: &PiRun,
+        stop: Option<&StopControl>,
         mut progress: impl FnMut(&[TranscriptEntry]),
     ) -> TurnResult {
         let mut result = TurnResult {
@@ -326,12 +359,13 @@ impl PiSession {
             error: None,
             accepted: false,
             usable: true,
+            stopped: false,
         };
         // Retained conversations must use the same guard as first launches.
         // Future resume/fork/clone callers cannot run without a cwd claim.
         let guarded = self.cwd == run.cwd && Arc::ptr_eq(&self.process.checks.0, &run.checks.0);
         if let Err(error) = if guarded {
-            self.run_inner(prompt, &mut result, &mut progress)
+            self.run_inner(prompt, &mut result, stop, &mut progress)
         } else {
             Err(TurnError::WorkingFolderChanged)
         } {
@@ -353,6 +387,7 @@ impl PiSession {
         &mut self,
         prompt: &str,
         result: &mut TurnResult,
+        stop: Option<&StopControl>,
         progress: &mut impl FnMut(&[TranscriptEntry]),
     ) -> Result<(), TurnError> {
         if !self.working_folder_is_current() {
@@ -367,8 +402,25 @@ impl PiSession {
         let mut active_message = None;
         let mut streaming = None;
         let mut tools = HashMap::new();
+        let mut abort_ids = Vec::new();
         loop {
-            let record = self.read(deadline)?;
+            let record = self.read_inner(deadline, |session| {
+                if let Some(stop) = stop {
+                    if let Some(id) = session.drain_stop_request(stop, deadline)? {
+                        abort_ids.push(id);
+                        progress(&result.messages);
+                    }
+                    if stop.expired() {
+                        // Poll even while Pi is silent. Both abort acceptance
+                        // and settlement must arrive within this window.
+                        // Failure leaves the run visible and retryable; a late
+                        // confirmation may still settle the current attempt.
+                        stop.fail();
+                        progress(&result.messages);
+                    }
+                }
+                Ok(())
+            })?;
             match record.get("type").and_then(Value::as_str) {
                 Some("response") if record.get("id").and_then(Value::as_str) == Some(&id) => {
                     if record.get("command").and_then(Value::as_str) != Some("prompt") {
@@ -383,6 +435,32 @@ impl PiSession {
                         == Some("handled")
                     {
                         return Ok(()); // no run or agent_settled for handled commands
+                    }
+                }
+                // Stop confirmation (SPI-024): the abort response is observed
+                // independently of prompt acceptance and never re-derives it.
+                // A rejected or malformed response fails the stop attempt; the
+                // run itself stays visible for retry.
+                Some("response")
+                    if record
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| abort_ids.iter().any(|issued| issued == id)) =>
+                {
+                    if let Some(stop) = stop {
+                        match (
+                            record.get("command").and_then(Value::as_str),
+                            record.get("success").and_then(Value::as_bool),
+                        ) {
+                            (Some("abort"), Some(true)) => stop.abort_accepted(),
+                            _ if record.get("id").and_then(Value::as_str)
+                                == abort_ids.last().map(String::as_str) =>
+                            {
+                                stop.fail();
+                                progress(&result.messages);
+                            }
+                            _ => {} // A prior failed response cannot fail a retry.
+                        }
                     }
                 }
                 // Pi's events have no prompt ID. Only consume text/settlement after
@@ -424,6 +502,14 @@ impl PiSession {
                 Some("agent_settled") => {
                     settled = true;
                     if record.get("aborted").and_then(Value::as_bool) == Some(true) {
+                        // A validated confirmed stop requires that this run wrote
+                        // an abort and Pi accepted it (SPI-024 C3.4). An aborted
+                        // settlement nobody requested is still a provider error.
+                        if stop.is_some_and(|stop| stop.accept_abort_settle()) {
+                            result.stopped = true;
+                            result.finish_incomplete_tools();
+                            return Ok(());
+                        }
                         return Err(TurnError::Provider);
                     }
                 }
@@ -602,6 +688,9 @@ pub(crate) struct TurnResult {
     pub error: Option<TurnError>,
     pub accepted: bool,
     pub usable: bool,
+    /// True when a requested stop was confirmed: an accepted `abort` response
+    /// plus a new `agent_settled` with `aborted: true` (SPI-024 C3.4).
+    pub stopped: bool,
 }
 
 impl TurnResult {
@@ -835,6 +924,104 @@ pub(crate) struct PiRun {
 impl Drop for PiRun {
     fn drop(&mut self) {
         self.checks.state().runs.remove(&self.id);
+    }
+}
+
+/// One active run's shared stop request (SPI-024). The UI raises the request
+/// counter (Stop/Esc); the run loop writes the `abort`, observes the
+/// validated confirmation — an accepted abort response plus a new
+/// `agent_settled` with `aborted: true` — and reports the outcome. A failed
+/// attempt (`success: false` or an expired confirmation window) leaves the
+/// run visible and retryable. Pipe failure ends the connection unconfirmed.
+#[derive(Clone, Default)]
+pub(crate) struct StopControl(Arc<StopShared>);
+
+#[derive(Default)]
+struct StopShared {
+    /// Stop/retry requests raised by the UI.
+    requests: AtomicU64,
+    /// The last request the run loop wrote an `abort` for.
+    attempts: AtomicU64,
+    /// Pi accepted an abort issued for this run (`success: true`). Retain
+    /// acceptance across retries so a late settlement still confirms it.
+    abort_ok: AtomicBool,
+    /// When the current attempt was written; bounds the confirmation wait.
+    awaiting_since: Mutex<Option<Instant>>,
+    failed: AtomicBool,
+}
+
+/// User-visible outcome of the current stop attempt.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StopOutcome {
+    /// Requested or in flight; no failure declared yet.
+    Waiting,
+    /// The last attempt could not be confirmed; the run stays visible and
+    /// Stop/Esc may retry.
+    Failed,
+}
+
+/// A confirmation that never arrives fails the attempt instead of holding
+/// Stopping for the full turn deadline; a late confirmation still confirms.
+const STOP_CONFIRM_WINDOW: Duration = Duration::from_secs(60);
+
+impl StopControl {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Request a stop (or retry); the run loop writes the next `abort`.
+    pub(crate) fn request(&self) {
+        self.0.failed.store(false, Ordering::SeqCst);
+        self.0.requests.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// The outcome the running chat renders while stopping.
+    pub(crate) fn outcome(&self) -> StopOutcome {
+        if self.0.failed.load(Ordering::SeqCst) {
+            StopOutcome::Failed
+        } else {
+            StopOutcome::Waiting
+        }
+    }
+
+    fn requests(&self) -> u64 {
+        self.0.requests.load(Ordering::SeqCst)
+    }
+
+    fn pending_request(&self) -> bool {
+        self.requests() > self.0.attempts.load(Ordering::SeqCst)
+    }
+
+    fn begin_attempt(&self, request: u64) {
+        self.0.attempts.store(request, Ordering::SeqCst);
+        self.0.failed.store(false, Ordering::SeqCst);
+        *self.0.awaiting_since.lock().unwrap() = Some(Instant::now());
+    }
+
+    fn abort_accepted(&self) {
+        self.0.abort_ok.store(true, Ordering::SeqCst);
+    }
+
+    fn fail(&self) {
+        self.0.failed.store(true, Ordering::SeqCst);
+    }
+
+    /// True when an aborted settlement can confirm this run's stop: an abort
+    /// was written and Pi accepted it.
+    fn accept_abort_settle(&self) -> bool {
+        self.0.attempts.load(Ordering::SeqCst) > 0 && self.0.abort_ok.load(Ordering::SeqCst)
+    }
+
+    /// True while an attempt has been written, nothing has been decided, and
+    /// the confirmation window has expired.
+    fn expired(&self) -> bool {
+        if self.0.failed.load(Ordering::SeqCst) {
+            return false;
+        }
+        let Some(since) = *self.0.awaiting_since.lock().unwrap() else {
+            return false;
+        };
+        since.elapsed() >= STOP_CONFIRM_WINDOW
     }
 }
 

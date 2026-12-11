@@ -4953,3 +4953,72 @@ async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with
         cx.run_until_parked();
     }
 }
+
+/// SPI-024: GPUI's deterministic executor drains blocking background I/O to
+/// completion, so pending cancellation is driven by native_spi024.py instead.
+/// These production Send tests cover normal completion and unsolicited/stale
+/// aborted events; neither may be falsely reported as a confirmed user stop.
+#[gpui::test]
+async fn spi024_only_requested_confirmed_aborts_report_a_stopped_run(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    for unsolicited_abort in [false, true] {
+        let fixture = DisposableFixture::create();
+        let bin = fixture.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = include_str!("support/spi024_rpc.py").replace(
+            "os.environ['SPI024_CONTROL_DIR']",
+            &format!("{:?}", fixture.root().to_str().unwrap()),
+        );
+        std::fs::write(bin.join("pi"), script).unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        for gate in ["chunk", "end", "settle"] {
+            std::fs::write(fixture.root().join(format!("A-t1-{gate}")), "").unwrap();
+        }
+        if unsolicited_abort {
+            std::fs::write(fixture.root().join("unsolicited-abort"), "").unwrap();
+        }
+        let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible
+                .iter()
+                .any(|t| t == "SPI024 sentinel A partial A output"),
+            "{visible:?}"
+        );
+        assert_eq!(
+            visible.iter().any(|t| t == "Pi response complete."),
+            !unsolicited_abort,
+            "{visible:?}"
+        );
+        assert_eq!(
+            visible
+                .iter()
+                .any(|t| t.starts_with("Pi could not complete the response.")),
+            unsolicited_abort,
+            "{visible:?}"
+        );
+        assert!(
+            !visible
+                .iter()
+                .any(|t| t.starts_with("Run stopped.") || t.starts_with("Stopping")),
+            "{visible:?}"
+        );
+        assert!(vctx.debug_bounds("stop-run").is_none());
+        // Escape on an idle/failed chat cannot manufacture a confirmed stop.
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            !read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.starts_with("Run stopped."))
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
