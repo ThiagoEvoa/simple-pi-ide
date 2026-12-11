@@ -398,6 +398,7 @@ impl PiSession {
         self.next_request += 1;
         self.write(json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
         let mut settled = false;
+        let mut aborted_settled = false;
         let mut last_message_failed = false;
         let mut active_message = None;
         let mut streaming = None;
@@ -500,17 +501,16 @@ impl PiSession {
                     streaming = None;
                 }
                 Some("agent_settled") => {
-                    settled = true;
                     if record.get("aborted").and_then(Value::as_bool) == Some(true) {
-                        // A validated confirmed stop requires that this run wrote
-                        // an abort and Pi accepted it (SPI-024 C3.4). An aborted
-                        // settlement nobody requested is still a provider error.
-                        if stop.is_some_and(|stop| stop.accept_abort_settle()) {
-                            result.stopped = true;
-                            result.finish_incomplete_tools();
-                            return Ok(());
+                        // Pi 1.9 normally settles before acknowledging abort.
+                        // Retain this new settlement independently of the
+                        // correlated response, but reject unsolicited aborts.
+                        if abort_ids.is_empty() {
+                            return Err(TurnError::Provider);
                         }
-                        return Err(TurnError::Provider);
+                        aborted_settled = true;
+                    } else {
+                        settled = true;
                     }
                 }
                 Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
@@ -518,6 +518,17 @@ impl PiSession {
                     progress(&result.messages);
                 }
                 _ => {} // agent_end does not settle the turn
+            }
+            if aborted_settled {
+                // Both records must belong to this run, in either order. Until
+                // then keep reading/polling so Stopping, timeout and retry stay
+                // active; normal completion must not unlock draft sending.
+                if stop.is_some_and(|stop| stop.accept_abort_settle()) {
+                    result.stopped = true;
+                    result.finish_incomplete_tools();
+                    return Ok(());
+                }
+                continue;
             }
             if settled && result.accepted {
                 if result.messages.iter().any(|entry| matches!(entry, TranscriptEntry::Tool(tool) if tool.status == ToolStatus::Running)) {

@@ -112,14 +112,23 @@ for line in sys.stdin:
         if (root / f'{owner}-silent-first').exists() and attempt == 1:
             (root / (prefix + '-silent.ready')).touch()
             continue
-        emit({'id': request['id'], 'type': 'response', 'command': kind,
-              'success': True, 'data': {}})
+        # Installed Pi 1.9 settles the agent before resolving abort. Retain
+        # the opposite order too, to exercise both halves of confirmation.
+        ack_first = (root / f'{owner}-ack-first').exists()
+        if ack_first:
+            emit({'id': request['id'], 'type': 'response', 'command': kind,
+                  'success': True, 'data': {}})
         cancelled.set()
         worker.join(timeout=2)
         assert not worker.is_alive(), 'aborted turn still producing output'
         gate(prefix + '-settle', abortable=False)
         emit({'type': 'agent_settled', 'aborted': True})
         active = False
+        if not ack_first:
+            if (root / f'{owner}-hold-ack').exists():
+                gate(prefix + '-ack', abortable=False)
+            emit({'id': request['id'], 'type': 'response', 'command': kind,
+                  'success': True, 'data': {}})
         # Never emit the common response tail twice for an abort.
         continue
     else:

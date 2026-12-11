@@ -3,13 +3,16 @@
 
 cargo build --locked --bin simple-pi-ide
 python3 tests/native_spi024.py --evidence-dir /tmp/spi024-native
+python3 tests/native_spi024.py --scenario ack-first --evidence-dir /tmp/spi024-ack-first
+python3 tests/native_spi024.py --scenario delayed-ack --evidence-dir /tmp/spi024-delayed-ack
+python3 tests/native_spi024.py --scenario ack-timeout --evidence-dir /tmp/spi024-ack-timeout
 python3 tests/native_spi024.py --scenario rejected --evidence-dir /tmp/spi024-rejected
 python3 tests/native_spi024.py --scenario silent --evidence-dir /tmp/spi024-silent
 python3 tests/native_spi024.py --scenario timeout --evidence-dir /tmp/spi024-timeout
 python3 tests/native_spi024.py --scenario dead --evidence-dir /tmp/spi024-dead
 
 Scripted external Pi only; real production window/actions and filesystem effects.
-The silent and timeout cases exercise the actual 60-second confirmation window.
+The silent, timeout and ack-timeout cases exercise the actual 60-second confirmation window.
 No credentials, personal state, or pre-existing processes are used or terminated.
 """
 import argparse
@@ -38,7 +41,7 @@ ROWS = {'A': 'Chat 1 in SPI024 project A', 'B': 'Chat 2 in SPI024 project B'}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--app-binary', type=Path)
-    parser.add_argument('--scenario', choices=['delayed', 'rejected', 'silent', 'timeout', 'dead'], default='delayed')
+    parser.add_argument('--scenario', choices=['delayed', 'ack-first', 'delayed-ack', 'ack-timeout', 'rejected', 'silent', 'timeout', 'dead'], default='delayed')
     parser.add_argument('--evidence-dir', type=Path)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
@@ -51,6 +54,10 @@ def main():
         (state / 'projects.json').write_text(json.dumps([
             {'name': NAMES[o], 'path': str(root / f'project-{o.lower()}')} for o in ['A', 'B']]))
         mode = {'rejected': 'fail-first', 'silent': 'silent-first', 'dead': 'die-on-abort'}.get(args.scenario)
+        if args.scenario in ['ack-first', 'timeout']:
+            (root / 'A-ack-first').touch()
+        if args.scenario in ['delayed-ack', 'ack-timeout']:
+            (root / 'A-hold-ack').touch()
         if mode:
             (root / f'A-{mode}').touch()
         executable = repo / 'tests/support/spi024_rpc.py'
@@ -163,8 +170,8 @@ def main():
                         # Esc from the focused composer uses the production binding.
                         key(53)
                         attempt = 2
-                    wait_for(lambda: (root / f'A-t1-abort-{attempt}-settle.ready').exists(), 'accepted abort held before settlement')
-                    observe('abort accepted but not confirmed', lambda t: WAITING in t)
+                    wait_for(lambda: (root / f'A-t1-abort-{attempt}-settle.ready').exists(), 'abort held before settlement')
+                    observe('abort pending confirmation', lambda t: WAITING in t)
                     blocked('delayed confirmation keeps draft sending gated')
                     action('click', ROWS['B'])
                     tree = observe('B unaffected by A stop', lambda t: 'SPI024 sentinel B' in t and 'Running…' in t)
@@ -174,7 +181,7 @@ def main():
                     observe('B continues streaming while A stops', lambda t: 'SPI024 sentinel B partial B output' in t)
                     action('click', ROWS['A'])
                     if args.scenario == 'timeout':
-                        observe('accepted abort still needs settlement within 60 seconds', lambda t: FAILED in t, timeout=70)
+                        observe('abort still needs confirmation within 60 seconds', lambda t: FAILED in t, timeout=70)
                         assert time.monotonic() - stop_started >= 60
                         blocked('expired confirmation still cannot send')
                         # Retry races the first accepted attempt's late settle.
@@ -182,6 +189,22 @@ def main():
                         # queued idle abort must not settle the following turn.
                         key(53)
                     release(f'A-t1-abort-{attempt}-settle')
+                    if args.scenario in ['delayed-ack', 'ack-timeout']:
+                        # This gate is reached only AFTER the aborted settlement
+                        # is emitted. Until its correlated ack arrives, the real
+                        # UI must retain Stop/retry and block every Send path.
+                        ack_gate = f'A-t1-abort-{attempt}-ack'
+                        wait_for(lambda: (root / (ack_gate + '.ready')).exists(), 'settled agent awaiting abort acknowledgement')
+                        assert not (root / ack_gate).exists()
+                        observe('settlement alone does not confirm Stop', lambda t: WAITING in t)
+                        blocked('held acknowledgement keeps draft sending gated')
+                        if args.scenario == 'ack-timeout':
+                            observe('missing acknowledgement fails confirmation window', lambda t: FAILED in t, timeout=70)
+                            assert time.monotonic() - stop_started >= 60
+                            blocked('expired acknowledgement still cannot send')
+                            key(53)
+                            observe('Esc retries after settlement without unlocking draft', lambda t: WAITING in t)
+                        release(ack_gate)
                     tree = observe('only confirmed stop enables Send', lambda t: CONFIRMED in t and 'Send' in t.splitlines())
                     assert PARTIAL in tree and DRAFT in tree.splitlines() and WAITING not in tree, tree
                     assert 'Pi response complete.' not in tree, tree
