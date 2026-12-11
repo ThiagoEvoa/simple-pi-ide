@@ -76,6 +76,7 @@ impl PiLaunch {
         run: &PiRun,
         existing: Option<PiSession>,
         model: Option<&PiModel>,
+        thinking: Option<&str>,
     ) -> Result<PiSession, Box<PreparationFailure>> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let had_session = existing.is_some();
@@ -90,16 +91,25 @@ impl PiLaunch {
                 .read_selections(deadline)
                 .map_err(PreparationFailure::without_catalog)?,
         );
-        if let Some(model) = model
-            && let Err(error) = session.select_model(model, deadline)
-        {
-            // A rejected/removed selection is not a lost conversation. Keep
-            // the idle session for retry; its state is revalidated next Send.
-            // Catalog validation succeeded independently of applying the user's
-            // intent. Return those choices even when no session can be retained.
+        let applied = (|| {
+            if let Some(model) = model {
+                session.select_model(model, deadline)?;
+            }
+            if let Some(thinking) = thinking {
+                session.select_thinking(thinking, deadline)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = applied {
+            // Rejection preserves the validated alternatives and an existing
+            // conversation, but never submits this prompt with a substitute.
             let selections = session.selections.clone();
-            let retained = (had_session && matches!(error, Readiness::ProviderUnavailable))
-                .then(|| Box::new(session));
+            let retained = (had_session
+                && matches!(
+                    error,
+                    Readiness::ProviderUnavailable | Readiness::ThinkingUnavailable
+                ))
+            .then(|| Box::new(session));
             return Err(Box::new(PreparationFailure {
                 session: retained,
                 selections,
@@ -115,6 +125,21 @@ impl PiLaunch {
     pub(crate) fn inspect(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSelections, Readiness> {
         self.open(cwd, checks)?
             .read_selections(Instant::now() + Duration::from_secs(15))
+    }
+
+    /// Discover thinking support for a future model in a disposable child,
+    /// never the active conversation. RPC set_model does not persist defaults.
+    pub(crate) fn inspect_model(
+        &self,
+        cwd: &Path,
+        checks: &PiChecks,
+        model: &PiModel,
+    ) -> Result<PiSelections, Readiness> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let mut session = self.open(cwd, checks)?;
+        session.selections = Some(session.read_selections(deadline)?);
+        session.select_model(model, deadline)?;
+        Ok(session.selections().clone())
     }
 
     fn open(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSession, Readiness> {
@@ -205,7 +230,7 @@ impl Readiness {
                 "Pi readiness check timed out. Open Pi in this working folder and resolve startup or extension problems there, then retry Send. Your draft is unchanged."
             }
             Self::ThinkingUnavailable => {
-                "Pi's selected thinking level is unavailable. Configure an offered thinking level in Pi, then retry Send. No replacement was selected by the IDE. Your draft is unchanged."
+                "Pi's selected thinking level is unavailable. Choose an offered next-prompt thinking level, then retry Send. No replacement was selected by the IDE. Your draft is unchanged."
             }
         }
     }
@@ -378,6 +403,48 @@ impl PiSession {
         self.selections = Some(selections);
         if !applied {
             return Err(Readiness::ProviderUnavailable);
+        }
+        Ok(())
+    }
+
+    /// Apply only the captured Send intent. Pi can report success while
+    /// clamping a level, so support and effective state both must agree.
+    fn select_thinking(&mut self, thinking: &str, deadline: Instant) -> Result<(), Readiness> {
+        let current = self.selections();
+        if !current.levels.iter().any(|level| level == thinking) {
+            return Err(Readiness::ThinkingUnavailable);
+        }
+        if current.thinking.as_deref() == Some(thinking) {
+            return Ok(());
+        }
+        let model = current.model.clone();
+        let id = format!("ide-set-thinking-{}", self.next_request);
+        self.next_request += 1;
+        self.write(
+            json!({"id": id, "type": "set_thinking_level", "level": thinking}),
+            deadline,
+        )
+        .map_err(readiness_error)?;
+        loop {
+            let record = self.read(deadline).map_err(readiness_error)?;
+            if record.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if record.get("type").and_then(Value::as_str) != Some("response")
+                || record.get("command").and_then(Value::as_str) != Some("set_thinking_level")
+                || record.get("success").and_then(Value::as_bool) != Some(true)
+            {
+                return Err(Readiness::ThinkingUnavailable);
+            }
+            break;
+        }
+        self.selections = Some(self.read_selections(deadline)?);
+        let applied = self.selections();
+        if applied.model != model
+            || applied.thinking.as_deref() != Some(thinking)
+            || !applied.thinking_available()
+        {
+            return Err(Readiness::ThinkingUnavailable);
         }
         Ok(())
     }

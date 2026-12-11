@@ -340,6 +340,17 @@ struct Chat {
     // User intent for future Sends, never the active Pi session's model.
     next_model: Option<PiModel>,
     response_model: Option<PiModel>,
+    next_thinking: Option<String>,
+    response_thinking: Option<String>,
+    // Support belongs to the selected next model, not the running session.
+    thinking_choices: Option<PiSelections>,
+    thinking_pending: bool,
+    thinking_error: Option<Readiness>,
+    thinking_revision: u64,
+    thinking_picker_expanded: bool,
+    thinking_cursor: usize,
+    thinking_scroll: gpui::ScrollHandle,
+    thinking_focus: FocusHandle,
     model_picker_expanded: bool,
     model_cursor: usize,
     model_scroll: gpui::ScrollHandle,
@@ -368,6 +379,7 @@ struct PendingSend {
     cwd: PathBuf,
     prompt: String,
     model: Option<PiModel>,
+    thinking: Option<String>,
 }
 
 struct ToolDetails {
@@ -430,17 +442,74 @@ impl Chat {
         }
     }
 
+    fn selected_model(&self) -> Option<&PiModel> {
+        self.next_model
+            .as_ref()
+            .or_else(|| self.pi_selections.as_ref()?.model.as_ref())
+    }
+
+    fn selected_thinking(&self) -> Option<&str> {
+        self.next_thinking
+            .as_deref()
+            .or_else(|| self.pi_selections.as_ref()?.thinking.as_deref())
+    }
+
+    fn thinking_label(&self) -> String {
+        let level = self.selected_thinking().unwrap_or("none reported by Pi");
+        if self.thinking_pending {
+            format!("Next thinking unverified (reading Pi choices): {level}")
+        } else if matches!(
+            self.pi_selection_error,
+            Some(Readiness::ThinkingUnavailable)
+        ) {
+            format!("Next thinking unverified: {level}")
+        } else if self
+            .thinking_levels()
+            .is_some_and(|levels| levels.iter().any(|l| l == level))
+        {
+            format!("Next thinking: {level}")
+        } else {
+            format!("Next thinking unavailable: {level}")
+        }
+    }
+
+    fn record_selections(&mut self, choices: PiSelections) {
+        // Fresh Send validation supersedes a preview for this same model.
+        if self.selected_model() == choices.model.as_ref() {
+            self.thinking_choices = None;
+            self.thinking_error = None;
+            self.thinking_revision += 1;
+        }
+        self.pi_selections = Some(choices);
+    }
+
+    fn thinking_levels(&self) -> Option<&[String]> {
+        if self.thinking_pending || self.thinking_error.is_some() {
+            return None;
+        }
+        self.thinking_choices
+            .as_ref()
+            .or(self.pi_selections.as_ref())
+            .filter(|c| c.model.as_ref() == self.selected_model())
+            .map(|c| c.levels.as_slice())
+    }
+
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
         self.messages.truncate(start);
-        self.messages.extend(messages.into_iter().map(|entry| {
-            ChatMessage {
-                role: self
-                    .response_model
-                    .as_ref()
-                    .map_or_else(|| "Pi".to_owned(), |m| format!("Pi · {}", m.label())),
+        self.messages
+            .extend(messages.into_iter().map(|entry| ChatMessage {
+                role: self.response_model.as_ref().map_or_else(
+                    || "Pi".to_owned(),
+                    |m| {
+                        format!(
+                            "Pi · {} · thinking {}",
+                            m.label(),
+                            self.response_thinking.as_deref().unwrap_or("unavailable")
+                        )
+                    },
+                ),
                 entry,
-            }
-        }));
+            }));
     }
 }
 
@@ -455,7 +524,7 @@ impl RootView {
                 .aria_description("Changes only this chat's future prompts, never its current response")
                 .tab_index(0).tab_stop(true).cursor_pointer()
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .child(text!(if expanded { "Hide model picker" } else { "Change model" }))
+                .child(text!(if expanded { "Hide models" } else { "Model…" }))
                 .debug_selector(|| "choose-next-model".to_owned())
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_model_picker(cx)))
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
@@ -528,9 +597,16 @@ impl RootView {
                 .as_ref()
                 .and_then(|c| c.models.get(index))
         {
+            // Preserve the thinking intent even when Pi would reset/clamp it
+            // for a different model. Only an explicit thinking choice changes it.
+            if chat.next_thinking.is_none() {
+                chat.next_thinking = chat.selected_thinking().map(str::to_owned);
+            }
             chat.next_model = Some(model.clone());
             chat.model_cursor = index;
             chat.model_picker_expanded = false;
+            chat.thinking_revision += 1;
+            self.inspect_next_thinking(cx);
             cx.notify();
         }
     }
@@ -573,6 +649,218 @@ impl RootView {
         cx.notify();
     }
 
+    fn render_thinking_picker(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+        let levels = chat.thinking_levels().unwrap_or_default().to_vec();
+        let expanded = chat.thinking_picker_expanded;
+        div().flex().flex_col()
+            .child(div().id("choose-next-thinking").role(gpui::Role::Button)
+                .aria_label("Choose next prompt thinking").aria_expanded(expanded)
+                .aria_description("Changes only this chat's future prompts, never its current response")
+                .tab_index(0).tab_stop(true).cursor_pointer()
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .child(text!(chat.thinking_label()))
+                .debug_selector(|| "choose-next-thinking".to_owned())
+                .on_click(cx.listener(|this, _, window, cx| this.toggle_thinking_picker(window, cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.toggle_thinking_picker(window, cx);
+                        cx.stop_propagation();
+                    }
+                })))
+            .when(expanded, |view| view.child(div().id("thinking-picker").role(gpui::Role::Group)
+                .aria_label("Available thinking for next prompt")
+                .aria_description("Pi choices for the next-prompt model. Up/Down, Home/End browse; Enter or Space selects.")
+                .tab_index(0).tab_stop(true).track_focus(&chat.thinking_focus)
+                .track_scroll(&chat.thinking_scroll).max_h(px(112.)).overflow_y_scroll()
+                .debug_selector(|| "thinking-picker".to_owned())
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some((path, id)) = &this.selected_chat
+                        && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
+                    { chat.thinking_focus.focus(window, cx); }
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.thinking_picker_key(&event.keystroke.key, cx)))
+                .when(levels.is_empty(), |view| view.child(text!(if chat.thinking_pending {
+                    "Reading thinking choices from Pi for the next-prompt model…"
+                } else {
+                    "No verified thinking choices for this model. Retry Send or choose an available model. No replacement was selected by the IDE."
+                })))
+                .children(levels.into_iter().enumerate().map(|(index, level)| {
+                    div().id(format!("thinking-option-{index}")).role(gpui::Role::Button)
+                        .aria_label(format!("Use thinking {level} for next prompt"))
+                        .cursor_pointer().h(px(28.)).flex_none()
+                        .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x365782)))
+                        .child(text!(level))
+                        .debug_selector(move || format!("thinking-option-{index}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_thinking(index, cx);
+                            cx.stop_propagation();
+                        }))
+                }))))
+    }
+
+    fn toggle_thinking_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|cs| cs.iter_mut().find(|c| c.id == *id))
+        {
+            chat.thinking_picker_expanded = !chat.thinking_picker_expanded;
+            if chat.thinking_picker_expanded {
+                chat.thinking_focus.focus(window, cx);
+                chat.thinking_cursor = chat
+                    .thinking_levels()
+                    .unwrap_or_default()
+                    .iter()
+                    .position(|l| Some(l.as_str()) == chat.selected_thinking())
+                    .unwrap_or(0);
+                chat.thinking_scroll
+                    .set_offset(gpui::point(px(0.), -px(chat.thinking_cursor as f32 * 28.)));
+            }
+            cx.notify();
+        }
+    }
+
+    fn choose_thinking(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|cs| cs.iter_mut().find(|c| c.id == *id))
+            && let Some(level) = chat
+                .thinking_levels()
+                .and_then(|levels| levels.get(index))
+                .cloned()
+        {
+            chat.next_thinking = Some(level);
+            chat.thinking_cursor = index;
+            chat.thinking_picker_expanded = false;
+            cx.notify();
+        }
+    }
+
+    fn thinking_picker_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(path)
+            .and_then(|cs| cs.iter_mut().find(|c| c.id == *id))
+        else {
+            return;
+        };
+        let count = chat.thinking_levels().map_or(0, |levels| levels.len());
+        match key {
+            "enter" | "space" if count > 0 => {
+                let index = chat.thinking_cursor.min(count - 1);
+                self.choose_thinking(index, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "down" => {
+                chat.thinking_cursor = (chat.thinking_cursor + 1).min(count.saturating_sub(1))
+            }
+            "up" => chat.thinking_cursor = chat.thinking_cursor.saturating_sub(1),
+            "home" => chat.thinking_cursor = 0,
+            "end" => chat.thinking_cursor = count.saturating_sub(1),
+            _ => return,
+        }
+        let top = chat.thinking_cursor as f32 * 28.;
+        let offset = chat.thinking_scroll.offset().y;
+        if px(top) < -offset {
+            chat.thinking_scroll
+                .set_offset(gpui::point(px(0.), -px(top)));
+        } else if px(top + 28.) > -offset + px(112.) {
+            chat.thinking_scroll
+                .set_offset(gpui::point(px(0.), -px(top + 28. - 112.)));
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    /// One preview at a time per chat; rapid model choices coalesce to the
+    /// latest intent. Results never overwrite thinking intent or active labels.
+    fn inspect_next_thinking(&mut self, cx: &mut Context<Self>) {
+        let Some((path, id)) = self.selected_chat.clone() else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(&path)
+            .and_then(|cs| cs.iter_mut().find(|c| c.id == id))
+        else {
+            return;
+        };
+        if chat.thinking_pending {
+            return;
+        }
+        chat.thinking_pending = true;
+        chat.thinking_error = None;
+        let launch = self.pi_launch.clone();
+        let checks = self.pi_checks.clone();
+        cx.spawn(async move |this, cx| {
+            loop {
+                let target = this
+                    .update(cx, |this, _| {
+                        if this.pi_checks.is_closed() {
+                            return None;
+                        }
+                        let chat = this.chats.get(&path)?.iter().find(|c| c.id == id)?;
+                        let cwd = chat.working_context.as_ref()?.as_ref().ok()?.path.clone();
+                        Some((cwd, chat.selected_model()?.clone(), chat.thinking_revision))
+                    })
+                    .ok()
+                    .flatten();
+                let Some((cwd, model, revision)) = target else {
+                    return;
+                };
+                let launch = launch.clone();
+                let checks = checks.clone();
+                let result = cx
+                    .background_spawn(async move { launch.inspect_model(&cwd, &checks, &model) })
+                    .await;
+                let again = this
+                    .update(cx, |this, cx| {
+                        if this.pi_checks.is_closed() {
+                            return false;
+                        }
+                        let Some(chat) = this
+                            .chats
+                            .get_mut(&path)
+                            .and_then(|cs| cs.iter_mut().find(|c| c.id == id))
+                        else {
+                            return false;
+                        };
+                        if chat.thinking_revision != revision {
+                            return true;
+                        }
+                        chat.thinking_pending = false;
+                        match result {
+                            Ok(choices) => {
+                                chat.thinking_choices = Some(choices);
+                                chat.thinking_error = None;
+                            }
+                            Err(error) => {
+                                chat.thinking_choices = None;
+                                chat.thinking_error = Some(error);
+                            }
+                        }
+                        chat.thinking_cursor = 0;
+                        chat.thinking_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        cx.notify();
+                        false
+                    })
+                    .unwrap_or(false);
+                if !again {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
     fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
@@ -580,6 +868,9 @@ impl RootView {
             lines.push(
                 "Pi defaults unavailable — inspect choices for guidance or retry Send.".to_owned(),
             );
+            options.push(error.message().to_owned());
+        }
+        if let Some(error) = chat.thinking_error {
             options.push(error.message().to_owned());
         }
         match &chat.pi_selections {
@@ -610,12 +901,6 @@ impl RootView {
                 } else {
                     format!("Next prompt model unavailable: {model}")
                 });
-                let level = choices.thinking.as_deref().unwrap_or("none reported by Pi");
-                lines.push(if choices.thinking_available() {
-                    format!("Thinking: {level}")
-                } else {
-                    format!("Thinking unavailable: {level}")
-                });
                 if !choices.available() {
                     options.push("Pi's reported selection is not offered. No replacement was selected by the IDE. Configure an available model/thinking level in Pi, then open a new chat or retry Send. Your draft is unchanged.".to_owned());
                 }
@@ -625,8 +910,8 @@ impl RootView {
                     options.push("No models offered by Pi".to_owned());
                 }
                 options.push("Available thinking levels (Pi)".to_owned());
-                options.extend(choices.levels.iter().cloned());
-                if choices.levels.is_empty() {
+                options.extend(chat.thinking_levels().unwrap_or_default().iter().cloned());
+                if chat.thinking_levels().is_none_or(|l| l.is_empty()) {
                     options.push("No thinking levels offered by Pi".to_owned());
                 }
             }
@@ -634,8 +919,9 @@ impl RootView {
         let expanded = chat.choices_expanded;
         div().id("composer-pi-selections").role(gpui::Role::Group)
             .aria_label("Composer Pi selections").flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
-            .child(div().flex().flex_wrap().gap_3().items_center()
+            .child(div().flex().flex_wrap().gap_1().items_center()
             .child(self.render_model_picker(chat, cx))
+            .child(self.render_thinking_picker(chat, cx))
             .children(lines.into_iter().enumerate().map(|(index, line)| div().id(format!("selection-{index}")).child(text!(line))))
             .child(div().id("inspect-pi-choices").role(gpui::Role::Button)
                 .aria_label("Inspect Pi choices").aria_expanded(expanded)
@@ -651,7 +937,8 @@ impl RootView {
                         cx.stop_propagation();
                     }
                 }))))
-            .when(chat.pi_selections.as_ref().is_some_and(|choices| !choices.available()), |view| view.child(div().child(text!("No replacement was selected by the IDE. Inspect Pi choices for guidance."))))
+            .when(chat.pi_selections.as_ref().is_some_and(|choices| !choices.available())
+                || chat.thinking_levels().is_some_and(|levels| !levels.iter().any(|l| Some(l.as_str()) == chat.selected_thinking())), |view| view.child(div().child(text!("No replacement was selected by the IDE. Inspect Pi choices for guidance."))))
             .when(expanded, |view| view.child(div().id("pi-choices").role(gpui::Role::Group)
                 .aria_label("Pi available choices").aria_description("Read-only Pi choices; scroll with arrows, Page Up/Down, Home or End. Tab returns to the composer.")
                 .tab_index(0).tab_stop(true).track_focus(&chat.choices_focus)
@@ -777,7 +1064,7 @@ impl RootView {
                 {
                     match selections {
                         Ok(selections) => {
-                            chat.pi_selections = Some(selections);
+                            chat.record_selections(selections);
                             chat.pi_selection_error = None;
                         }
                         Err(error) => chat.pi_selection_error = Some(error),
@@ -876,6 +1163,16 @@ impl RootView {
             pi_selection_error: None,
             next_model: None,
             response_model: None,
+            next_thinking: None,
+            response_thinking: None,
+            thinking_choices: None,
+            thinking_pending: false,
+            thinking_error: None,
+            thinking_revision: 0,
+            thinking_picker_expanded: false,
+            thinking_cursor: 0,
+            thinking_scroll: gpui::ScrollHandle::new(),
+            thinking_focus: cx.focus_handle(),
             model_picker_expanded: false,
             model_cursor: 0,
             model_scroll: gpui::ScrollHandle::new(),
@@ -1275,10 +1572,16 @@ impl RootView {
             return;
         }
         let allow_concurrent = approved.is_some();
-        let PendingSend { cwd, prompt, model } = approved.unwrap_or_else(|| PendingSend {
+        let PendingSend {
+            cwd,
+            prompt,
+            model,
+            thinking,
+        } = approved.unwrap_or_else(|| PendingSend {
             cwd: context.path.clone(),
             prompt: chat.message.clone(),
             model: chat.next_model.clone(),
+            thinking: chat.next_thinking.clone(),
         });
         chat.checking_pi = true;
         chat.readiness = None;
@@ -1304,7 +1607,12 @@ impl RootView {
                             chat.checking_pi = false;
                             match result {
                                 Ok(None) => {
-                                    chat.pending_send = Some(PendingSend { cwd, prompt, model })
+                                    chat.pending_send = Some(PendingSend {
+                                        cwd,
+                                        prompt,
+                                        model,
+                                        thinking,
+                                    })
                                 }
                                 Err(error) => chat.readiness = Some(error),
                                 Ok(Some(_)) => unreachable!(),
@@ -1338,7 +1646,8 @@ impl RootView {
             };
             let had_session = existing.is_some();
             let check = cx.background_spawn(async move {
-                let ready = launch.prepare(&active_run, existing, model.as_ref());
+                let ready =
+                    launch.prepare(&active_run, existing, model.as_ref(), thinking.as_deref());
                 (ready, active_run)
             });
             let (ready, active_run) = check.await;
@@ -1357,7 +1666,7 @@ impl RootView {
                             chat.readiness = Some(failure.error);
                             chat.pi_selection_error = Some(failure.error);
                             if let Some(selections) = failure.selections {
-                                chat.pi_selections = Some(selections);
+                                chat.record_selections(selections);
                             }
                             cx.notify();
                         }
@@ -1379,7 +1688,7 @@ impl RootView {
                     let selections = session.selections().clone();
                     let available = selections.available();
                     let model_available = selections.model_available();
-                    chat.pi_selections = Some(selections);
+                    chat.record_selections(selections);
                     chat.pi_selection_error = None;
                     if !available {
                         chat.readiness = Some(if model_available {
@@ -1400,6 +1709,7 @@ impl RootView {
                         return None;
                     }
                     chat.response_model = session.selections().model.clone();
+                    chat.response_thinking = session.selections().thinking.clone();
                     chat.run_state = RunState::Running;
                     chat.stop = Some(dispatched_stop.clone());
                     chat.run_stopped = false;

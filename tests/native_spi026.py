@@ -111,7 +111,7 @@ for line in sys.stdin:
                 action('click', 'SPI026 defaults fixture')
                 action('click', 'New Chat')
                 initial = observe('actual defaults before any Send', lambda t:
-                    'Next prompt model: spi026-local/distinct-reasoner' in t and 'Thinking: high' in t)
+                    'Next prompt model: spi026-local/distinct-reasoner' in t and 'Next thinking: high' in t)
                 assert 'Recommended' not in initial
                 action('click', 'Inspect Pi choices')
                 offered = observe('Pi choices inspected', lambda t:

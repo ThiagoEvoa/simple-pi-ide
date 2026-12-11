@@ -5113,7 +5113,7 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
     let initial = read_a11y_texts(cx, *window);
     for expected in [
         "Next prompt model: profile-provider/distinct-default",
-        "Thinking: high",
+        "Next thinking: high",
     ] {
         assert!(initial.iter().any(|t| t == expected), "{initial:?}");
     }
@@ -5145,7 +5145,7 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
     let after = read_a11y_texts(cx, *window);
     for expected in [
         "Next prompt model: profile-provider/other-option",
-        "Thinking: off",
+        "Next thinking: off",
         "Pi response complete.",
     ] {
         assert!(after.iter().any(|t| t == expected), "{after:?}");
@@ -5186,7 +5186,7 @@ async fn spi026_missing_model_or_thinking_never_substitutes_or_delivers_the_draf
         let initial = read_a11y_texts(cx, *window);
         let expected = match missing {
             "model" => "Next prompt model unavailable: profile-provider/distinct-default",
-            "thinking" => "Thinking unavailable: high",
+            "thinking" => "Next thinking unavailable: high",
             _ => "Pi defaults unavailable",
         };
         assert!(
@@ -5206,7 +5206,7 @@ async fn spi026_missing_model_or_thinking_never_substitutes_or_delivers_the_draf
             !after
                 .iter()
                 .any(|t| t == "Next prompt model: profile-provider/other-option"
-                    || t == "Thinking: off"
+                    || t == "Next thinking: off"
                     || t.contains("SPI026-private-diagnostic"))
         );
         assert!(
@@ -5260,7 +5260,7 @@ async fn spi026_choices_are_keyboard_inspectable_without_changing_defaults(
     );
     for expected in [
         "Next prompt model: profile-provider/distinct-default",
-        "Thinking: high",
+        "Next thinking: high",
         "Keep this retry draft",
     ] {
         assert!(read_a11y_texts(cx, *window).iter().any(|t| t == expected));
@@ -5298,7 +5298,9 @@ async fn spi027_picker_applies_available_model_to_prompt_and_labels_response(
     settle_for_a11y(cx, &mut vctx);
     let after = read_a11y_texts(cx, *window);
     assert!(
-        after.iter().any(|t| t == "Pi · spi027-local/next-model"),
+        after
+            .iter()
+            .any(|t| t == "Pi · spi027-local/next-model · thinking off"),
         "{after:?}"
     );
     let inbox: serde_json::Value = serde_json::from_slice(
@@ -5397,7 +5399,7 @@ async fn spi027_keyboard_browses_long_pi_catalog_and_only_confirm_changes_next_m
     install_spi026_profile(&fixture, profile);
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    vctx.simulate_keystrokes("shift-tab shift-tab space tab end");
+    vctx.simulate_keystrokes("shift-tab shift-tab shift-tab space tab end");
     settle_for_a11y(cx, &mut vctx);
     let viewport = vctx.debug_bounds("model-picker").unwrap();
     let last = vctx.debug_bounds("model-option-21").unwrap();
@@ -5593,5 +5595,227 @@ async fn spi027_failed_selection_keeps_latest_choices_for_explicit_recovery(
                 .unwrap();
             cx.run_until_parked();
         }
+    }
+}
+
+fn install_spi028_boundary(fixture: &DisposableFixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = include_str!("support/spi028_rpc.py").replace(
+        "os.environ['SPI028_CONTROL_DIR']",
+        &format!("{:?}", fixture.root().to_str().unwrap()),
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(fixture.root().join("Keep this retry draft-release"), "").unwrap();
+}
+
+#[gpui::test]
+async fn spi028_thinking_picker_delivers_explicit_selection(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi028_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let picker = vctx
+        .debug_bounds("choose-next-thinking")
+        .expect("composer must offer a next-prompt thinking picker");
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let high = vctx.debug_bounds("thinking-option-2").unwrap();
+    vctx.simulate_click(high.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next thinking: high")
+    );
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let delivered: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("Keep this retry draft-request.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(delivered["thinking"], "high");
+    assert_eq!(delivered["model"], "reasoner");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Pi · spi028-local/reasoner · thinking high")
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi028_model_specific_choices_keep_incompatible_intent_until_explicit_recovery(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi028_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let picker = vctx.debug_bounds("choose-next-thinking").unwrap();
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("end");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next thinking: off")
+    );
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let keyboard_visible = read_a11y_texts(cx, *window);
+    assert!(
+        keyboard_visible.iter().any(|t| t == "Next thinking: high"),
+        "{keyboard_visible:?}"
+    );
+    let picker = vctx.debug_bounds("choose-next-model").unwrap();
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let plain = vctx.debug_bounds("model-option-1").unwrap();
+    vctx.simulate_click(plain.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next thinking unavailable: high")
+    );
+    let picker = vctx.debug_bounds("choose-next-thinking").unwrap();
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let offered = read_a11y_texts(cx, *window);
+    assert!(
+        offered
+            .iter()
+            .any(|t| t == "Use thinking off for next prompt")
+    );
+    assert!(!offered.iter().any(
+        |t| t == "Use thinking high for next prompt" || t == "Use thinking low for next prompt"
+    ));
+    // Even an explicit Send must reject the retained high intent; Pi's
+    // model-switch reset to off is not permission to deliver a substitute.
+    for _ in 0..2 {
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            !fixture
+                .root()
+                .join("Keep this retry draft-request.json")
+                .exists()
+        );
+        let visible = read_a11y_texts(cx, *window);
+        assert!(visible.iter().any(|t| t == "Keep this retry draft"));
+        assert!(
+            visible
+                .iter()
+                .any(|t| t.starts_with("Pi's selected thinking level is unavailable"))
+        );
+    }
+    let off = vctx.debug_bounds("thinking-option-0").unwrap();
+    vctx.simulate_click(off.center(), gpui::Modifiers::none());
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let delivered: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("Keep this retry draft-request.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(delivered["model"], "plain");
+    assert_eq!(delivered["thinking"], "off");
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi028_removed_rejected_or_clamped_thinking_cannot_deliver_a_substitute_or_lose_history(
+    cx: &mut TestAppContext,
+) {
+    for failure in ["remove-high", "reject-thinking", "clamp-thinking"] {
+        let fixture = DisposableFixture::create();
+        install_spi028_boundary(&fixture);
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let picker = vctx.debug_bounds("choose-next-thinking").unwrap();
+        vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let high = vctx.debug_bounds("thinking-option-2").unwrap();
+        vctx.simulate_click(high.center(), gpui::Modifiers::none());
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+        vctx.simulate_input("SPI028 retry");
+        std::fs::write(fixture.root().join("retry-release"), "").unwrap();
+        std::fs::write(fixture.root().join(failure), "").unwrap();
+        for _ in 0..2 {
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let visible = read_a11y_texts(cx, *window);
+            assert!(
+                visible
+                    .iter()
+                    .any(|t| t.starts_with("Pi's selected thinking level is unavailable")),
+                "{failure}: {visible:?}"
+            );
+            assert!(visible.iter().any(|t| t == "SPI028 retry"));
+            assert!(
+                visible
+                    .iter()
+                    .any(|t| t == "Keep this retry draft response from reasoner")
+            );
+            assert!(
+                visible
+                    .iter()
+                    .any(|t| t == "Next thinking unverified: high")
+            );
+            assert!(
+                !fixture.root().join("retry-request.json").exists(),
+                "{failure}: no substitution"
+            );
+        }
+        if failure == "remove-high" {
+            // Fresh validation must supersede the now-stale support preview.
+            let picker = vctx.debug_bounds("choose-next-thinking").unwrap();
+            vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            assert!(
+                !read_a11y_texts(cx, *window)
+                    .iter()
+                    .any(|t| t == "Use thinking high for next prompt")
+            );
+        }
+        std::fs::remove_file(fixture.root().join(failure)).unwrap();
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let delivered: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.root().join("retry-request.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(delivered["thinking"], "high");
+        assert_eq!(
+            delivered["previous"],
+            serde_json::json!(["Keep this retry draft"])
+        );
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "Pi response complete.")
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
     }
 }
