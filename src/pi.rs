@@ -234,13 +234,13 @@ impl PiSession {
             self.check_deadline(deadline)?;
             if let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
                 if newline > MAX_RECORD {
-                    return Err(TurnError::Failed);
+                    return Err(TurnError::TranscriptLimit);
                 }
                 let line: Vec<u8> = self.pending.drain(..=newline).collect();
                 return serde_json::from_slice(&line).map_err(|_| TurnError::Failed);
             }
             if self.pending.len() > MAX_RECORD {
-                return Err(TurnError::Failed);
+                return Err(TurnError::TranscriptLimit);
             }
             match self.stdout.read(&mut buffer) {
                 Ok(0) => return Err(TurnError::Failed),
@@ -319,7 +319,7 @@ impl PiSession {
         &mut self,
         prompt: &str,
         run: &PiRun,
-        mut progress: impl FnMut(&[String]),
+        mut progress: impl FnMut(&[TranscriptEntry]),
     ) -> TurnResult {
         let mut result = TurnResult {
             messages: Vec::new(),
@@ -337,9 +337,14 @@ impl PiSession {
         } {
             result.usable = !matches!(
                 error,
-                TurnError::Failed | TurnError::TimedOut | TurnError::WorkingFolderChanged
+                TurnError::Failed
+                    | TurnError::TimedOut
+                    | TurnError::WorkingFolderChanged
+                    | TurnError::TranscriptLimit
             );
             result.error = Some(error);
+            result.finish_incomplete_tools();
+            progress(&result.messages);
         }
         result
     }
@@ -348,7 +353,7 @@ impl PiSession {
         &mut self,
         prompt: &str,
         result: &mut TurnResult,
-        progress: &mut impl FnMut(&[String]),
+        progress: &mut impl FnMut(&[TranscriptEntry]),
     ) -> Result<(), TurnError> {
         if !self.working_folder_is_current() {
             return Err(TurnError::WorkingFolderChanged);
@@ -361,7 +366,7 @@ impl PiSession {
         let mut last_message_failed = false;
         let mut active_message = None;
         let mut streaming = None;
-        let mut total_text = 0;
+        let mut tools = HashMap::new();
         loop {
             let record = self.read(deadline)?;
             match record.get("type").and_then(Value::as_str) {
@@ -395,13 +400,7 @@ impl PiSession {
                     // Pi 1.9 wire events are delta-only; older SDK-style records
                     // include cumulative message snapshots. Normalize both once.
                     if let Some(text) = streaming.as_mut().unwrap().update(&record)? {
-                        update_turn_text(
-                            result,
-                            &mut active_message,
-                            &mut total_text,
-                            text,
-                            progress,
-                        )?;
+                        update_turn_text(result, &mut active_message, text, progress)?;
                     }
                 }
                 Some("message_end")
@@ -417,13 +416,7 @@ impl PiSession {
                     // On provider error, retain already streamed normal text,
                     // never raw provider diagnostics or error-message content.
                     if !last_message_failed && let Some(text) = assistant_text(message) {
-                        update_turn_text(
-                            result,
-                            &mut active_message,
-                            &mut total_text,
-                            text,
-                            progress,
-                        )?;
+                        update_turn_text(result, &mut active_message, text, progress)?;
                     }
                     active_message = None;
                     streaming = None;
@@ -434,9 +427,16 @@ impl PiSession {
                         return Err(TurnError::Provider);
                     }
                 }
-                _ => {} // tool events and agent_end do not settle the turn
+                Some("tool_execution_start" | "tool_execution_update" | "tool_execution_end") => {
+                    result.update_tool(&record, &mut tools)?;
+                    progress(&result.messages);
+                }
+                _ => {} // agent_end does not settle the turn
             }
             if settled && result.accepted {
+                if result.messages.iter().any(|entry| matches!(entry, TranscriptEntry::Tool(tool) if tool.status == ToolStatus::Running)) {
+                    return Err(TurnError::Failed);
+                }
                 return if last_message_failed {
                     Err(TurnError::Provider)
                 } else {
@@ -448,7 +448,7 @@ impl PiSession {
 }
 
 /// Pi RPC's text blocks are identified by contentIndex, not update order.
-/// Thinking/tool content is intentionally outside this card's presentation.
+/// Thinking and unvalidated model tool-call deltas are not transcript actions.
 #[derive(Default)]
 struct StreamingText {
     blocks: BTreeMap<u64, String>,
@@ -517,38 +517,236 @@ fn assistant_text(message: &Value) -> Option<String> {
     )
 }
 
+/// Ordered user-facing content only. Opaque result.details, provider errors,
+/// thinking and speculative toolcall_delta arguments never enter this model.
+#[derive(Clone, PartialEq)]
+pub(crate) enum TranscriptEntry {
+    Text(String),
+    Tool(ToolAction),
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ToolAction {
+    pub id: String,
+    pub name: String,
+    pub args: String,
+    pub status: ToolStatus,
+    // Preserve each distinct exposed update: arbitrary tools may emit deltas OR
+    // snapshots. Do not concatenate them or invent a summary from private details.
+    pub progress: Vec<Vec<String>>,
+    pub output: Option<Vec<String>>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ToolStatus {
+    Running,
+    Completed,
+    Error,
+    Incomplete,
+}
+
+impl ToolStatus {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "Running",
+            Self::Completed => "Completed",
+            Self::Error => "Error",
+            Self::Incomplete => "Incomplete (no final tool result)",
+        }
+    }
+}
+
+impl TranscriptEntry {
+    fn size(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Tool(tool) => {
+                tool.id.len()
+                    + tool.name.len()
+                    + tool.args.len()
+                    + tool
+                        .progress
+                        .iter()
+                        .flatten()
+                        .map(String::len)
+                        .sum::<usize>()
+                    + tool.output.iter().flatten().map(String::len).sum::<usize>()
+            }
+        }
+    }
+}
+
 fn update_turn_text(
     result: &mut TurnResult,
     active: &mut Option<usize>,
-    total: &mut usize,
     text: String,
-    progress: &mut impl FnMut(&[String]),
+    progress: &mut impl FnMut(&[TranscriptEntry]),
 ) -> Result<(), TurnError> {
     // Empty/error completions must not erase already visible partial output.
-    if text.is_empty() || active.is_some_and(|index| result.messages[index] == text) {
+    if text.is_empty() {
         return Ok(());
     }
-    let previous = active.map_or(0, |index| result.messages[index].len());
-    let size = *total - previous + text.len();
-    if size > MAX_TRANSCRIPT_TURN {
-        return Err(TurnError::Failed);
+    let entry = TranscriptEntry::Text(text);
+    if active.is_some_and(|index| result.messages[index] == entry) {
+        return Ok(());
     }
-    if let Some(index) = *active {
-        result.messages[index] = text;
-    } else {
-        *active = Some(result.messages.len());
-        result.messages.push(text);
-    }
-    *total = size;
+    let index = active.unwrap_or(result.messages.len());
+    result.replace_entry(index, entry)?;
+    *active = Some(index);
     progress(&result.messages);
     Ok(())
 }
 
 pub(crate) struct TurnResult {
-    pub messages: Vec<String>,
+    pub messages: Vec<TranscriptEntry>,
     pub error: Option<TurnError>,
     pub accepted: bool,
     pub usable: bool,
+}
+
+impl TurnResult {
+    fn replace_entry(&mut self, index: usize, entry: TranscriptEntry) -> Result<(), TurnError> {
+        let size = self
+            .messages
+            .iter()
+            .map(TranscriptEntry::size)
+            .sum::<usize>()
+            - self.messages.get(index).map_or(0, TranscriptEntry::size)
+            + entry.size();
+        // Fail explicitly instead of silently truncating user-visible content.
+        if size > MAX_TRANSCRIPT_TURN || index >= 4096 {
+            return Err(TurnError::TranscriptLimit);
+        }
+        if index == self.messages.len() {
+            self.messages.push(entry);
+        } else {
+            self.messages[index] = entry;
+        }
+        Ok(())
+    }
+
+    fn finish_incomplete_tools(&mut self) {
+        for entry in &mut self.messages {
+            if let TranscriptEntry::Tool(tool) = entry
+                && tool.status == ToolStatus::Running
+            {
+                tool.status = ToolStatus::Incomplete;
+            }
+        }
+    }
+
+    fn update_tool(
+        &mut self,
+        record: &Value,
+        tools: &mut HashMap<String, usize>,
+    ) -> Result<(), TurnError> {
+        let id = record
+            .get("toolCallId")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(TurnError::Failed)?;
+        let name = record
+            .get("toolName")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or(TurnError::Failed)?;
+        if record["type"] == "tool_execution_start" {
+            // Some providers reuse a call ID in a later assistant message.
+            // Only overlapping lifecycles are ambiguous; never replace the
+            // already completed transcript entry when a new execution starts.
+            if tools.get(id).is_some_and(|index| matches!(&self.messages[*index], TranscriptEntry::Tool(tool) if tool.status == ToolStatus::Running)) {
+                return Err(TurnError::Failed);
+            }
+            // Pi emits start before tool-specific validation; use its complete
+            // reported args, not model deltas. Validation failures arrive as errors.
+            let args = record.get("args").ok_or(TurnError::Failed)?;
+            let index = self.messages.len();
+            self.replace_entry(
+                index,
+                TranscriptEntry::Tool(ToolAction {
+                    id: id.to_owned(),
+                    name: name.to_owned(),
+                    args: serde_json::to_string_pretty(args).map_err(|_| TurnError::Failed)?,
+                    status: ToolStatus::Running,
+                    progress: Vec::new(),
+                    output: None,
+                }),
+            )?;
+            tools.insert(id.to_owned(), index);
+            return Ok(());
+        }
+        let index = *tools.get(id).ok_or(TurnError::Failed)?;
+        let TranscriptEntry::Tool(previous) = &self.messages[index] else {
+            return Err(TurnError::Failed);
+        };
+        if previous.name != name || previous.status != ToolStatus::Running {
+            return Err(TurnError::Failed);
+        }
+        let mut tool = previous.clone();
+        if record["type"] == "tool_execution_update" {
+            // Validate identity/arguments before applying any partial content.
+            if serde_json::to_string_pretty(record.get("args").ok_or(TurnError::Failed)?)
+                .map_err(|_| TurnError::Failed)?
+                != tool.args
+            {
+                return Err(TurnError::Failed);
+            }
+            let content = tool_content(&record["partialResult"])?;
+            if !content.is_empty() && tool.progress.last() != Some(&content) {
+                if tool.progress.len() >= 4096 {
+                    return Err(TurnError::TranscriptLimit);
+                }
+                tool.progress.push(content);
+            }
+        } else {
+            let error = record
+                .get("isError")
+                .and_then(Value::as_bool)
+                .ok_or(TurnError::Failed)?;
+            tool.output = Some(tool_content(&record["result"])?);
+            tool.status = if error {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Completed
+            };
+        }
+        self.replace_entry(index, TranscriptEntry::Tool(tool))
+    }
+}
+
+/// AgentToolResult.content is the exposed text/image channel. Details and
+/// structuredContent are opaque tool metadata, not generic display summaries.
+/// Images remain fully inspectable as JSON (including mimeType/data), not a
+/// fabricated description. No automatic file reads or remote image loads.
+fn tool_content(result: &Value) -> Result<Vec<String>, TurnError> {
+    let object = result.as_object().ok_or(TurnError::Failed)?;
+    let Some(content) = object.get("content") else {
+        return Ok(Vec::new());
+    }; // untyped JS tools
+    if content.is_null() {
+        return Ok(Vec::new()); // Pi normalizes null/absent untyped tool content to []
+    }
+    let blocks = content.as_array().ok_or(TurnError::Failed)?;
+    if blocks.len() > 4096 {
+        return Err(TurnError::TranscriptLimit);
+    }
+    blocks
+        .iter()
+        .map(|block| match block.get("type").and_then(Value::as_str) {
+            Some("text") => block
+                .get("text")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or(TurnError::Failed),
+            Some("image")
+                if block.get("data").is_some_and(Value::is_string)
+                    && block.get("mimeType").is_some_and(Value::is_string) =>
+            {
+                serde_json::to_string_pretty(block).map_err(|_| TurnError::Failed)
+            }
+            _ => Err(TurnError::Failed),
+        })
+        .collect()
 }
 
 #[derive(Clone, Copy)]
@@ -558,6 +756,7 @@ pub(crate) enum TurnError {
     Provider,
     Failed,
     TimedOut,
+    TranscriptLimit,
 }
 
 impl TurnError {
@@ -574,6 +773,9 @@ impl TurnError {
             }
             Self::Failed => {
                 "Pi stopped or returned an invalid response. This chat's connection is closed; open New Chat to retry. New draft edits are unchanged."
+            }
+            Self::TranscriptLimit => {
+                "Pi transcript exceeded the in-memory safety limit (4 MiB record, 8 MiB turn, or 4096 entries/updates/blocks). Earlier content is retained without truncation; this connection is closed. Inspect the remaining output in Pi. New draft edits are unchanged."
             }
             Self::TimedOut => {
                 "Pi response timed out after five minutes. This chat's connection is closed; open New Chat to retry. New draft edits are unchanged."

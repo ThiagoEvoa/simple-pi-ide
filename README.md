@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders and streaming (SPI-015–SPI-020)
+## Per-chat working folders and streaming and tools (SPI-015–SPI-021)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -114,18 +114,47 @@ previous turns. Pi 1.9 RPC `text_delta` updates append to their indexed text
 block; cumulative `text_end` content and authoritative `message_end` reconcile
 the same displayed message, never append a second accumulated copy. Cumulative
 SDK-style message snapshots are also reconciled without adding their delta
-twice. Thinking/tool content and raw provider diagnostics are not rendered.
+twice. Thinking, unvalidated tool-call deltas, and raw provider diagnostics are not rendered.
 Updates remain attached to their owning chat and turn even when another draft
 is selected. Foreground notifications coalesce bounded snapshots rather than
-queueing every token. The existing 8 MiB per-turn text bound remains enforced.
+queueing every token. Safety bounds apply to text and tools together (see below).
 
 Send becomes available after `agent_settled`, not merely `agent_end`; success
 shows **Pi response complete.** Provider failure, malformed output, or process
-exit retains already received text and shows safe failure guidance. Tool
-presentation, saved-session association, and stop/resume controls belong to
-later cards.
+exit retains already received text and shows safe failure guidance. Saved-session
+association and stop/resume controls belong to later cards.
 Chat content/drafts are runtime-only; project lists and isolated working-context
 metadata are persisted.
+
+Tool execution entries (SPI-021) follow Pi's `tool_execution_start/update/end`
+lifecycle, correlated by `toolCallId`, in call-start order among assistant text.
+Each shows **Running**, **Completed**, or **Error** independently of the overall
+turn. Disconnected/invalid unfinished calls show **Incomplete (no final tool
+result)**, not a forever-running or falsely completed action. Pi may recover
+from a tool error and still complete its turn normally.
+
+Details start **collapsed**. Click the labelled disclosure or focus it with Tab
+and press Enter/Space to inspect complete Pi-reported arguments, each distinct
+exposed `partialResult.content` progress update, and final `result.content`
+(including tool error text). Expanded regions scroll with the pointer or, when
+focused, arrows, Page Up/Down, Home/End. No UI string truncation is applied;
+status remains outside the scroll region. Pi's own upstream tool truncation
+notices/file paths remain intact, but the IDE does not automatically read those
+files. Image content is inspectable as its full JSON MIME/data representation,
+not an image preview. No synthetic image descriptions or progress summaries are
+created. Opaque `details`/`structuredContent` and provider diagnostics are not
+generic display content. Pi 1.9 has no dedicated progress-summary field.
+
+Pi emits execution-start arguments **before** its tool-specific validation;
+these are complete reported arguments, not a claim that execution succeeded.
+Pi validation/rejection errors arrive through the tool error result. Tool
+content can itself be sensitive: it is displayed locally in memory, not logged,
+persisted or sent elsewhere by the IDE; the app never reads credentials to fill
+these entries. RPC safety limits are explicit: 4 MiB per record,
+8 MiB per turn (including retained progress), and 4096 entries/updates/blocks.
+Exceeding a limit closes the connection with visible guidance and retains
+previously admitted content without silently truncating it. Whole-session
+persistence, a command chooser, and run-switching controls are not added.
 
 ### Behavior checks
 
@@ -139,6 +168,7 @@ cargo test --locked --test behavior spi017 -- --nocapture
 cargo test --locked --test behavior spi018 -- --nocapture
 cargo test --locked spi019 -- --nocapture
 cargo test --locked --test behavior spi020 -- --nocapture
+cargo test --locked --test behavior spi021 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
@@ -154,6 +184,8 @@ python3 tests/native_spi019.py
 python3 tests/native_spi019.py --actual-pi /opt/homebrew/bin/pi
 python3 tests/native_spi020.py
 python3 tests/native_spi020.py --actual-pi /opt/homebrew/bin/pi
+python3 tests/native_spi021.py
+python3 tests/native_spi021.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi021-actual
 # Existing pending-readiness native close regression:
 python3 tests/native_spi014.py
 python3 tests/native_spi014.py --actual-pi /opt/homebrew/bin/pi
@@ -253,6 +285,33 @@ Disposable settings/auth/trust/session state remain unchanged. Supplemental
 Cargo Send-path checks cover wire deltas, cumulative snapshots, multiple text
 blocks separated by hidden thinking, provider failure, child exit, and malformed
 output. No tool actions, persistence, or new run-switching controls are added.
+
+SPI-021's native script drives production Send, verifies a tool's running
+arguments and exposed progress before releasing completion, then expands the
+completed long-output and error entries. Exact full args/output are checked via
+native accessibility, Enter/Space disclosure keys are exercised, and output
+geometry after keyboard End proves the final line is visually reachable (Home
+returns to the arguments). Both the scripted executable and **installed Pi
+1.9.0 + a loopback model** passed. The loopback model requests two harmless
+built-in bash calls; Pi, not the model fixture, executes the commands and returns the
+13,608-byte output and deliberate exit-7 error. The same installed Pi CLI's
+`--mode json --print --no-session` trace matches both calls' exact IDs, names,
+arguments, full output and `isError` values. This is a CLI JSON-event comparison,
+not an interactive TUI or VoiceOver walkthrough. The current GPUI/accesskit
+macOS adapter does not export `AXExpanded`; changing Expand/Collapse labels
+convey state instead (the internal accessibility tree retains `aria_expanded`).
+Disposable config stays unchanged; owned children were reaped and an unrelated
+sentinel survived.
+Native exit-0 runs passed all checks. A later actual-Pi run passed tool/CLI
+acceptance but failed normal close with the known `nextResponder` AppKit abort
+below (exit -6). This was freshly reproduced on unchanged main `053a2c4`
+using `native_spi020.py` (two normal passes, then the identical abort). It is
+not fixed by SPI-021, and the script still fails on abnormal close. Optional
+`--evidence-dir` saves the harmless native/CLI traces and comparison report
+outside the source tree. Backend action-path
+checks also cover interleaved/nested call IDs, image JSON/empty results,
+malformed events, mismatched identity, child exit, missing terminal results,
+and transcript limits. No personal credentials or remote model calls are used.
 
 SPI-020 native runs reproduced the intermittent AppKit abort below after
 passing streaming acceptance and reaping the owned child while the unrelated
