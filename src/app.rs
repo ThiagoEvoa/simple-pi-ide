@@ -51,7 +51,9 @@
 //! what is drawn. Each project entry carries a unique [`ElementId`] so every
 //! row keeps its own accessibility node.
 
-use crate::pi::{PiChecks, PiLaunch, PiSession, Readiness, TranscriptEntry, TurnError};
+use crate::pi::{
+    PiChecks, PiLaunch, PiSession, Readiness, StopControl, StopOutcome, TranscriptEntry, TurnError,
+};
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
 use gpui::{
@@ -77,6 +79,7 @@ gpui::actions!(
         SelectRight,
         SelectAll,
         HoldDraft,
+        StopRun,
         FocusNext,
         FocusPrevious,
         ToolUp,
@@ -325,6 +328,10 @@ struct Chat {
     // None while New Chat prepares the context. Errors block Send, never fall back.
     working_context: Option<Result<WorkingContext, String>>,
     pending_send: Option<PendingSend>,
+    // The active run's shared stop handle (SPI-024). None when no run is
+    // active or the lifecycle was arranged by a controlled lifecycle test.
+    stop: Option<StopControl>,
+    run_stopped: bool,
 }
 
 // A warning owns the original click's snapshot, not any edits made afterward.
@@ -351,7 +358,8 @@ struct ChatMessage {
 enum RunState {
     Idle,
     Running,
-    #[allow(dead_code)] // Constructed by controlled lifecycle tests until SPI-024.
+    /// A stop was requested and the run stays visible until Pi confirms the
+    /// cancellation (SPI-024); Send stays unavailable for the whole interval.
     Stopping,
 }
 
@@ -530,6 +538,8 @@ impl RootView {
             connection_lost: false,
             working_context: None,
             pending_send: None,
+            stop: None,
+            run_stopped: false,
         });
         self.prepare_working_context(path.clone(), id, cx);
         self.last_selected_chat.insert(path.clone(), id);
@@ -840,6 +850,45 @@ impl RootView {
         cx.notify();
     }
 
+    /// SPI-024: requests cancellation of the selected chat's active run only.
+    /// Stop and Esc share this path; the run stays visible (Stopping) until Pi
+    /// confirms, and a failed attempt may retry here.
+    fn stop_run(&mut self, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(path)
+            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+        else {
+            return;
+        };
+        if chat.connection_lost {
+            return;
+        }
+        match chat.run_state {
+            RunState::Running => {
+                chat.run_state = RunState::Stopping;
+                if let Some(stop) = &chat.stop {
+                    stop.request();
+                }
+                cx.notify();
+            }
+            RunState::Stopping => {
+                // Retry only a failed attempt; an in-flight confirmation is
+                // neither duplicated nor cancelled.
+                if let Some(stop) = &chat.stop
+                    && stop.outcome() == StopOutcome::Failed
+                {
+                    stop.request();
+                    cx.notify();
+                }
+            }
+            RunState::Idle => {}
+        }
+    }
+
     fn submit_send(&mut self, approved: Option<PendingSend>, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
@@ -949,6 +998,7 @@ impl RootView {
                     return;
                 }
             };
+            let dispatched_stop = StopControl::new();
             let dispatched = this
                 .update(cx, |this, cx| {
                     if this.pi_checks.is_closed() {
@@ -969,6 +1019,8 @@ impl RootView {
                         return None;
                     }
                     chat.run_state = RunState::Running;
+                    chat.stop = Some(dispatched_stop.clone());
+                    chat.run_stopped = false;
                     chat.turn_serial += 1;
                     let turn_serial = chat.turn_serial;
                     let user_index = chat.messages.len();
@@ -1000,10 +1052,15 @@ impl RootView {
             let pending = latest.clone();
             let (mut wake, mut updates) = futures::channel::mpsc::channel(1);
             let run = cx.background_spawn(async move {
-                let result = session.run(&submitted, &active_run, |messages| {
-                    *pending.lock().unwrap() = Some(messages.to_vec());
-                    let _ = wake.try_send(());
-                });
+                let result = session.run(
+                    &submitted,
+                    &active_run,
+                    Some(&dispatched_stop),
+                    |messages| {
+                        *pending.lock().unwrap() = Some(messages.to_vec());
+                        let _ = wake.try_send(());
+                    },
+                );
                 let session = result.usable.then_some(session);
                 // An unusable child has been dropped/reaped before releasing
                 // its path. Settled usable children stay idle between turns.
@@ -1045,8 +1102,11 @@ impl RootView {
                     if !chat.run_state.is_active() || chat.turn_serial != turn_serial {
                         return;
                     }
+                    chat.stop = None;
                     chat.run_state = RunState::Idle;
-                    chat.completed_pi = result.accepted && result.error.is_none();
+                    chat.run_stopped = result.stopped;
+                    chat.completed_pi =
+                        result.accepted && result.error.is_none() && !result.stopped;
                     chat.run_error = result.error;
                     chat.connection_lost = !result.usable;
                     chat.session = session;
@@ -1204,6 +1264,23 @@ impl RootView {
             let has_messages = !chat.messages.is_empty();
             let run_error = chat.run_error;
             let readiness = chat.readiness;
+            let stop = chat.stop.clone();
+            let run_stopped = chat.run_stopped;
+            let stop_outcome = stop.as_ref().map(StopControl::outcome);
+            let stoppable = chat.run_state.is_active() && !chat.connection_lost;
+            let stop_enabled = stop.is_some()
+                && match chat.run_state {
+                    RunState::Running => true,
+                    RunState::Stopping => stop_outcome == Some(StopOutcome::Failed),
+                    RunState::Idle => false,
+                };
+            let stop_description = if !stoppable {
+                "Unavailable: there is no run to stop in this chat"
+            } else if stop_enabled {
+                "Stop this chat's run and wait for Pi to confirm; partial output and file writes are retained"
+            } else {
+                "Unavailable: Pi is already confirming this chat's stop"
+            };
             let message = chat.message.clone();
             let can_send = !message.trim().is_empty()
                 && !busy
@@ -1522,10 +1599,44 @@ impl RootView {
                                         cx.stop_propagation();
                                     }
                                 }))))
+                        .when(stoppable, |view| view.child(
+                            div().id("stop-run").role(gpui::Role::Button)
+                                .aria_label("Stop")
+                                .aria_description(stop_description)
+                                .tab_index(0).tab_stop(stop_enabled)
+                                .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                                .text_color(rgb(TEXT_PRIMARY))
+                                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                .child(text!("Stop"))
+                                .debug_selector(|| "stop-run".to_string())
+                                .when(stop_enabled, |button| button.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx)))
+                                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                            this.stop_run(cx);
+                                            cx.stop_propagation();
+                                        }
+                                    })))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
                             .child(text!(activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Chat content is in memory until you quit.")))),
                 )
+                .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
+                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .id("run-stop-status").role(gpui::Role::Status)
+                        .child(text!(if stop_outcome == Some(StopOutcome::Failed) {
+                            "Stop could not be confirmed — the run stays visible. Press Esc or click Stop to retry."
+                        } else {
+                            "Stopping — waiting for Pi to confirm. Partial output and file writes are retained."
+                        }))
+                        .debug_selector(|| "run-stop-status".to_string()),
+                ))
+                .when(run_stopped && !busy, |view| view.child(
+                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_SECONDARY))
+                        .id("pi-run-stopped").role(gpui::Role::Status)
+                        .child(text!("Run stopped. Partial output and file writes are retained."))
+                        .debug_selector(|| "pi-run-stopped".to_string()),
+                ))
                 .when(chat.completed_pi && !busy, |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_SECONDARY))
                         .id("pi-run-complete").role(gpui::Role::Status)
@@ -1731,6 +1842,7 @@ impl Render for RootView {
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .on_action(cx.listener(|this, _: &StopRun, _, cx| this.stop_run(cx)))
             .size_full()
             .flex()
             .flex_row()
@@ -2073,6 +2185,9 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("cmd-enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("ctrl-enter", HoldDraft, Some("ChatComposer && PiBusy")),
+            // Esc requests the selected chat's stop from anywhere in the window;
+            // the handler no-ops unless that chat has an active run.
+            gpui::KeyBinding::new("escape", StopRun, None),
         ]);
         cx.set_global(ComposerKeyBindings);
     }

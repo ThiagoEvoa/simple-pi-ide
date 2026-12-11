@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders, streaming, tools and activity (SPI-015–SPI-022)
+## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-024)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -122,7 +122,7 @@ queueing every token. Safety bounds apply to text and tools together (see below)
 Send becomes available after `agent_settled`, not merely `agent_end`; success
 shows **Pi response complete.** Provider failure, malformed output, or process
 exit retains already received text and shows safe failure guidance. Saved-session
-association and stop/resume controls belong to later cards.
+association and resume controls belong to later cards.
 Chat content/drafts are runtime-only; project lists and isolated working-context
 metadata are persisted.
 
@@ -133,7 +133,7 @@ original project/chat and turn, not the selected view. Switching via project
 headers or chat rows never cancels a run or redirects its events. Returning to
 a chat after background completion shows its full accumulated transcript and
 completion/error state; its activity indicator clears independently of other
-runs. This does not add stop controls, draft management, or session restore.
+runs. Session restore is not implemented.
 
 Tool execution entries (SPI-021) follow Pi's `tool_execution_start/update/end`
 lifecycle, correlated by `toolCallId`, in call-start order among assistant text.
@@ -367,9 +367,42 @@ reaped on normal native close and an unrelated sentinel survives. Optional
 The focused GPUI test additionally checks Unicode/whitespace, the control's
 accessible reason, and **controlled internal Running/Stopping → Idle lifecycle
 states** through the same composer/navigation/Send paths. This is not a native
-confirmed-Stop test: the Stop action and cancellation protocol belong to
-SPI-024 and are not implemented here. No actual-Pi, remote-provider, or
-VoiceOver claim is made for SPI-023.
+confirmed-Stop test; SPI-024's native scenario below covers cancellation.
+No actual-Pi, remote-provider, or VoiceOver claim is made for SPI-023.
+
+### Stop the selected chat (SPI-024)
+
+Choose **Stop** or press **Esc** in the running chat. Other chats keep running.
+The selected chat stays **Stopping** and draft Send stays unavailable until Pi
+accepts its abort and emits a new aborted settlement, in either order. Settlement
+alone never unlocks Send while the matching acknowledgement is pending. Partial
+output and existing file writes are retained, never rolled back. A rejected abort
+or 60-second confirmation timeout keeps the run visible and offers **Stop / Esc** retry;
+a late confirmation can still settle it. A disconnected Pi is not a confirmed
+stop and requires New Chat. Esc in an idle chat does nothing. Stop does not
+cancel readiness checks or add quit safeguards.
+
+After `cargo build --locked --bin simple-pi-ide`, run:
+
+```sh
+python3 tests/native_spi024.py --evidence-dir /tmp/spi024-native
+# Also run with --scenario ack-first, delayed-ack, ack-timeout,
+# rejected, silent, timeout, or dead.
+```
+
+This scripted-Pi scenario drives native production New Chat / Send / Stop / Esc
+in concurrent A/B chats. The default models Pi 1.9's settlement-before-ack order;
+`ack-first` covers the opposite order. Independent gates force delayed settlement
+or acknowledgement, rejection and retry, silence, confirmation timeout (three
+wall-clock 60-second scenarios), and child exit. Assertions check B's continued
+streaming, A's retained partial output and real sentinel file, unchanged exact
+drafts/inboxes while Send/Enter are blocked, and explicit draft delivery only
+after confirmation. Both timeout orderings retry before late confirmation,
+covering queued idle aborts without spurious settlement of the next turn.
+Earlier runs hit the known AppKit close limitation below after passing card
+assertions; the scripts still require successful cleanup. GPUI coverage
+additionally rejects unsolicited/stale abort events as confirmed stops. No
+actual-Pi/provider, credential, or VoiceOver claim is made for SPI-024.
 
 SPI-020 native runs reproduced the intermittent AppKit abort below after
 passing streaming acceptance and reaping the owned child while the unrelated
