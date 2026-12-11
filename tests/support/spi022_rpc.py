@@ -1,0 +1,59 @@
+#!/usr/bin/python3
+"""Disposable Pi boundary with independent per-chat chunk/settlement gates."""
+import json
+import os
+from pathlib import Path
+import sys
+import time
+
+root = Path(os.environ['SPI022_CONTROL_DIR'])
+assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+selected = {'provider': 'spi022-fixture', 'id': 'concurrent-streams'}
+
+
+def emit(record):
+    print(json.dumps(record), flush=True)
+
+
+def gate(name):
+    (root / (name + '.ready')).touch()
+    deadline = time.monotonic() + 90
+    while not (root / name).exists():
+        if time.monotonic() >= deadline:
+            sys.exit(5)
+        time.sleep(0.01)
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    kind = request['type']
+    if kind == 'get_state':
+        gate(Path.cwd().name + '-startup')
+        data = {'model': selected}
+    elif kind == 'get_available_models':
+        data = {'models': [selected]}
+    elif kind == 'prompt':
+        data = {'disposition': 'started'}
+    else:
+        sys.exit(4)
+    emit({'id': request['id'], 'type': 'response', 'command': kind, 'success': True, 'data': data})
+    if kind != 'prompt':
+        continue
+    owner = request['message'].removeprefix('SPI022 run ')
+    assert owner in ['A', 'B']
+    emit({'type': 'agent_start'})
+    emit({'type': 'message_start', 'message': {'role': 'assistant', 'content': []}})
+    text = ''
+    for index, chunk in enumerate([f'{owner}-first ', f'{owner}-second ', f'{owner}-last.'], 1):
+        gate(f'{owner}-chunk-{index}')
+        text += chunk
+        emit({'type': 'message_update', 'assistantMessageEvent': {
+            'type': 'text_delta', 'contentIndex': 0, 'delta': chunk}})
+    gate(f'{owner}-end')
+    if owner == 'B' and (root / 'fail-B').exists():
+        sys.exit(3)
+    emit({'type': 'message_end', 'message': {'role': 'assistant',
+        'content': [{'type': 'text', 'text': text}], 'stopReason': 'stop'}})
+    emit({'type': 'agent_end'})
+    gate(f'{owner}-settle')
+    emit({'type': 'agent_settled', 'aborted': False})

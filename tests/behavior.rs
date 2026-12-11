@@ -4832,3 +4832,124 @@ for line in sys.stdin:
     );
     assert!(!visible.iter().any(|t| t.contains("PRIVATE-SPI021")));
 }
+
+/// The same production Send/project-header/chat-row paths used by native
+/// SPI-022. Gates are pre-released here so the backend executor can settle;
+/// native_spi022.py separately asserts every concurrent intermediate render.
+#[gpui::test]
+async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with_its_chat(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    for fail_b in [false, true] {
+        let fixture = DisposableFixture::create();
+        let bin = fixture.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = include_str!("support/spi022_rpc.py").replace(
+            "os.environ['SPI022_CONTROL_DIR']",
+            &format!("{:?}", fixture.root().to_str().unwrap()),
+        );
+        std::fs::write(bin.join("pi"), script).unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let a = fixture.root().join("project-a");
+        let b = fixture.root().join("project-b");
+        for path in [&a, &b] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(
+                fixture.root().join(format!(
+                    "{}-startup",
+                    path.file_name().unwrap().to_str().unwrap()
+                )),
+                "",
+            )
+            .unwrap();
+        }
+        for owner in ["A", "B"] {
+            for gate in ["chunk-1", "chunk-2", "chunk-3", "end", "settle"] {
+                std::fs::write(fixture.root().join(format!("{owner}-{gate}")), "").unwrap();
+            }
+        }
+        if fail_b {
+            std::fs::write(fixture.root().join("fail-B"), "").unwrap();
+        }
+        let state = fixture.root().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("projects.json"),
+            serde_json::json!([
+                {"name":"project-a", "path":a},
+                {"name":"project-b", "path":b}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+        let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        for (project, owner) in [("project-entry-0", "A"), ("project-entry-1", "B")] {
+            click_sidebar_item(cx, &mut vctx, project);
+            settle_for_a11y(cx, &mut vctx);
+            let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+            vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            vctx.simulate_input(&format!("SPI022 run {owner}"));
+            settle_for_a11y(cx, &mut vctx);
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+        }
+        for _ in 0..2 {
+            for (selector, owner, other) in [
+                ("project-entry-0", "A", "B"),
+                ("unsent-chat-1", "B", "A"),
+                ("unsent-chat-0", "A", "B"),
+                ("project-entry-1", "B", "A"),
+            ] {
+                click_sidebar_item(cx, &mut vctx, selector);
+                settle_for_a11y(cx, &mut vctx);
+                let visible = read_a11y_texts(cx, *window);
+                let answer = format!("{owner}-first {owner}-second {owner}-last.");
+                assert_eq!(
+                    visible.iter().filter(|text| **text == answer).count(),
+                    1,
+                    "{visible:?}"
+                );
+                assert!(
+                    visible.contains(&format!("SPI022 run {owner}")),
+                    "{visible:?}"
+                );
+                assert!(
+                    !visible.contains(&format!("SPI022 run {other}")),
+                    "{visible:?}"
+                );
+                assert!(
+                    !visible
+                        .iter()
+                        .any(|text| text.starts_with(&format!("{other}-first"))),
+                    "{visible:?}"
+                );
+                let failed = owner == "B" && fail_b;
+                assert_eq!(
+                    visible.iter().any(|text| text == "Pi response complete."),
+                    !failed,
+                    "{visible:?}"
+                );
+                assert_eq!(visible.iter().any(|text| text.starts_with("Pi stopped or returned an invalid response.")), failed, "{visible:?}");
+                assert!(
+                    !visible
+                        .iter()
+                        .any(|text| text.starts_with("Running ·")
+                            || text.starts_with("Checking Pi ·")),
+                    "settled runs must have no activity indicator: {visible:?}"
+                );
+            }
+        }
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
