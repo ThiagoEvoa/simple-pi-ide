@@ -254,12 +254,14 @@ Cargo Send-path checks cover wire deltas, cumulative snapshots, multiple text
 blocks separated by hidden thinking, provider failure, child exit, and malformed
 output. No tool actions, persistence, or new run-switching controls are added.
 
-The SPI-020 native runs still fail their separate normal-close assertion with
-the known AppKit abort below, despite passing streaming acceptance and reaping
-the owned child while the unrelated sentinel survives. This same close abort
-was freshly reproduced with unchanged `main` (`8ff9ced`) using the SPI-015
-native script in an exported disposable base checkout. It is not a streaming
-regression or a passing full native check.
+SPI-020 native runs reproduced the intermittent AppKit abort below after
+passing streaming acceptance and reaping the owned child while the unrelated
+sentinel survived. Those runs failed the separate normal-close assertion;
+subsequent scripted and actual-Pi runs passed the complete checks with exit 0.
+The identical close abort was freshly reproduced with unchanged `main`
+(`8ff9ced`) using the SPI-015 native script in an exported disposable base
+checkout. It is not a streaming regression, and passing later runs do not
+establish that this existing native close limitation is fixed.
 
 **Known native baseline limitation on macOS 27.2.1 / GPUI 0.3:** repeated native
 close checks can abort in AppKit with `NSRangeException` in
