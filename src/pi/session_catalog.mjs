@@ -9,6 +9,9 @@ import { pathToFileURL } from 'node:url';
 
 const absolute = value => typeof value === 'string' && isAbsolute(value);
 const uuid = value => typeof value === 'string' && /^[a-f\d]{8}(-[a-f\d]{4}){3}-[a-f\d]{12}$/i.test(value);
+// Pi 1.9 assertValidSessionId also permits CLI --session-id custom IDs.
+// Saved IDE associations above/below deliberately keep their UUID contract.
+const piSessionId = value => typeof value === 'string' && /^[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?$/.test(value);
 const canonical = async path => {
     try { return await realpath(path); }
     catch (error) { if (error.code === 'ENOENT') return resolve(path); throw error; }
@@ -62,7 +65,7 @@ try {
         const found = new Set(sessions.map(session => resolve(session.path)));
         if (files.some(path => !found.has(resolve(path)))) throw new Error('incomplete Pi enumeration');
         for (const session of sessions) {
-            if (!uuid(session.id) || !absolute(session.path) || !absolute(session.cwd)) throw new Error('invalid Pi identity');
+            if (!piSessionId(session.id) || !absolute(session.path) || !absolute(session.cwd)) throw new Error('invalid Pi identity');
             const cwd = await canonical(session.cwd);
             const binding = associations.get(session.id);
             if (binding) {

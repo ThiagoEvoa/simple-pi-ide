@@ -6186,7 +6186,15 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
         "00000000-0000-4000-8000-000000000002",
         "CLI B",
     );
+    let custom_a = spi030_cli_history(&fixture, &project, "spi030-Custom.id_1", "Custom CLI A");
+    let custom_b = spi030_cli_history(&fixture, &other, "spi030-unrelated-id", "Custom CLI B");
+    // An enumerated store may contain foreign cwd histories (as with a shared
+    // configured store). Their supported custom IDs must not poison A's list.
+    let foreign = custom_a.parent().unwrap().join("foreign.jsonl");
+    std::fs::rename(&custom_b, &foreign).unwrap();
     let cli_bytes = [
+        (custom_a.clone(), std::fs::read(&custom_a).unwrap()),
+        (foreign.clone(), std::fs::read(&foreign).unwrap()),
         (a.clone(), std::fs::read(&a).unwrap()),
         (b.clone(), std::fs::read(&b).unwrap()),
     ];
@@ -6209,10 +6217,25 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
     let before = read_a11y_texts(cx, *window);
     spi030_click(cx, &mut vctx, "resume-pi-session");
     let texts = read_a11y_texts(cx, *window);
-    for expected in ["CLI A", "Scripted IDE session", "Saved IDE association"] {
+    for expected in [
+        "CLI A",
+        "Custom CLI A",
+        "Session: spi030-Custom.id_1",
+        "Scripted IDE session",
+        "Saved IDE association",
+    ] {
         assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
     }
-    assert!(!texts.iter().any(|t| t == "CLI B"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "CLI B" || t == "Custom CLI B" || t.contains("spi030-unrelated-id"))
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("Could not list Pi sessions"))
+    );
     assert!(
         texts
             .iter()
@@ -6220,7 +6243,7 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
     );
     assert_eq!(
         texts.iter().filter(|t| t.starts_with("Session: ")).count(),
-        2
+        3
     );
     spi030_click(cx, &mut vctx, "cancel-resume");
     assert_eq!(
@@ -6248,7 +6271,17 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
         "{texts:?}"
     );
     assert!(texts.iter().any(|t| t == "CLI A"));
-    assert!(!texts.iter().any(|t| t == "CLI B"));
+    assert!(texts.iter().any(|t| t == "Custom CLI A"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "CLI B" || t == "Custom CLI B" || t.contains("spi030-unrelated-id"))
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("Could not list Pi sessions"))
+    );
     spi030_click(cx, &mut vctx, "cancel-resume");
     assert!(
         read_a11y_texts(cx, *reopened)

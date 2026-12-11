@@ -11,6 +11,17 @@ pub(crate) struct SavedSession {
     pub associated: bool,
 }
 
+// Match Pi 1.9 assertValidSessionId, not the UUID-only identity used when
+// creating/binding IDE sessions. Discovery is read-only and also lists CLI IDs.
+fn valid_pi_session_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    bytes.first().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
 const LIMIT: usize = 4 * 1024 * 1024;
 pub(crate) const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
 
@@ -144,17 +155,18 @@ impl PiLaunch {
                         .map(str::to_owned)
                         .ok_or(())
                 };
-                SessionIdentity::from_state(
-                    &json!({"sessionId": row["id"], "sessionFile": row["path"]}),
-                )
-                .ok_or(())?;
+                let id = string("id")?;
+                let path = PathBuf::from(string("path")?);
+                if !valid_pi_session_id(&id) || !path.is_absolute() || path.file_name().is_none() {
+                    return Err(());
+                }
                 let cwd = PathBuf::from(string("cwd")?);
                 if !cwd.is_absolute() {
                     return Err(());
                 }
                 Ok(SavedSession {
-                    id: string("id")?,
-                    path: PathBuf::from(string("path")?),
+                    id,
+                    path,
                     cwd,
                     title: string("title")?,
                     modified: string("modified")?,
@@ -163,5 +175,34 @@ impl PiLaunch {
                 })
             })
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_accepts_pi_cli_ids_without_widening_saved_ide_identities() {
+        for id in [
+            "a",
+            "9",
+            "spi030-Custom.id_1",
+            "00000000-0000-4000-8000-000000000001",
+        ] {
+            assert!(valid_pi_session_id(id), "{id:?}");
+        }
+        for id in [
+            "", ".", "-id", "id_", "../id", "a/b", "a\\b", "a b", "é", "a\0b",
+        ] {
+            assert!(!valid_pi_session_id(id), "{id:?}");
+        }
+        assert!(
+            SessionIdentity::from_state(&json!({
+                "sessionId": "spi030-Custom.id_1", "sessionFile": "/tmp/session.jsonl"
+            }))
+            .is_none(),
+            "CLI discovery must not broaden saved IDE associations"
+        );
     }
 }

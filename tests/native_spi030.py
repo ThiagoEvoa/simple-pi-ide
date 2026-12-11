@@ -5,7 +5,8 @@ cargo build --locked --bin simple-pi-ide
 python3 tests/native_spi030.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi030-actual
 Add --shared to cover a non-Git project. Default is a nested Git project.
 Uses a disposable Pi profile and loopback model; requires GUI/Accessibility.
-Uses real Pi CLI sessions, real IDE Send, Resume/Cancel and native remove/readd.
+Uses real UUID/custom-ID Pi CLI sessions, IDE Send, Resume/Cancel and native remove/readd.
+Custom stores also contain an unrelated custom-ID session that must not block listing.
 Opening/resuming a listed session remains out of scope (SPI-031).
 """
 import argparse
@@ -134,15 +135,21 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
         def check_list(stage):
             action('click', project.name)
             action('click', 'Resume Pi Session')
-            tree = observe(stage, lambda t: binding['session_id'] in t and 'SPI030 CLI A' in t)
+            tree = observe(stage, lambda t: binding['session_id'] in t and 'SPI030 CLI A' in t
+                           and 'SPI030 Custom CLI A' in t)
             assert 'SPI030 CLI B' not in tree and cli_b['id'] not in tree, tree
+            assert 'SPI030 Custom CLI B' not in tree and custom_b['id'] not in tree, tree
+            assert cli_a['id'] in tree and custom_a['id'] in tree, tree
+            assert f'Working folder: {project}' in tree, tree
+            assert 'Could not list Pi sessions' not in tree, tree
             assert f"Working folder: {cwd}" in tree, tree
             assert 'Saved IDE association' in tree
-            assert tree.count('Session: ') == 2, tree
+            assert tree.count('Session: ') == 3, tree
             action('click', 'Cancel')
             after = observe(stage + ' cancel without imports', lambda t: 'Resume Pi Session' in t
                             and 'Project: ' not in t)
             assert 'SPI030 CLI A' not in after and 'SPI030 CLI B' not in after
+            assert 'SPI030 Custom CLI A' not in after and 'SPI030 Custom CLI B' not in after
             assert 'Chat 2' not in after
 
         def check_retained(stage):
@@ -168,9 +175,10 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
         other.mkdir()
         (other / 'marker.txt').write_text('SPI030 CLI B content')
 
-        def create_cli(folder, name):
+        def create_cli(folder, name, session_id=None):
             before = set(session_store.rglob('*.jsonl'))
-            result = subprocess.run([str(args.actual_pi), '--print', '--name', name, 'Read marker.txt'],
+            result = subprocess.run([str(args.actual_pi), '--print', '--name', name,
+                                     *(['--session-id', session_id] if session_id else []), 'Read marker.txt'],
                                     cwd=folder, env=env, capture_output=True, timeout=90)
             (args.evidence_dir / (name.replace(' ', '-') + '.log')).write_bytes(result.stdout + result.stderr)
             assert result.returncode == 0, 'disposable Pi CLI failed; see evidence'
@@ -180,18 +188,27 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
             data = path.read_bytes()
             header = json.loads(data.splitlines()[0])
             assert header['cwd'] == str(folder)
+            if session_id:
+                assert header['id'] == session_id
+            observations.append({'stage': 'actual CLI-created history', 'header': header})
+            save()
             cli_histories[path] = data
             return header
 
         cli_a = create_cli(project, 'SPI030 CLI A')
         cli_b = create_cli(other, 'SPI030 CLI B')
+        custom_a = create_cli(project, 'SPI030 Custom CLI A', 'spi030-Custom.id_1')
+        custom_b = create_cli(other, 'SPI030 Custom CLI B', 'spi030-unrelated-id')
         action('click', 'Resume Pi Session')
-        tree = observe('actual CLI A listed without unrelated CLI B', lambda t: 'SPI030 CLI A' in t)
+        tree = observe('actual UUID/custom CLI A listed without unrelated UUID/custom CLI B',
+                       lambda t: 'SPI030 CLI A' in t and 'SPI030 Custom CLI A' in t)
         assert cli_a['id'] in tree and cli_b['id'] not in tree and 'SPI030 CLI B' not in tree
-        assert tree.count('Session: ') == 1, tree
+        assert custom_a['id'] in tree and custom_b['id'] not in tree and 'SPI030 Custom CLI B' not in tree
+        assert 'Could not list Pi sessions' not in tree
+        assert tree.count('Session: ') == 2, tree
         action('click', 'Cancel')
         tree = observe('cancel CLI listing without sidebar import', lambda t: 'No chat selected' in t)
-        assert 'SPI030 CLI A' not in tree and 'Unsent chat' not in tree
+        assert 'SPI030 CLI A' not in tree and 'SPI030 Custom CLI A' not in tree and 'Unsent chat' not in tree
         action('click', 'New Chat')
         tree = observe('prepared working context and Pi defaults', lambda t:
                        'Next prompt model: spi030-local/fixture-reader' in t and
@@ -200,7 +217,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                         if line.startswith('Effective working path: ')))
         assert cwd == project if args.shared else cwd != project and cwd.name == project.name
         assert not (state / 'session-associations').exists(), 'preview must not bind or save a session'
-        assert len(list(session_store.rglob('*.jsonl'))) == 2, 'preview must not save history'
+        assert len(list(session_store.rglob('*.jsonl'))) == 4, 'preview must not save history'
         action('click', 'Message composer')
         subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "Read marker.txt"'],
                        check=True, capture_output=True)
@@ -315,7 +332,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                              'limits': 'Listing only; session opening remains SPI-031. No remote-provider or VoiceOver claim'})
         save()
         print(f'PASS SPI030 actual Pi/native {"shared" if args.shared else "nested-isolated"}: session identity, '
-              f'CLI A/B scoping, IDE listing, cancel/no imports, empty/error/retry, native remove/readd, unchanged histories; evidence {args.evidence_dir}')
+              f'UUID/custom CLI A/B scoping, IDE listing, cancel/no imports, empty/error/retry, native remove/readd, unchanged histories; evidence {args.evidence_dir}')
 
 
 if __name__ == '__main__':
