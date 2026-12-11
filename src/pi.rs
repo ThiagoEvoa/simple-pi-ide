@@ -69,9 +69,43 @@ impl PiLaunch {
             })
     }
 
-    pub(crate) fn start(&self, run: &PiRun) -> Result<PiSession, Readiness> {
-        let mut session = self.open(&run.cwd, &run.checks)?;
-        session.selections = Some(session.read_selections()?);
+    /// Prepare exactly one captured Send. All readiness RPCs share a deadline;
+    /// the UI may change its next-model intent while this snapshot is checked.
+    pub(crate) fn prepare(
+        &self,
+        run: &PiRun,
+        existing: Option<PiSession>,
+        model: Option<&PiModel>,
+    ) -> Result<PiSession, Box<PreparationFailure>> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let had_session = existing.is_some();
+        let mut session = match existing {
+            Some(session) => session,
+            None => self
+                .open(&run.cwd, &run.checks)
+                .map_err(PreparationFailure::without_catalog)?,
+        };
+        session.selections = Some(
+            session
+                .read_selections(deadline)
+                .map_err(PreparationFailure::without_catalog)?,
+        );
+        if let Some(model) = model
+            && let Err(error) = session.select_model(model, deadline)
+        {
+            // A rejected/removed selection is not a lost conversation. Keep
+            // the idle session for retry; its state is revalidated next Send.
+            // Catalog validation succeeded independently of applying the user's
+            // intent. Return those choices even when no session can be retained.
+            let selections = session.selections.clone();
+            let retained = (had_session && matches!(error, Readiness::ProviderUnavailable))
+                .then(|| Box::new(session));
+            return Err(Box::new(PreparationFailure {
+                session: retained,
+                selections,
+                error,
+            }));
+        }
         Ok(session)
     }
 
@@ -79,11 +113,12 @@ impl PiLaunch {
     /// reserves a writer slot. The temporary, window-owned child is reaped on
     /// return; Send opens and validates its own actual conversation again.
     pub(crate) fn inspect(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSelections, Readiness> {
-        self.open(cwd, checks)?.read_selections()
+        self.open(cwd, checks)?
+            .read_selections(Instant::now() + Duration::from_secs(15))
     }
 
     fn open(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSession, Readiness> {
-        // Only start(run) may launch a conversation that can submit prompts.
+        // Only prepare(run) may launch a conversation that can submit prompts.
         // A restored relative path must never resolve against the app's cwd.
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(Readiness::WorkingFolderUnavailable);
@@ -304,8 +339,50 @@ impl PiSession {
             .expect("validated session selections")
     }
 
-    fn read_selections(&mut self) -> Result<PiSelections, Readiness> {
-        let deadline = Instant::now() + Duration::from_secs(15);
+    /// Called only at the idle Send boundary, with that click's model snapshot.
+    /// Never issue set_model while run() owns this session's stream.
+    fn select_model(&mut self, model: &PiModel, deadline: Instant) -> Result<(), Readiness> {
+        let current = self.selections();
+        if !current.models.contains(model) {
+            return Err(Readiness::ProviderUnavailable);
+        }
+        if current.model.as_ref() != Some(model) {
+            let id = format!("ide-set-model-{}", self.next_request);
+            self.next_request += 1;
+            self.write(
+                json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
+                deadline,
+            )
+            .map_err(readiness_error)?;
+            loop {
+                let record = self.read(deadline).map_err(readiness_error)?;
+                if record.get("id").and_then(Value::as_str) != Some(&id) {
+                    continue;
+                }
+                if record.get("type").and_then(Value::as_str) != Some("response")
+                    || record.get("command").and_then(Value::as_str) != Some("set_model")
+                    || record.get("success").and_then(Value::as_bool) != Some(true)
+                    || record.get("data").and_then(PiModel::parse).as_ref() != Some(model)
+                {
+                    return Err(Readiness::ProviderUnavailable);
+                }
+                break;
+            }
+        } else {
+            return Ok(());
+        }
+        // Pi may adjust thinking support with the model. Read its effective
+        // values rather than invent a level or carry stale availability.
+        let selections = self.read_selections(deadline)?;
+        let applied = selections.model.as_ref() == Some(model);
+        self.selections = Some(selections);
+        if !applied {
+            return Err(Readiness::ProviderUnavailable);
+        }
+        Ok(())
+    }
+
+    fn read_selections(&mut self, deadline: Instant) -> Result<PiSelections, Readiness> {
         for (id, command) in [
             ("ide-state", "get_state"),
             ("ide-models", "get_available_models"),
@@ -961,6 +1038,24 @@ impl PiModel {
 
     pub(crate) fn label(&self) -> String {
         format!("{}/{}", self.provider, self.id)
+    }
+}
+
+/// Readiness and choices are independent: a failed selection must not hide
+/// the validated alternatives, including on the very first Send.
+pub(crate) struct PreparationFailure {
+    pub(crate) session: Option<Box<PiSession>>,
+    pub(crate) selections: Option<PiSelections>,
+    pub(crate) error: Readiness,
+}
+
+impl PreparationFailure {
+    fn without_catalog(error: Readiness) -> Box<Self> {
+        Box::new(Self {
+            session: None,
+            selections: None,
+            error,
+        })
     }
 }
 
