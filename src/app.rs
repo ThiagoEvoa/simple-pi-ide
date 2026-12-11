@@ -51,7 +51,7 @@
 //! what is drawn. Each project entry carries a unique [`ElementId`] so every
 //! row keeps its own accessibility node.
 
-use crate::pi::{PiChecks, PiLaunch, PiSession, Readiness, TurnError};
+use crate::pi::{PiChecks, PiLaunch, PiSession, Readiness, TranscriptEntry, TurnError};
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
 use gpui::{
@@ -77,7 +77,15 @@ gpui::actions!(
         SelectRight,
         SelectAll,
         FocusNext,
-        FocusPrevious
+        FocusPrevious,
+        ToolUp,
+        ToolDown,
+        ToolLeft,
+        ToolRight,
+        ToolPageUp,
+        ToolPageDown,
+        ToolHome,
+        ToolEnd
     ]
 );
 struct ComposerKeyBindings;
@@ -305,6 +313,7 @@ struct Chat {
     running_pi: bool,
     session: Option<PiSession>,
     messages: Vec<ChatMessage>,
+    tool_details: HashMap<usize, ToolDetails>,
     run_error: Option<TurnError>,
     completed_pi: bool,
     turn_serial: u64,
@@ -320,18 +329,24 @@ struct PendingSend {
     prompt: String,
 }
 
+struct ToolDetails {
+    expanded: bool,
+    scroll: gpui::ScrollHandle,
+    focus: FocusHandle,
+}
+
 struct ChatMessage {
+    entry: TranscriptEntry,
     role: &'static str,
-    text: String,
 }
 
 impl Chat {
-    fn replace_turn_text(&mut self, start: usize, messages: Vec<String>) {
+    fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
         self.messages.truncate(start);
         self.messages.extend(
             messages
                 .into_iter()
-                .map(|text| ChatMessage { role: "Pi", text }),
+                .map(|entry| ChatMessage { role: "Pi", entry }),
         );
     }
 }
@@ -457,6 +472,7 @@ impl RootView {
             running_pi: false,
             session: None,
             messages: Vec::new(),
+            tool_details: HashMap::new(),
             run_error: None,
             completed_pi: false,
             turn_serial: 0,
@@ -908,7 +924,7 @@ impl RootView {
                     let user_index = chat.messages.len();
                     chat.messages.push(ChatMessage {
                         role: "You",
-                        text: prompt.clone(),
+                        entry: TranscriptEntry::Text(prompt.clone()),
                     });
                     // Preserve edits made during readiness. Clear only the submitted
                     // snapshot, never a newer draft or another chat's selection.
@@ -944,7 +960,7 @@ impl RootView {
                 drop(active_run);
                 (session, result)
             });
-            let assistant_start = user_index + 1;
+            let response_start = user_index + 1;
             while updates.next().await.is_some() {
                 let snapshot = latest.lock().unwrap().take();
                 if let Some(messages) = snapshot {
@@ -958,7 +974,7 @@ impl RootView {
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                             .filter(|chat| chat.running_pi && chat.turn_serial == turn_serial)
                         {
-                            chat.replace_turn_text(assistant_start, messages);
+                            chat.replace_turn_entries(response_start, messages);
                             cx.notify();
                         }
                     });
@@ -993,9 +1009,9 @@ impl RootView {
                             chat.message = prompt;
                         }
                     }
-                    // Final result replaces only this turn's assistant rows,
+                    // Final result replaces only this turn's response rows,
                     // including any snapshot coalesced just before completion.
-                    chat.replace_turn_text(assistant_start, result.messages);
+                    chat.replace_turn_entries(response_start, result.messages);
                     if restored && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
                         this.reset_composer_selection();
                     }
@@ -1004,6 +1020,63 @@ impl RootView {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn toggle_tool(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+            && matches!(
+                chat.messages.get(index).map(|message| &message.entry),
+                Some(TranscriptEntry::Tool(_))
+            )
+        {
+            let details = chat
+                .tool_details
+                .entry(index)
+                .or_insert_with(|| ToolDetails {
+                    expanded: false,
+                    scroll: gpui::ScrollHandle::new(),
+                    focus: cx.focus_handle().tab_index(0).tab_stop(true),
+                });
+            details.expanded = !details.expanded;
+            cx.notify();
+        }
+    }
+
+    fn scroll_tool(&mut self, index: usize, key: &str, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(scroll) = self
+            .chats
+            .get(path)
+            .and_then(|chats| chats.iter().find(|chat| chat.id == *id))
+            .and_then(|chat| chat.tool_details.get(&index))
+            .filter(|details| details.expanded)
+            .map(|details| &details.scroll)
+        else {
+            return;
+        };
+        let mut offset = scroll.offset();
+        match key {
+            "up" => offset.y += px(24.),
+            "down" => offset.y -= px(24.),
+            "left" => offset.x += px(24.),
+            "right" => offset.x -= px(24.),
+            "pageup" => offset.y += scroll.bounds().size.height,
+            "pagedown" => offset.y -= scroll.bounds().size.height,
+            "home" => offset = gpui::point(px(0.), px(0.)),
+            "end" => offset = -scroll.max_offset(),
+            _ => return,
+        }
+        offset.x = offset.x.clamp(-scroll.max_offset().x, px(0.));
+        offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
+        scroll.set_offset(offset);
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -1135,14 +1208,65 @@ impl RootView {
                 .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
                     .child(text!(format!("Effective working path: {effective_path}"))))
                 .child(
-                    div().id("chat-transcript").debug_selector(|| "chat-transcript".to_string())
+                    div().id("chat-transcript").role(gpui::Role::Group).aria_label("Chat transcript").debug_selector(|| "chat-transcript".to_string())
                         .flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
                         .text_sm().text_color(rgb(TEXT_PRIMARY))
                         .when(!has_messages, |view| view.child(text!("New chat · not sent")))
                         .children(chat.messages.iter().enumerate().map(|(index, message)| {
-                            div().id(format!("message-{index}")).flex_none().w_full().flex().flex_col().gap_1()
-                                .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role)))
-                                .child(text!(message.text.clone()))
+                            let row = div().id(format!("message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
+                            match &message.entry {
+                                TranscriptEntry::Text(value) => row
+                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role)))
+                                    .child(text!(value.clone())),
+                                TranscriptEntry::Tool(tool) => {
+                                    let details = chat.tool_details.get(&index).filter(|details| details.expanded);
+                                    let expanded = details.is_some();
+                                    let label = format!("{} {} tool {}", if expanded { "Collapse" } else { "Expand" }, tool.name, tool.id);
+                                    row.border_1().border_color(rgb(0x44464d)).rounded_sm().p_2()
+                                        .child(div().id(format!("tool-toggle-{index}"))
+                                            .debug_selector(move || format!("tool-toggle-{index}"))
+                                            .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
+                                            .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
+                                            .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
+                                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                            .child(text!(label))
+                                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
+                                        .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
+                                            .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
+                                        .when_some(details, |row, details| row.child(
+                                            div().id(format!("tool-details-{index}"))
+                                                .debug_selector(move || format!("tool-details-{index}"))
+                                                .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
+                                                .aria_description("Full content. Scroll with arrow keys, Page Up, Page Down, Home or End. Tab returns to other controls.")
+                                                .tab_index(0).tab_stop(true)
+                                                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                                .track_focus(&details.focus)
+                                                .key_context("ToolDetails")
+                                                .on_action(cx.listener(move |this, _: &ToolUp, _, cx| this.scroll_tool(index, "up", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolDown, _, cx| this.scroll_tool(index, "down", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolLeft, _, cx| this.scroll_tool(index, "left", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolRight, _, cx| this.scroll_tool(index, "right", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolPageUp, _, cx| this.scroll_tool(index, "pageup", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolPageDown, _, cx| this.scroll_tool(index, "pagedown", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolHome, _, cx| this.scroll_tool(index, "home", cx)))
+                                                .on_action(cx.listener(move |this, _: &ToolEnd, _, cx| this.scroll_tool(index, "end", cx)))
+                                                .track_scroll(&details.scroll)
+                                                .max_h(px(180.)).w_full().min_w_0().overflow_scroll()
+                                                .flex().flex_col().gap_2().font_family("Menlo")
+                                                .child(div().flex_none().child(text!("Arguments (Pi-reported)")))
+                                                .child(div().flex_none().child(text!(tool.args.clone())))
+                                                .children(tool.progress.iter().enumerate().map(|(update, blocks)| {
+                                                    div().id(format!("progress-{update}")).flex_none().flex().flex_col().gap_1()
+                                                        .child(text!(format!("Progress update {}", update + 1)))
+                                                        .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone()))))
+                                                }))
+                                                .when_some(tool.output.as_ref(), |details, blocks| details
+                                                    .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
+                                                    .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
+                                                    .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
+                                        ))
+                                }
+                            }
                         })),
                 )
                 .child(
@@ -1847,6 +1971,14 @@ pub fn open_main_window_with_pi(
         cx.bind_keys([
             gpui::KeyBinding::new("tab", FocusNext, None),
             gpui::KeyBinding::new("shift-tab", FocusPrevious, None),
+            gpui::KeyBinding::new("up", ToolUp, Some("ToolDetails")),
+            gpui::KeyBinding::new("down", ToolDown, Some("ToolDetails")),
+            gpui::KeyBinding::new("left", ToolLeft, Some("ToolDetails")),
+            gpui::KeyBinding::new("right", ToolRight, Some("ToolDetails")),
+            gpui::KeyBinding::new("pageup", ToolPageUp, Some("ToolDetails")),
+            gpui::KeyBinding::new("pagedown", ToolPageDown, Some("ToolDetails")),
+            gpui::KeyBinding::new("home", ToolHome, Some("ToolDetails")),
+            gpui::KeyBinding::new("end", ToolEnd, Some("ToolDetails")),
             gpui::KeyBinding::new("backspace", Backspace, Some("ChatComposer")),
             gpui::KeyBinding::new("delete", Delete, Some("ChatComposer")),
             gpui::KeyBinding::new("left", Left, Some("ChatComposer")),

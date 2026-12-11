@@ -28,6 +28,16 @@ func find(_ element: AXUIElement, _ label: String) -> AXUIElement? {
     return nil
 }
 
+func findLast(_ element: AXUIElement, _ label: String) -> AXUIElement? {
+    for child in (attr(element, kAXChildrenAttribute) as? [AXUIElement] ?? []).reversed() {
+        if let match = findLast(child, label) { return match }
+    }
+    if [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains(where: {
+        (attr(element, $0) as? String) == label
+    }) { return element }
+    return nil
+}
+
 if action == "click" {
     NSRunningApplication(processIdentifier: pid)?.activate(options: [])
     Thread.sleep(forTimeInterval: 0.1)
@@ -51,6 +61,33 @@ if action == "click" {
         event.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: 0.15)
     }
+} else if action == "scroll" || action == "bounds" || action == "bounds-last" {
+    let parts = argument.components(separatedBy: "\t")
+    guard let element = (action == "bounds-last" ? findLast(app, parts[0]) : find(app, parts[0])),
+          let position = attr(element, kAXPositionAttribute),
+          let size = attr(element, kAXSizeAttribute) else {
+        fatalError("No accessible scroll/bounds target: \(parts[0])")
+    }
+    var origin = CGPoint.zero
+    var dimensions = CGSize.zero
+    AXValueGetValue(position as! AXValue, .cgPoint, &origin)
+    AXValueGetValue(size as! AXValue, .cgSize, &dimensions)
+    if action == "bounds" || action == "bounds-last" {
+        print("[\(origin.x),\(origin.y),\(dimensions.width),\(dimensions.height)]")
+    } else {
+        let point = CGPoint(x: parts[0] == "Chat transcript" ? origin.x + 2 : origin.x + dimensions.width / 2, y: origin.y + dimensions.height / 2)
+        CGEvent(mouseEventSource: nil, mouseType: .mouseMoved,
+                mouseCursorPosition: point, mouseButton: .left)?.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.1)
+        CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                wheel1: Int32(parts[1])!, wheel2: 0, wheel3: 0)?.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.2)
+    }
+} else if action == "expanded" {
+    guard let element = find(app, argument) else { fatalError("No disclosure: \(argument)") }
+    if let expanded = attr(element, kAXExpandedAttribute) as? NSNumber {
+        print(expanded.boolValue ? "true" : "false")
+    } else { print("unavailable") }
 } else if action == "close" {
     guard let windows = attr(app, kAXWindowsAttribute) as? [AXUIElement],
           let window = windows.first, let button = attr(window, kAXCloseButtonAttribute) else {

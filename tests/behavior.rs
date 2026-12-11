@@ -4555,3 +4555,280 @@ async fn spi020_send_keeps_streamed_text_once_and_previous_turn_on_failure(
         }
     }
 }
+
+#[gpui::test]
+async fn spi021_send_expands_full_tool_arguments_output_error_and_exposed_progress(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = include_str!("support/spi021_rpc.py").replace(
+        "os.environ['SPI021_CONTROL_DIR']",
+        &format!("{:?}", fixture.root().to_str().unwrap()),
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    for gate in ["progress", "finish", "settle"] {
+        std::fs::write(fixture.root().join(gate), "").unwrap();
+    }
+    let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    for expected in [
+        "Before tools",
+        "bash · Completed",
+        "bash · Error",
+        "After tools",
+        "Expand bash tool long",
+        "Expand bash tool fail",
+    ] {
+        assert!(
+            visible.iter().any(|text| text == expected),
+            "missing {expected}: {visible:?}"
+        );
+    }
+    assert!(
+        !visible
+            .iter()
+            .any(|text| text.contains("OUTPUT-END") || text.contains("ARGS-END")),
+        "details must default collapsed"
+    );
+    for (selector, label) in [("tool-toggle-3", "fail"), ("tool-toggle-2", "long")] {
+        let transcript = vctx.debug_bounds("chat-transcript").unwrap();
+        vctx.simulate_event(gpui::ScrollEvent {
+            position: transcript.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                gpui::px(if label == "fail" { -10000. } else { 10000. }),
+            )),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        settle_for_a11y(cx, &mut vctx);
+        let bounds = vctx.debug_bounds(selector).expect(label);
+        vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+    }
+    let visible = read_a11y_texts(cx, *window);
+    let output = (0..120)
+        .map(|i| format!("SPI021 line {i:03} {}", "safe-output-".repeat(8)))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\nOUTPUT-END";
+    let args = serde_json::to_string_pretty(&serde_json::json!({"command":"printf harmless-output", "fixture": "argument-".repeat(80) + "ARGS-END"})).unwrap();
+    for expected in [
+        args.as_str(),
+        output.as_str(),
+        "SPI021 deliberate harmless failure\nCommand exited with code 7",
+        "SPI021 exposed progress: first batch",
+        "SPI021 exposed progress: last batch",
+    ] {
+        assert_eq!(
+            visible
+                .iter()
+                .filter(|text| text.as_str() == expected)
+                .count(),
+            1,
+            "missing or duplicate {expected}: {visible:?}"
+        );
+    }
+    assert!(!visible.iter().any(|text| text.contains("STALE-SPI021")
+        || text.contains("SPI021-INTERNAL")
+        || text.contains("SPI021-INCOMPLETE")));
+    let before = visible.iter().position(|t| t == "Before tools").unwrap();
+    let long = visible
+        .iter()
+        .position(|t| t == "bash · Completed")
+        .unwrap();
+    let fail = visible.iter().position(|t| t == "bash · Error").unwrap();
+    let after = visible.iter().position(|t| t == "After tools").unwrap();
+    assert!(
+        before < long && long < fail && fail < after,
+        "ordered transcript: {visible:?}"
+    );
+    // Keyboard disclosure must preserve full data after collapsing/reopening.
+    let toggle = vctx.debug_bounds("tool-toggle-2").unwrap();
+    vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(!read_a11y_texts(cx, *window).iter().any(|t| t == &output));
+    vctx.simulate_keystrokes("enter");
+    vctx.simulate_event(gpui::KeyUpEvent {
+        keystroke: gpui::Keystroke::parse("enter").unwrap(),
+    });
+    settle_for_a11y(cx, &mut vctx);
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == &output));
+}
+
+#[gpui::test]
+async fn spi021_interrupted_invalid_or_oversized_tool_keeps_inspectable_partial_content(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    for failure in ["exit", "malformed", "mismatched", "settled", "limit"] {
+        let fixture = DisposableFixture::create();
+        let bin = fixture.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let script = include_str!("support/spi021_rpc.py").replace(
+            "os.environ['SPI021_CONTROL_DIR']",
+            &format!("{:?}", fixture.root().to_str().unwrap()),
+        );
+        std::fs::write(bin.join("pi"), script).unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(fixture.root().join("failure-mode"), failure).unwrap();
+        for gate in ["progress", "finish"] {
+            std::fs::write(fixture.root().join(gate), "").unwrap();
+        }
+        let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible
+                .iter()
+                .any(|t| t == "bash · Incomplete (no final tool result)"),
+            "{failure}: {visible:?}"
+        );
+        let error = if failure == "limit" {
+            "Pi transcript exceeded the in-memory safety limit"
+        } else {
+            "Pi stopped or returned an invalid response."
+        };
+        assert!(
+            visible.iter().any(|t| t.starts_with(error)),
+            "{failure}: {visible:?}"
+        );
+        assert!(!visible.iter().any(|t| t == "Running…"
+            || t == "Pi response complete."
+            || t.contains("UNVALIDATED-SPI021")));
+        let transcript = vctx.debug_bounds("chat-transcript").unwrap();
+        vctx.simulate_event(gpui::ScrollEvent {
+            position: transcript.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-10000.))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        settle_for_a11y(cx, &mut vctx);
+        let toggle = vctx.debug_bounds("tool-toggle-2").unwrap();
+        vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible
+                .iter()
+                .any(|t| t == "SPI021 exposed progress: first batch")
+        );
+        assert!(visible.iter().any(|t| t.ends_with("ARGS-END\"\n}")));
+        assert!(!visible.iter().any(|t| t.contains("SPI021-INTERNAL")));
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi021_interleaved_tools_keep_call_identity_and_inspectable_nontext_content(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = r#"#!/usr/bin/python3
+import json, sys
+def emit(v): print(json.dumps(v), flush=True)
+model = {'provider': 'fixture', 'id': 'interleaved'}
+for line in sys.stdin:
+    r = json.loads(line)
+    data = {'model':model} if r['type'] == 'get_state' else {'models':[model]}
+    emit({'id':r['id'], 'type':'response', 'command':r['type'], 'success':True, 'data':data})
+    if r['type'] != 'prompt': continue
+    emit({'type':'tool_execution_start','toolCallId':'outer','toolName':'one','args':{'choice':'first'}})
+    emit({'type':'tool_execution_start','toolCallId':'inner','toolName':'two','args':{'choice':'second'}, 'parentToolCallId':'outer'})
+    emit({'type':'tool_execution_update','toolCallId':'inner','toolName':'two','args':{'choice':'second'},'partialResult':{'content':[{'type':'text','text':'Second tool progress'}]}})
+    emit({'type':'tool_execution_end','toolCallId':'inner','toolName':'two','isError':True,'result':{'content':[{'type':'text','text':'Second tool rejected'}]}})
+    emit({'type':'tool_execution_end','toolCallId':'outer','toolName':'one','isError':False,'result':{'content':[{'type':'image','mimeType':'image/png','data':'iVBORw0KGgo='}], 'details':{'summary':'PRIVATE-SPI021'}}})
+    emit({'type':'tool_execution_start','toolCallId':'empty','toolName':'three','args':{}})
+    emit({'type':'tool_execution_end','toolCallId':'empty','toolName':'three','isError':False,'result':{'content':None}})
+    emit({'type':'tool_execution_start','toolCallId':'outer','toolName':'one','args':{'choice':'retry'}})
+    emit({'type':'tool_execution_end','toolCallId':'outer','toolName':'one','isError':False,'result':{'content':[{'type':'text','text':'Reused ID result'}]}})
+    emit({'type':'agent_settled','aborted':False})
+"#;
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    let outer = visible.iter().position(|t| t == "one · Completed").unwrap();
+    let inner = visible.iter().position(|t| t == "two · Error").unwrap();
+    let empty = visible
+        .iter()
+        .position(|t| t == "three · Completed")
+        .unwrap();
+    assert!(
+        outer < inner && inner < empty,
+        "call-start order, not result completion order: {visible:?}"
+    );
+    assert!(
+        !visible
+            .iter()
+            .any(|t| t.contains("Second tool rejected") || t.contains("iVBOR"))
+    );
+    for selector in [
+        "tool-toggle-4",
+        "tool-toggle-3",
+        "tool-toggle-2",
+        "tool-toggle-1",
+    ] {
+        let transcript = vctx.debug_bounds("chat-transcript").unwrap();
+        let target = vctx.debug_bounds(selector).unwrap();
+        vctx.simulate_event(gpui::ScrollEvent {
+            position: transcript.origin + gpui::point(gpui::px(1.), transcript.size.height / 2.),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                transcript.center().y - target.center().y,
+            )),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        settle_for_a11y(cx, &mut vctx);
+        let bounds = vctx.debug_bounds(selector).unwrap();
+        assert!(
+            transcript.contains(&bounds.center()),
+            "disclosure reachable by scrolling: {bounds:?} in {transcript:?}"
+        );
+        vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+    }
+    let visible = read_a11y_texts(cx, *window);
+    for value in [
+        "Second tool rejected",
+        "Second tool progress",
+        "Reused ID result",
+        "(No content returned by Pi)",
+    ] {
+        assert!(visible.iter().any(|t| t == value), "{visible:?}");
+    }
+    let image = serde_json::to_string_pretty(
+        &serde_json::json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgo="}),
+    )
+    .unwrap();
+    assert!(
+        visible.iter().any(|t| t == &image),
+        "non-text data remains inspectable, not an invented image summary"
+    );
+    assert!(!visible.iter().any(|t| t.contains("PRIVATE-SPI021")));
+}
