@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-024)
+## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-025)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -87,7 +87,8 @@ editable and are never queued or sent automatically. A rejected prompt is
 retained, with acceptance status shown; provider errors use safe guidance rather
 than raw diagnostics. A lost connection requires New Chat (the transcript is
 still inspectable). Readiness is bounded to 15 seconds and a response to five
-minutes. Normal close/Quit stops and reaps only window-owned Pi children.
+minutes. Quit/close uses the active-run guard below (SPI-025). Only window-owned Pi
+children are reaped after confirmation; unrelated processes are never targeted.
 
 Before starting another run in the **same canonical effective folder**, Send
 shows an inline **Continue / Cancel** warning. Cancel starts no Pi child and
@@ -380,7 +381,7 @@ output and existing file writes are retained, never rolled back. A rejected abor
 or 60-second confirmation timeout keeps the run visible and offers **Stop / Esc** retry;
 a late confirmation can still settle it. A disconnected Pi is not a confirmed
 stop and requires New Chat. Esc in an idle chat does nothing. Stop does not
-cancel readiness checks or add quit safeguards.
+cancel readiness checks; app quit safeguards are described below (SPI-025).
 
 After `cargo build --locked --bin simple-pi-ide`, run:
 
@@ -403,6 +404,56 @@ Earlier runs hit the known AppKit close limitation below after passing card
 assertions; the scripts still require successful cleanup. GPUI coverage
 additionally rejects unsolicited/stale abort events as confirmed stops. No
 actual-Pi/provider, credential, or VoiceOver claim is made for SPI-024.
+
+### Quit with active runs (SPI-025)
+
+**Cmd+Q**, **Quit Simple Pi IDE** in the app menu, **Cmd+W**, the window close
+button, and native macOS termination requests share one quit guard. With active
+runs, the modal offers **Stay Open** (Esc also dismisses it without requesting
+cancellation) or **Stop Runs and Quit**. It covers every chat/project, including
+an in-flight readiness/launch, and prevents new UI work while quit is pending.
+Pending readiness finishes its bounded check before any newly started run is
+stopped; it is not force-killed as a substitute for run confirmation.
+
+Stop Runs and Quit requests each run's existing SPI-024 cancellation and waits
+for **all** settlements and matching successful abort acknowledgements. Pending
+chats remain listed. Failure keeps the window open, names affected chats with
+project/path context, and offers the same action to retry. A failure remains
+latched even if a late confirmation arrives; only an explicit retry can quit.
+Stay Open during stopping does not undo stops already requested. Partial output,
+file writes, and worktrees are retained. With no active run/readiness check,
+quit is prompt-free and reaps idle retained conversations normally.
+
+GPUI 0.3's will-quit callback cannot veto termination. A small macOS-only AppKit
+`applicationShouldTerminate:` bridge cancels premature native termination and
+routes it to the same guard; GPUI's existing cleanup runs only after approval.
+This adds no `/quit` chat command (SPI-049), session restore, or worktree cleanup.
+Force Quit, signals, crashes, and OS-forced shutdown cannot promise confirmation.
+
+```sh
+cargo build --locked --bin simple-pi-ide
+for entry in cmd-q menu close terminate; do
+  python3 tests/native_spi025.py --entry "$entry" --evidence-dir "/tmp/spi025-$entry"
+  python3 tests/native_spi025.py --entry "$entry" --idle
+done
+python3 tests/native_spi025.py --entry terminate --both-fail
+python3 tests/native_spi025.py --readiness
+python3 tests/native_spi014.py  # stalled readiness failure stays open, then retry exits
+```
+
+These are **real macOS production UI / AppKit actions with scripted Pi**, not
+actual Pi/provider verification. Disposable A/B processes expose independent
+settlement/acknowledgement gates. Assertions prove both runs continue after
+Stay Open, rejected stops identify their chats, retry cannot exit while another
+chat or acknowledgement is pending, and final exit reaps all IDE-owned children
+while an unrelated process survives. Exact delivered prompts/cwds and real file
+writes remain intact. Extra cases cover both chats failing, quit during startup,
+and prompt-free idle exit. Native observations/app logs can be saved outside
+the repository. The shared native close driver now physically clicks the native
+close button: AXPress can lose its synchronous reply when the target exits;
+exit-code and child-reaping assertions are unchanged. This does not claim to
+fix the separate intermittent AppKit close abort below or establish VoiceOver
+usability. Existing SPI-022/SPI-024 native scenarios also remain applicable.
 
 SPI-020 native runs reproduced the intermittent AppKit abort below after
 passing streaming acceptance and reaping the owned child while the unrelated

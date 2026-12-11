@@ -1,0 +1,291 @@
+//! SPI-025: one quit guard for menu/keyboard, native termination and close.
+//! This runs before App::quit: GPUI's on_app_quit is cleanup, not a veto hook.
+use super::*;
+use std::time::Duration;
+
+gpui::actions!(app, [Quit]);
+
+#[derive(Default)]
+pub(super) struct QuitDialog {
+    stopping: bool,
+    failures: Vec<String>,
+    pending: Vec<String>,
+}
+
+impl RootView {
+    pub(super) fn request_quit(&mut self, cx: &mut Context<Self>) {
+        if self.quit_dialog.is_some() {
+            return;
+        }
+        if self.chats.values().flatten().any(Chat::is_busy) {
+            self.quit_dialog = Some(QuitDialog::default());
+            cx.notify();
+        } else {
+            self.finish_quit(cx);
+        }
+    }
+
+    fn finish_quit(&mut self, cx: &mut Context<Self>) {
+        // Runs have settled. The existing lifecycle hook now reaps idle owned
+        // Pi conversations only; it is never used to fake stop confirmation.
+        #[cfg(target_os = "macos")]
+        native::allow_termination();
+        cx.quit();
+    }
+
+    fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.quit_generation += 1;
+        self.quit_dialog = None;
+        self.composer_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn stop_runs_and_quit(&mut self, cx: &mut Context<Self>) {
+        let Some(dialog) = &mut self.quit_dialog else {
+            return;
+        };
+        if dialog.stopping && dialog.failures.is_empty() {
+            return;
+        }
+        dialog.stopping = true;
+        dialog.failures.clear();
+        self.quit_generation += 1;
+        let generation = self.quit_generation;
+        // Capture every busy chat, not just the selected project. Readiness is
+        // included: when it dispatches a run below, that run is stopped too.
+        let targets: Vec<_> = self
+            .chats
+            .iter()
+            .flat_map(|(path, chats)| {
+                chats
+                    .iter()
+                    .filter(|chat| chat.is_busy())
+                    .map(|chat| (path.clone(), chat.id))
+            })
+            .collect();
+        for (path, id) in &targets {
+            if let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+            {
+                request_stop(chat);
+            }
+        }
+        cx.spawn(async move |this, cx| {
+            loop {
+                let keep_waiting = this
+                    .update(cx, |this, cx| {
+                        if this.quit_generation != generation || this.quit_dialog.is_none() {
+                            return false;
+                        }
+                        let mut pending = Vec::new();
+                        let mut failures = Vec::new();
+                        for (path, id) in &targets {
+                            let label = this.quit_chat_label(path, *id);
+                            let Some(chat) = this
+                                .chats
+                                .get_mut(path)
+                                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+                            else {
+                                // Modal blocks removal, but never silently accept a lost target.
+                                failures.push(format!("Chat {} ({})", id + 1, path.display()));
+                                continue;
+                            };
+                            if chat.checking_pi {
+                                pending.push(label.clone());
+                                continue;
+                            }
+                            if chat.run_state == RunState::Running {
+                                request_stop(chat);
+                            }
+                            if chat.run_state.is_active() {
+                                pending.push(label.clone());
+                                if chat
+                                    .stop
+                                    .as_ref()
+                                    .is_some_and(|s| s.outcome() == StopOutcome::Failed)
+                                {
+                                    failures.push(label.clone());
+                                }
+                            } else if !chat.run_stopped && !chat.completed_pi {
+                                // EOF/protocol failure is not cancellation confirmation.
+                                failures.push(label.clone());
+                            }
+                        }
+                        let dialog = this.quit_dialog.as_mut().unwrap();
+                        // A failure is latched until the user explicitly retries or
+                        // stays open, even if a late settlement arrives meanwhile.
+                        for failure in failures {
+                            if !dialog.failures.contains(&failure) {
+                                dialog.failures.push(failure);
+                            }
+                        }
+                        dialog.pending = pending;
+                        if dialog.pending.is_empty() && dialog.failures.is_empty() {
+                            this.finish_quit(cx);
+                            return false;
+                        }
+                        cx.notify();
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_waiting {
+                    break;
+                }
+                cx.background_executor()
+                    .timer(Duration::from_millis(50))
+                    .await;
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn quit_chat_label(&self, path: &Path, id: u64) -> String {
+        let project = self
+            .projects
+            .iter()
+            .find(|p| p.path == path)
+            .map(|p| p.name.as_str())
+            .unwrap_or("Unavailable project");
+        format!("Chat {} in {project} ({})", id + 1, path.display())
+    }
+
+    pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let dialog = self.quit_dialog.as_ref().unwrap();
+        let can_retry = !dialog.stopping || !dialog.failures.is_empty();
+        let status = if !dialog.failures.is_empty() {
+            format!(
+                "Could not confirm stop — keep the app open. Affected chats:\n{}\nRetry Stop Runs and Quit, or Stay Open.",
+                dialog.failures.join("\n")
+            )
+        } else if dialog.stopping {
+            format!(
+                "Stopping runs — waiting for every chat to confirm. The app will stay open until all runs stop.\n{}",
+                dialog.pending.join("\n")
+            )
+        } else {
+            "Runs are active. Stay Open to let them continue, or Stop Runs and Quit. Partial output and file writes are retained.".to_string()
+        };
+        div()
+            .id("quit-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label("Quit Simple Pi IDE?")
+            .track_focus(&self.quit_focus)
+            .on_action(cx.listener(|_, _: &Quit, _, _| {}))
+            .on_action(cx.listener(|this, _: &StopRun, window, cx| this.stay_open(window, cx)))
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
+            .size_full()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .items_center()
+            .bg(rgb(0x1e1f22))
+            .text_color(rgb(TEXT_PRIMARY))
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(720.0))
+                    .p_6()
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(text!("Quit Simple Pi IDE?"))
+                    .child(
+                        div()
+                            .id("quit-status")
+                            .role(gpui::Role::Status)
+                            .max_h(px(320.0))
+                            .overflow_y_scroll()
+                            .child(text!(status)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_4()
+                            .child(
+                                div()
+                                    .id("quit-stay-open")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Stay Open")
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_sm()
+                                    .bg(rgb(0x454851))
+                                    .on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.stay_open(window, cx)
+                                        }),
+                                    )
+                                    .on_key_down(cx.listener(
+                                        |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.stay_open(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                                    .child(text!("Stay Open")),
+                            )
+                            .child(
+                                div()
+                                    .id("quit-stop-runs")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Stop Runs and Quit")
+                                    .tab_index(0)
+                                    .tab_stop(can_retry)
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_sm()
+                                    .bg(rgb(0x454851))
+                                    .when(can_retry, |button| {
+                                        button
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.stop_runs_and_quit(cx)
+                                            }))
+                                            .on_key_down(cx.listener(
+                                                |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                    if matches!(
+                                                        event.keystroke.key.as_str(),
+                                                        "enter" | "space"
+                                                    ) {
+                                                        this.stop_runs_and_quit(cx);
+                                                        cx.stop_propagation();
+                                                    }
+                                                },
+                                            ))
+                                    })
+                                    .child(text!("Stop Runs and Quit")),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+}
+
+fn request_stop(chat: &mut Chat) {
+    if chat.run_state == RunState::Running {
+        chat.run_state = RunState::Stopping;
+        if let Some(stop) = &chat.stop {
+            stop.request();
+        }
+    } else if chat.run_state == RunState::Stopping
+        && let Some(stop) = &chat.stop
+        && stop.outcome() == StopOutcome::Failed
+    {
+        stop.request();
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[path = "quit_native.rs"]
+pub(super) mod native;

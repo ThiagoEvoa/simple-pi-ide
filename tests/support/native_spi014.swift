@@ -88,22 +88,49 @@ if action == "click" {
     if let expanded = attr(element, kAXExpandedAttribute) as? NSNumber {
         print(expanded.boolValue ? "true" : "false")
     } else { print("unavailable") }
+} else if action == "terminate" {
+    // Same AppKit termination request as Dock Quit, targeted only at this PID.
+    guard NSRunningApplication(processIdentifier: pid)?.terminate() == true else {
+        fatalError("Native app termination request failed")
+    }
 } else if action == "close" {
     guard let windows = attr(app, kAXWindowsAttribute) as? [AXUIElement],
           let window = windows.first, let button = attr(window, kAXCloseButtonAttribute) else {
         fatalError("No owned close button")
     }
-    guard AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
-        fatalError("Native window close failed")
+    // A physical close-button click avoids an AXPress reply race when the
+    // target exits before Accessibility can return its result. Tests still
+    // assert the app exit code and owned-child reaping independently.
+    if argument != "ax" {
+        let element = button as! AXUIElement
+        let position = attr(element, kAXPositionAttribute) as! AXValue
+        let size = attr(element, kAXSizeAttribute) as! AXValue
+        var origin = CGPoint.zero
+        var dimensions = CGSize.zero
+        AXValueGetValue(position, .cgPoint, &origin)
+        AXValueGetValue(size, .cgSize, &dimensions)
+        let point = CGPoint(x: origin.x + dimensions.width / 2, y: origin.y + dimensions.height / 2)
+        for type in [CGEventType.leftMouseDown, .leftMouseUp] {
+            CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: point,
+                    mouseButton: .left)?.post(tap: .cghidEventTap)
+            Thread.sleep(forTimeInterval: 0.1)
+        }
+    } else {
+        guard AXUIElementPerformAction(button as! AXUIElement, kAXPressAction as CFString) == .success else {
+            fatalError("Native window close failed")
+        }
     }
-} else if action == "tree" {
+} else if action == "tree" || action == "window-tree" {
     func walk(_ element: AXUIElement) {
         for key in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
             if let text = attr(element, key) as? String { print(text) }
         }
         for child in (attr(element, kAXChildrenAttribute) as? [AXUIElement] ?? []) { walk(child) }
     }
-    if argument.isEmpty {
+    if action == "window-tree" {
+        // Exclude the system menubar/recent-items from fixture evidence.
+        for window in (attr(app, kAXWindowsAttribute) as? [AXUIElement] ?? []) { walk(window) }
+    } else if argument.isEmpty {
         walk(app)
     } else {
         guard let target = find(app, argument) else {

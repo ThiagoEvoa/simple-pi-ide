@@ -92,6 +92,16 @@ gpui::actions!(
         ToolEnd
     ]
 );
+mod quit;
+use quit::{Quit, QuitDialog};
+
+/// Install the macOS pre-termination veto before accepting user actions.
+/// GPUI's will-quit hook alone cannot cancel a Dock/OS quit request.
+#[cfg(target_os = "macos")]
+pub fn install_native_quit_handler(cx: &App) {
+    quit::native::install(cx);
+}
+
 struct ComposerKeyBindings;
 impl gpui::Global for ComposerKeyBindings {}
 
@@ -304,6 +314,9 @@ pub struct RootView {
     pi_launch: PiLaunch,
     pi_checks: PiChecks,
     _pi_lifecycle: [gpui::Subscription; 2],
+    quit_dialog: Option<QuitDialog>,
+    quit_generation: u64,
+    quit_focus: FocusHandle,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
@@ -440,6 +453,9 @@ impl RootView {
             pi_launch,
             pi_checks,
             _pi_lifecycle: [closed, quit],
+            quit_dialog: None,
+            quit_generation: 0,
+            quit_focus: cx.focus_handle(),
             selected: None,
             state_dir,
             chats: HashMap::new(),
@@ -1838,7 +1854,13 @@ impl Drop for RootView {
 }
 
 impl Render for RootView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.quit_dialog.is_some() {
+            if !self.quit_focus.contains_focused(window, cx) {
+                self.quit_focus.focus(window, cx);
+            }
+            return self.render_quit_dialog(cx);
+        }
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
@@ -1915,6 +1937,7 @@ impl Render for RootView {
                     }),
             )
             .child(self.workspace(cx))
+            .into_any_element()
     }
 }
 
@@ -2165,6 +2188,8 @@ pub fn open_main_window_with_pi(
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
     if !cx.has_global::<ComposerKeyBindings>() {
         cx.bind_keys([
+            gpui::KeyBinding::new("cmd-q", Quit, None),
+            gpui::KeyBinding::new("cmd-w", Quit, None),
             gpui::KeyBinding::new("tab", FocusNext, None),
             gpui::KeyBinding::new("shift-tab", FocusPrevious, None),
             gpui::KeyBinding::new("up", ToolUp, Some("ToolDetails")),
@@ -2189,6 +2214,11 @@ pub fn open_main_window_with_pi(
             // the handler no-ops unless that chat has an active run.
             gpui::KeyBinding::new("escape", StopRun, None),
         ]);
+        cx.set_menus([gpui::Menu {
+            name: "Simple Pi IDE".into(),
+            disabled: false,
+            items: vec![gpui::MenuItem::action("Quit Simple Pi IDE", Quit)],
+        }]);
         cx.set_global(ComposerKeyBindings);
     }
     let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
@@ -2202,7 +2232,32 @@ pub fn open_main_window_with_pi(
             }),
             ..Default::default()
         },
-        move |window, cx| cx.new(move |cx| RootView::new(state_dir, pi_launch, window, cx)),
+        move |window, cx| {
+            let root = cx.new(|cx| RootView::new(state_dir, pi_launch, window, cx));
+            let weak = root.downgrade();
+            cx.on_action(move |_: &Quit, cx| {
+                let _ = weak.update(cx, |this, cx| this.request_quit(cx));
+            });
+            let weak = root.downgrade();
+            window.on_window_should_close(cx, move |_, cx| {
+                weak.update(cx, |this, cx| {
+                    if this.quit_dialog.is_some()
+                        || this.chats.values().flatten().any(Chat::is_busy)
+                    {
+                        this.request_quit(cx);
+                        false
+                    } else {
+                        // Preserve the native close path when idle. LastWindowClosed
+                        // will terminate after the window's normal close/cleanup.
+                        #[cfg(target_os = "macos")]
+                        quit::native::allow_termination();
+                        true
+                    }
+                })
+                .unwrap_or(true)
+            });
+            root
+        },
     )
 }
 

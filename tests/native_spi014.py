@@ -102,7 +102,17 @@ def main():
                 wait_for(lambda: "Checking Pi" in action("tree"), "pending readiness UI")
                 assert alive(child), "Pi must still be pending at the instant of close"
                 start = time.monotonic()
-                action("close")  # normal native AXCloseButton, not process termination
+                action("close")  # native close button, not process termination
+                # SPI-025: pending readiness belongs to the quit cohort. The
+                # stalled startup must finish its bounded failure cleanup first;
+                # failure keeps the app open and identifies its chat. Retry may
+                # then quit because no run/child remains active.
+                wait_for(lambda: "Stop Runs and Quit" in action("window-tree"), "readiness quit guard")
+                action("click", "Stop Runs and Quit")
+                wait_for(lambda: "Could not confirm stop" in action("window-tree"), "startup failure keeps app open", timeout=25)
+                assert not alive(child), "failed readiness child must be reaped before retry"
+                assert app.poll() is None, "failure must not exit the app"
+                action("click", "Stop Runs and Quit")
                 app.wait(timeout=5)
                 assert not alive(child), "Pi must be terminated AND reaped before normal app exit"
                 print(f"Owned Pi {child} absent after native close, app exit {app.returncode}", flush=True)
