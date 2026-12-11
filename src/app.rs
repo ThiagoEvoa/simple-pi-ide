@@ -51,7 +51,7 @@
 //! what is drawn. Each project entry carries a unique [`ElementId`] so every
 //! row keeps its own accessibility node.
 
-use crate::pi::{PiChecks, PiLaunch, Readiness};
+use crate::pi::{PiChecks, PiLaunch, PiSession, Readiness, TurnError};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
@@ -261,7 +261,7 @@ impl Project {
     /// directory moved while the app is open cannot remain launchable based
     /// on stale availability state.
     pub fn is_available(&self) -> bool {
-        self.path.is_dir()
+        self.path.is_absolute() && self.path.is_dir()
     }
 }
 
@@ -276,7 +276,7 @@ pub struct RootView {
     projects: Vec<Project>,
     selected: Option<usize>,
     state_dir: PathBuf,
-    unsent_chats: HashMap<PathBuf, Vec<UnsentChat>>,
+    chats: HashMap<PathBuf, Vec<Chat>>,
     selected_chat: Option<(PathBuf, u64)>,
     // Runtime-only navigation memory; drafts never move between projects.
     last_selected_chat: HashMap<PathBuf, u64>,
@@ -292,14 +292,23 @@ pub struct RootView {
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
-/// A new chat remains an in-memory draft. Send checks Pi readiness only;
-/// SPI-015 owns submitting prompts and rendering the first chat. The project
-/// path is the owning context.
-struct UnsentChat {
+/// Runtime-only shared-folder chat. Pi keeps conversation context in its RPC
+/// child; saved sessions, streaming presentation, and worktrees are later cards.
+struct Chat {
     id: u64,
     message: String,
     readiness: Option<Readiness>,
     checking_pi: bool,
+    running_pi: bool,
+    session: Option<PiSession>,
+    messages: Vec<ChatMessage>,
+    run_error: Option<TurnError>,
+    connection_lost: bool,
+}
+
+struct ChatMessage {
+    role: &'static str,
+    text: String,
 }
 
 impl RootView {
@@ -334,7 +343,7 @@ impl RootView {
             _pi_lifecycle: [closed, quit],
             selected: None,
             state_dir,
-            unsent_chats: HashMap::new(),
+            chats: HashMap::new(),
             selected_chat: None,
             last_selected_chat: HashMap::new(),
             next_chat_id: 0,
@@ -359,10 +368,9 @@ impl RootView {
 
     /// Opens a fresh unsent chat in the selected available project.
     ///
-    /// Drafts are intentionally in-memory only: this card adds the project
-    /// context and editable composer, but does not define persistence or
-    /// execute Pi. Selecting another project clears the active chat view while
-    /// keeping this draft attached to its original project.
+    /// Chats and drafts are intentionally in-memory only. Selecting another
+    /// project clears the active chat view while keeping this draft attached
+    /// to its original project.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
         let Some(project) = self.selected_project() else {
             return;
@@ -373,15 +381,17 @@ impl RootView {
         let path = project.path.clone();
         let id = self.next_chat_id;
         self.next_chat_id += 1;
-        self.unsent_chats
-            .entry(path.clone())
-            .or_default()
-            .push(UnsentChat {
-                id,
-                message: String::new(),
-                readiness: None,
-                checking_pi: false,
-            });
+        self.chats.entry(path.clone()).or_default().push(Chat {
+            id,
+            message: String::new(),
+            readiness: None,
+            checking_pi: false,
+            running_pi: false,
+            session: None,
+            messages: Vec::new(),
+            run_error: None,
+            connection_lost: false,
+        });
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
         self.reset_composer_selection();
@@ -518,7 +528,7 @@ impl RootView {
             return false;
         };
         if !self
-            .unsent_chats
+            .chats
             .get(path)
             .is_some_and(|chats| chats.iter().any(|chat| chat.id == id))
         {
@@ -537,7 +547,7 @@ impl RootView {
 
     fn active_message(&self) -> Option<&str> {
         let (path, id) = self.selected_chat.as_ref()?;
-        self.unsent_chats
+        self.chats
             .get(path)?
             .iter()
             .find(|chat| chat.id == *id)
@@ -546,7 +556,7 @@ impl RootView {
 
     fn active_message_mut(&mut self) -> Option<&mut String> {
         let (path, id) = self.selected_chat.as_ref()?;
-        self.unsent_chats
+        self.chats
             .get_mut(path)?
             .iter_mut()
             .find(|chat| chat.id == *id)
@@ -668,44 +678,141 @@ impl RootView {
         }
     }
 
-    /// SPI-014's Send gate. No prompt, draft text, or credentials cross this
-    /// boundary. A check belongs to its original draft even after navigation.
+    /// One click captures one prompt. Readiness failures don't consume it;
+    /// later edits never get submitted implicitly. RPC I/O stays off the UI.
     fn send(&mut self, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
         };
-        if !path.is_dir() {
+        if !path.is_absolute() || !path.is_dir() {
             return;
         }
         let Some(chat) = self
-            .unsent_chats
+            .chats
             .get_mut(&path)
             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
         else {
             return;
         };
-        if chat.message.trim().is_empty() || chat.checking_pi {
+        if chat.message.trim().is_empty()
+            || chat.checking_pi
+            || chat.running_pi
+            || chat.connection_lost
+        {
             return;
         }
+        let prompt = chat.message.clone();
+        let existing = chat.session.take();
         chat.checking_pi = true;
         chat.readiness = None;
+        chat.run_error = None;
         let launch = self.pi_launch.clone();
         let cwd = path.clone();
         let checks = self.pi_checks.clone();
-        let check = cx.background_spawn(async move { launch.check(&cwd, &checks) });
+        let check = cx.background_spawn(async move {
+            match existing {
+                Some(session) => Ok(session),
+                None => launch.start(&cwd, &checks),
+            }
+        });
         cx.spawn(async move |this, cx| {
-            let result = check.await;
+            let ready = check.await;
+            let mut session = match ready {
+                Ok(session) => session,
+                Err(error) => {
+                    let _ = this.update(cx, |this, cx| {
+                        if let Some(chat) = this
+                            .chats
+                            .get_mut(&path)
+                            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                        {
+                            chat.checking_pi = false;
+                            chat.readiness = Some(error);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+            };
+            let dispatched = this
+                .update(cx, |this, cx| {
+                    if this.pi_checks.is_closed() {
+                        return false;
+                    }
+                    let Some(chat) = this
+                        .chats
+                        .get_mut(&path)
+                        .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                    else {
+                        return false;
+                    };
+                    chat.checking_pi = false;
+                    if !path.is_dir() {
+                        chat.readiness = Some(Readiness::WorkingFolderUnavailable);
+                        cx.notify();
+                        return false;
+                    }
+                    chat.running_pi = true;
+                    chat.messages.push(ChatMessage {
+                        role: "You",
+                        text: prompt.clone(),
+                    });
+                    // Preserve edits made during readiness. Clear only the submitted
+                    // snapshot, never a newer draft or another chat's selection.
+                    let cleared = chat.message == prompt;
+                    if cleared {
+                        chat.message.clear();
+                    }
+                    if cleared && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
+                        this.reset_composer_selection();
+                    }
+                    cx.notify();
+                    true
+                })
+                .unwrap_or(false);
+            if !dispatched {
+                return;
+            }
+            let submitted = prompt.clone();
+            let run = cx.background_spawn(async move {
+                let result = session.run(&submitted);
+                let session = result.usable.then_some(session);
+                (session, result)
+            });
+            let (session, result) = run.await;
             let _ = this.update(cx, |this, cx| {
                 if this.pi_checks.is_closed() {
                     return;
                 }
                 if let Some(chat) = this
-                    .unsent_chats
+                    .chats
                     .get_mut(&path)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
-                    chat.checking_pi = false;
-                    chat.readiness = Some(result);
+                    chat.running_pi = false;
+                    chat.run_error = result.error;
+                    chat.connection_lost = !result.usable;
+                    chat.session = session;
+                    let restored = !result.accepted && chat.message.is_empty();
+                    if !result.accepted {
+                        // Acceptance was not confirmed. Retain the captured text
+                        // even if the user has already started another draft.
+                        if let Some(message) = chat.messages.last_mut() {
+                            message.role = "Not sent (acceptance unconfirmed)";
+                        }
+                        if restored {
+                            chat.message = prompt;
+                        }
+                    }
+                    chat.messages.extend(
+                        result
+                            .messages
+                            .into_iter()
+                            .map(|text| ChatMessage { role: "Pi", text }),
+                    );
+                    if restored && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
+                        this.reset_composer_selection();
+                    }
                     cx.notify();
                 }
             });
@@ -746,17 +853,18 @@ impl RootView {
             let chat = self
                 .selected_chat
                 .as_ref()
-                .and_then(|(path, id)| {
-                    self.unsent_chats
-                        .get(path)?
-                        .iter()
-                        .find(|chat| chat.id == *id)
-                })
+                .and_then(|(path, id)| self.chats.get(path)?.iter().find(|chat| chat.id == *id))
                 .expect("active chat");
             let checking_pi = chat.checking_pi;
+            let busy = checking_pi || chat.running_pi;
+            let has_messages = !chat.messages.is_empty();
+            let run_error = chat.run_error;
             let readiness = chat.readiness;
             let message = chat.message.clone();
-            let can_send = !message.trim().is_empty() && !checking_pi && project.is_available();
+            let can_send = !message.trim().is_empty()
+                && !busy
+                && !chat.connection_lost
+                && project.is_available();
             let is_empty = message.is_empty();
             let selection = self.composer_selection.clone();
             let cursor = self.composer_cursor();
@@ -784,7 +892,7 @@ impl RootView {
                     div()
                         .text_lg()
                         .text_color(rgb(TEXT_PRIMARY))
-                        .child(text!(format!("{} · Unsent chat", project_name))),
+                        .child(text!(format!("{} · {}", project_name, if has_messages { "Chat" } else { "Unsent chat" }))),
                 )
                 .child(
                     div()
@@ -793,12 +901,20 @@ impl RootView {
                         .child(text!(format!("Working context: {project_path}")))
                         .debug_selector(|| "working-context".to_string()),
                 )
+                .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
+                    .child(text!("Shared · isolation unavailable")))
+                .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
+                    .child(text!(format!("Effective working path: {project_path}"))))
                 .child(
-                    div()
-                        .flex_1()
-                        .text_sm()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(text!("New chat · not sent")),
+                    div().id("chat-transcript").debug_selector(|| "chat-transcript".to_string())
+                        .flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
+                        .text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .when(!has_messages, |view| view.child(text!("New chat · not sent")))
+                        .children(chat.messages.iter().enumerate().map(|(index, message)| {
+                            div().id(format!("message-{index}")).flex_none().w_full().flex().flex_col().gap_1()
+                                .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role)))
+                                .child(text!(message.text.clone()))
+                        })),
                 )
                 .child(
                     div()
@@ -949,13 +1065,13 @@ impl RootView {
                 .child(
                     div().w_full().flex().gap_3().items_center()
                         .child(div().id("send-message").role(gpui::Role::Button)
-                            .aria_label(if checking_pi { "Checking Pi…" } else { "Send" })
+                            .aria_label(if checking_pi { "Checking Pi…" } else if busy { "Running…" } else { "Send" })
                             .tab_index(0).tab_stop(can_send)
-                            .aria_description(if can_send { "Check Pi before sending" } else { "Unavailable: write a message in an available project and wait for any check to finish" })
+                            .aria_description(if can_send { "Send this message to Pi in the selected shared folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" })
                             .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
                             .text_color(rgb(TEXT_PRIMARY))
                             .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                            .child(text!(if checking_pi { "Checking Pi…" } else { "Send" }))
+                            .child(text!(if checking_pi { "Checking Pi…" } else if busy { "Running…" } else { "Send" }))
                             .debug_selector(|| "send-message".to_string())
                             .when(can_send, |button| button.cursor_pointer()
                                 .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
@@ -966,8 +1082,14 @@ impl RootView {
                                     }
                                 }))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
-                            .child(text!("Send checks Pi configuration; it does not send the draft yet."))),
+                            .child(text!(if busy { "Pi is busy. Draft edits are kept for a later Send; nothing is queued." } else { "Send runs Pi in this shared folder. Chats are in memory until you quit." }))),
                 )
+                .when(run_error.is_some(), |view| view.child(
+                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .id("pi-run-error").role(gpui::Role::Status)
+                        .child(text!(run_error.unwrap().message()))
+                        .debug_selector(|| "pi-run-error".to_string()),
+                ))
                 .when(readiness.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
                         .id("pi-readiness").role(gpui::Role::Status)
@@ -1061,10 +1183,10 @@ impl RootView {
                             .flex_none()
                             .id(format!("project-chats-{ix}"))
                             .role(gpui::accesskit::Role::TabList)
-                            .aria_label(format!("{} unsent chats", project.name))
+                            .aria_label(format!("{} chats", project.name))
                             .tab_group()
                             .children(
-                                self.unsent_chats
+                                self.chats
                                     .get(&project.path)
                                     .into_iter()
                                     .flatten()
@@ -1089,11 +1211,11 @@ impl RootView {
                                             .when(selected, |row| row
                                                 .bg(rgb(0x454851))
                                                 .border_color(rgb(TEXT_PRIMARY)))
-                                            .child(text!("Unsent chat"))
+                                            .child(text!(if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }))
                                             .child(text!(format!(" {}", id + 1)))
                                             .id(format!("unsent-chat-{id}"))
                                             .role(gpui::accesskit::Role::Tab)
-                                            .aria_label(format!("Unsent chat {} in {}", id + 1, project.name))
+                                            .aria_label(format!("{} {} in {}", if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }, id + 1, project.name))
                                             .aria_selected(selected)
                                             .tab_index(order as isize)
                                             .focus_visible(|style| style.border_color(rgb(TEXT_PRIMARY)))

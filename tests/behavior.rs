@@ -997,11 +997,10 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "draft should appear under project A in the sidebar: {opened:?}"
     );
     assert!(
-        opened
-            .iter()
-            .any(|text| text == "Send checks Pi configuration; it does not send the draft yet.")
+        opened.iter().any(|text| text
+            == "Send runs Pi in this shared folder. Chats are in memory until you quit.")
             && vctx.debug_bounds("pi-readiness").is_none(),
-        "opening a draft must not check or run Pi; Send is a readiness gate: {opened:?}"
+        "opening a draft must not check or run Pi: {opened:?}"
     );
 
     // Focus the actual composer and type through GPUI's platform text input
@@ -2240,22 +2239,26 @@ async fn spi014_missing_pi_and_provider_have_distinct_guidance_and_draft_retries
             .iter()
             .any(|text| text.starts_with("Pi executable not found."))
     );
-    install_readiness_pi(&fixture, "ready");
-    let ready = click_send_and_assert(cx, &window, &mut vctx, "Pi configuration is available.");
+    install_chat_pi(&fixture, "success");
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let ready = read_a11y_texts(cx, *window);
     assert!(
         ready
             .iter()
-            .any(|text| text.contains("not been verified remotely")
-                && text.contains("draft was not sent"))
+            .any(|text| text.starts_with("Turn 1: Keep this retry draft |")),
+        "retry now sends the retained draft: {ready:?}"
     );
     assert!(
         !ready
             .iter()
             .any(|text| text.starts_with("Pi has no usable configured provider/model."))
     );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
     assert!(
         !fixture.root().join("pi-agent/sessions").exists(),
-        "readiness never saves a chat session"
+        "shared chats are in memory only"
     );
 }
 
@@ -2326,8 +2329,18 @@ async fn spi014_nonresponsive_pi_times_out_and_retry_still_works(cx: &mut TestAp
             .success(),
         "timed-out Pi child must be terminated and reaped before retry is offered"
     );
-    install_readiness_pi(&fixture, "ready");
-    click_send_and_assert(cx, &window, &mut vctx, "Pi configuration is available.");
+    install_chat_pi(&fixture, "success");
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Turn 1: Keep this retry draft |")),
+        "retry after timeout sends: {visible:?}"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
 }
 
 /// Opt-in actual Pi integration: uses the production Send path, actual installed
@@ -2475,4 +2488,362 @@ async fn spi014_empty_draft_or_missing_working_folder_cannot_check_pi(cx: &mut T
         vctx.debug_bounds("pi-readiness").is_none(),
         "missing folder must not fall back to app cwd"
     );
+}
+
+// SPI-015: substitute only the external executable, keep the production RPC
+// adapter, folder selection, composer input, and actual Send click intact.
+fn install_chat_pi(fixture: &DisposableFixture, outcome: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, os, sys
+outcome = {outcome:?}
+if sys.argv[1:] != ['--mode', 'rpc', '--no-session']:
+    sys.exit(2)
+selected = {{'provider': 'fixture', 'id': 'configured'}}
+def emit(record):
+    print(json.dumps(record), flush=True)
+turn = 0
+for line in sys.stdin:
+    request = json.loads(line)
+    kind = request['type']
+    data = {{}}
+    if kind == 'get_state':
+        data = {{'model': selected}}
+    elif kind == 'get_available_models':
+        data = {{'models': [selected]}}
+    elif kind == 'prompt':
+        turn += 1
+        if outcome == 'reject':
+            emit({{'id': request['id'], 'type':'response', 'command':kind,
+                  'success':False, 'error':'synthetic-secret-SPI015'}})
+            continue
+        emit({{'id': request['id'], 'type':'response', 'command':kind,
+              'success':True, 'data':{{'disposition':'started'}}}})
+        if outcome == 'exit':
+            sys.exit(3)
+        with open('MARKER.txt') as f:
+            marker = f.read()
+        answer = 'Turn ' + str(turn) + ': ' + request['message'] + ' | ' + marker + ' | cwd=' + os.getcwd()
+        emit({{'type':'message_end', 'message':{{'role':'user','content':request['message']}}}})
+        emit({{'type':'message_update','assistantMessageEvent':{{'type':'text_delta','delta':'DO NOT DUPLICATE'}}}})
+        emit({{'type':'message_end','message':{{'role':'assistant','content':[{{'type':'text','text':answer}}],
+              'stopReason':'error' if outcome == 'provider-error' else 'stop',
+              'errorMessage':'synthetic-secret-SPI015'}}}})
+        emit({{'type':'agent_end'}})
+        # A low-level end isn't settled; final text may follow during recovery.
+        emit({{'type':'message_end','message':{{'role':'assistant','content':[{{'type':'text','text':'Settled reply'}}], 'stopReason':'error' if outcome == 'provider-error' else 'stop'}}}})
+        emit({{'type':'agent_settled','aborted':False}})
+        continue
+    else:
+        sys.exit(4)
+    emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
+"#
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[gpui::test]
+async fn spi015_send_runs_in_selected_shared_folder_and_renders_ordered_turns(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    assert!(fixture.is_isolated_from_personal_state());
+    assert!(!fixture.project_dir().join(".git").exists());
+    install_chat_pi(&fixture, "success");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    let cwd = fixture.project_dir().canonicalize().unwrap();
+    let answer = format!(
+        "Turn 1: Keep this retry draft | disposable SPI-008 fixture; safe to delete | cwd={}",
+        cwd.display()
+    );
+    assert!(
+        visible.iter().any(|text| text == &answer),
+        "assistant response missing: {visible:?}"
+    );
+    assert!(
+        visible
+            .iter()
+            .any(|text| text == "Shared · isolation unavailable"),
+        "shared state: {visible:?}"
+    );
+    assert!(
+        visible
+            .iter()
+            .any(|text| text == &format!("Effective working path: {}", cwd.display()))
+    );
+    let user = visible
+        .iter()
+        .position(|text| text == "Keep this retry draft")
+        .unwrap();
+    let assistant = visible.iter().position(|text| text == &answer).unwrap();
+    let settled = visible
+        .iter()
+        .position(|text| text == "Settled reply")
+        .unwrap();
+    assert!(
+        user < assistant && assistant < settled,
+        "transcript order: {visible:?}"
+    );
+    assert!(!visible.iter().any(|text| text == "DO NOT DUPLICATE"));
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Second prompt");
+    settle_for_a11y(cx, &mut vctx);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Turn 2: Second prompt |")),
+        "same Pi conversation: {visible:?}"
+    );
+    // A retained child must not continue in an old inode after the chosen
+    // path is replaced, even though the path still exists and Send is enabled.
+    std::fs::rename(fixture.project_dir(), fixture.root().join("moved-original")).unwrap();
+    std::fs::create_dir(fixture.project_dir()).unwrap();
+    std::fs::write(
+        fixture.project_dir().join("MARKER.txt"),
+        "replacement folder",
+    )
+    .unwrap();
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Do not send into stale cwd");
+    settle_for_a11y(cx, &mut vctx);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("The working folder moved or changed.")),
+        "cwd identity: {visible:?}"
+    );
+    assert!(
+        !visible.iter().any(|text| text.starts_with("Turn 3:")),
+        "must not run in moved or replacement folder"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Do not send into stale cwd", 26);
+    assert!(!fixture.root().join("pi-agent/sessions").exists());
+}
+
+/// Real Pi 1.9.0, real built-in filesystem tool, controlled model endpoint.
+/// No personal Pi home/auth/settings, inherited keys, or remote provider used.
+#[gpui::test]
+#[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
+async fn spi015_actual_pi_reads_fixture_only_in_selected_directory(cx: &mut TestAppContext) {
+    use std::io::BufRead;
+    struct Provider(std::process::Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let fixture = DisposableFixture::create();
+    assert!(fixture.is_isolated_from_personal_state());
+    let unique = fixture.root().file_name().unwrap().to_string_lossy();
+    let filename = format!("spi015-selected-only-{unique}.txt");
+    let secret_fixture = format!("SPI015-HARMLESS-READ-{unique}");
+    std::fs::write(fixture.project_dir().join(&filename), &secret_fixture).unwrap();
+    assert!(!std::env::current_dir().unwrap().join(&filename).exists());
+    assert!(!fixture.project_dir().join(".git").exists());
+    let mut provider = Provider(
+        std::process::Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi015_provider.py"
+            ))
+            .arg(&filename)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    std::io::BufReader::new(provider.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    let pi = simple_pi_ide::pi_probe::discover_pi().expect("actual Pi installed on PATH");
+    let version = std::process::Command::new(&pi)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    let actual_bin = fixture.root().join("actual-bin");
+    std::fs::create_dir_all(&actual_bin).unwrap();
+    std::os::unix::fs::symlink(&pi, actual_bin.join("pi")).unwrap();
+    let path = std::env::join_paths([
+        actual_bin,
+        "/opt/homebrew/bin".into(),
+        "/usr/bin".into(),
+        "/bin".into(),
+    ])
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, path);
+    std::fs::write(fixture.root().join("pi-agent/settings.json"),
+        r#"{"defaultProvider":"spi015-local","defaultModel":"fixture-reader","defaultProjectTrust":"ask"}"#).unwrap();
+    std::fs::write(fixture.root().join("pi-agent/auth.json"), "{}").unwrap();
+    std::fs::write(fixture.root().join("pi-agent/models.json"), serde_json::json!({"providers":{
+        "spi015-local": {"baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions",
+        "apiKey":"fixture-not-a-secret","models":[{"id":"fixture-reader","reasoning":false,
+        "input":["text"],"contextWindow":32768,"maxTokens":1024,
+        "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}
+    }}).to_string()).unwrap();
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a backspace");
+    let prompt = format!(
+        "Read {filename} from the current working folder using the read tool and report its contents. Do not modify files."
+    );
+    vctx.simulate_input(&prompt);
+    settle_for_a11y(cx, &mut vctx);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    let reply = visible
+        .iter()
+        .find(|text| text.starts_with("Actual Pi read result:") && text.contains(&secret_fixture));
+    assert!(
+        reply.is_some(),
+        "real Pi must return the fixture through its built-in read tool: {visible:?}"
+    );
+    let cwd = fixture.project_dir().canonicalize().unwrap();
+    assert!(
+        visible
+            .iter()
+            .any(|text| text == &format!("Effective working path: {}", cwd.display()))
+    );
+    assert!(
+        visible
+            .iter()
+            .any(|text| text == "Shared · isolation unavailable")
+    );
+    assert!(
+        visible.iter().position(|text| text == &prompt).unwrap()
+            < visible.iter().position(|text| Some(text) == reply).unwrap()
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert_eq!(
+        std::fs::read_to_string(fixture.project_dir().join(&filename)).unwrap(),
+        secret_fixture
+    );
+    assert!(!fixture.root().join("pi-agent/trust.json").exists());
+    assert!(!fixture.root().join("pi-agent/sessions").exists());
+    assert_eq!(
+        std::fs::read_to_string(fixture.root().join("pi-agent/auth.json")).unwrap(),
+        "{}"
+    );
+    eprintln!(
+        "SPI015 actual Pi {} at {}; selected cwd={}; response={}; loopback model endpoint (not a remote model)",
+        String::from_utf8_lossy(&version.stdout).trim(),
+        pi.display(),
+        cwd.display(),
+        reply.unwrap()
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi015_rejected_prompt_and_provider_failure_keep_safe_retry_context(
+    cx: &mut TestAppContext,
+) {
+    for (outcome, expected) in [
+        ("reject", "Pi did not accept the prompt."),
+        ("provider-error", "Pi could not complete the response."),
+        ("exit", "Pi stopped or returned an invalid response."),
+    ] {
+        let fixture = DisposableFixture::create();
+        install_chat_pi(&fixture, outcome);
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible.iter().any(|text| text.starts_with(expected)),
+            "safe failure status: {visible:?}"
+        );
+        assert!(
+            !visible
+                .iter()
+                .any(|text| text.contains("synthetic-secret-SPI015")),
+            "raw errors must not be surfaced: {visible:?}"
+        );
+        assert!(
+            visible.iter().any(|text| text == "Keep this retry draft"),
+            "prompt must remain inspectable: {visible:?}"
+        );
+        let expected_draft = if outcome == "reject" {
+            "Keep this retry draft"
+        } else {
+            ""
+        };
+        assert_composer_text_and_caret(
+            cx,
+            &mut vctx,
+            &window,
+            expected_draft,
+            expected_draft.len(),
+        );
+        // Retrying a rejection is permitted without silently consuming it.
+        if outcome == "reject" {
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            assert_composer_text_and_caret(
+                cx,
+                &mut vctx,
+                &window,
+                expected_draft,
+                expected_draft.len(),
+            );
+        }
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi015_restored_relative_path_is_unavailable_not_app_cwd(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    // '.' exists, but using it would silently run in the application's cwd.
+    std::fs::write(
+        state.join("projects.json"),
+        r#"[{"path":".","name":"Relative saved project"}]"#,
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    click_sidebar_item(cx, &mut vctx, "project-entry-0");
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(visible.iter().any(|text| text == "Project unavailable"));
+    assert!(vctx.debug_bounds("chat-composer").is_none());
+    assert!(vctx.debug_bounds("send-message").is_none());
 }
