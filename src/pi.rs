@@ -1,8 +1,8 @@
-//! Production Pi readiness boundary (SPI-014).
+//! Production Pi RPC boundary (SPI-014/015).
 //!
-//! This deliberately does not submit prompts or create saved sessions: SPI-015
-//! owns running the first chat. Only Pi decides configuration, available models,
-//! and trust. Never inspect auth files or surface child output as UI/log text.
+//! Pi owns configuration, available models, and trust. Each chat retains one
+//! in-memory RPC conversation; no saved session/worktree integration yet.
+//! Never inspect auth files or surface raw diagnostics as UI/log text.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -55,9 +55,16 @@ impl PiLaunch {
             })
     }
 
-    pub(crate) fn check(&self, cwd: &Path, checks: &PiChecks) -> Readiness {
+    pub(crate) fn start(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSession, Readiness> {
+        // A restored relative path must never resolve against the app's cwd.
+        if !cwd.is_absolute() || !cwd.is_dir() {
+            return Err(Readiness::WorkingFolderUnavailable);
+        }
+        let directory = cwd
+            .metadata()
+            .map_err(|_| Readiness::WorkingFolderUnavailable)?;
         let Some(executable) = self.executable() else {
-            return Readiness::MissingPi;
+            return Err(Readiness::MissingPi);
         };
         let mut command = Command::new(executable);
         command
@@ -74,32 +81,41 @@ impl PiLaunch {
         // begins, a queued background task cannot start another child.
         let mut state = checks.state();
         if state.closed {
-            return Readiness::CheckFailed;
+            return Err(Readiness::CheckFailed);
         }
         let Ok(mut child) = command.spawn() else {
-            return Readiness::CannotLaunchPi;
+            return Err(Readiness::CannotLaunchPi);
         };
-        let mut stdout = child.stdout.take().expect("piped stdout");
-        let mut stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
+        let stdin = child.stdin.take().expect("piped stdin");
         let id = child.id();
         state.children.insert(id, child);
         drop(state);
-        let _process = PiProcess {
-            checks: checks.clone(),
-            id,
+        let mut session = PiSession {
+            stdin,
+            stdout,
+            pending: Vec::new(),
+            next_request: 0,
+            cwd: cwd.to_path_buf(),
+            directory,
+            process: PiProcess {
+                checks: checks.clone(),
+                id,
+            },
         };
-        if set_nonblocking(&stdout).is_err() {
-            drop(stdin);
-            return Readiness::CheckFailed;
+        if set_nonblocking(&session.stdout).is_err() || set_nonblocking(&session.stdin).is_err() {
+            return Err(Readiness::CheckFailed);
         }
-        let result = check_responses(&mut stdin, &mut stdout, checks);
-        drop(stdin);
-        result
+        match session.check() {
+            Readiness::Ready => Ok(session),
+            error => Err(error),
+        }
     }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum Readiness {
+    WorkingFolderUnavailable,
     MissingPi,
     CannotLaunchPi,
     ProviderUnavailable,
@@ -111,6 +127,9 @@ pub(crate) enum Readiness {
 impl Readiness {
     pub(crate) fn message(self) -> &'static str {
         match self {
+            Self::WorkingFolderUnavailable => {
+                "Working folder unavailable. Choose an existing absolute project folder; the app never falls back to its own working directory. Your draft is unchanged."
+            }
             Self::MissingPi => {
                 "Pi executable not found. Install Pi and make `pi --version` work on the PATH used to launch this app, then retry Send. Your draft is unchanged."
             }
@@ -126,99 +145,292 @@ impl Readiness {
             Self::TimedOut => {
                 "Pi readiness check timed out. Open Pi in this working folder and resolve startup or extension problems there, then retry Send. Your draft is unchanged."
             }
-            Self::Ready => {
-                "Pi configuration is available. Provider credentials have not been verified remotely. Your draft was not sent; chat runs are not available yet."
+            Self::Ready => "Pi configuration is available.",
+        }
+    }
+}
+
+/// The pipe fields drop before the process guard, requesting EOF before reap.
+/// Kept in the chat between sends; all RPC I/O runs on the background executor.
+pub(crate) struct PiSession {
+    stdin: std::process::ChildStdin,
+    stdout: std::process::ChildStdout,
+    pending: Vec<u8>,
+    next_request: u64,
+    cwd: PathBuf,
+    directory: std::fs::Metadata,
+    process: PiProcess,
+}
+
+const MAX_RECORD: usize = 4 * 1024 * 1024;
+const MAX_TRANSCRIPT_TURN: usize = 8 * 1024 * 1024;
+
+impl PiSession {
+    /// A long-lived child must not keep running in a moved/replaced directory
+    /// while the UI advertises the old path. This is cwd identity, not a sandbox.
+    fn working_folder_is_current(&self) -> bool {
+        let Ok(current) = self.cwd.metadata() else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            current.is_dir()
+                && current.dev() == self.directory.dev()
+                && current.ino() == self.directory.ino()
+        }
+        #[cfg(not(unix))]
+        {
+            current.is_dir()
+        }
+    }
+
+    fn write(&mut self, value: Value, deadline: Instant) -> Result<(), TurnError> {
+        let mut bytes = serde_json::to_vec(&value).map_err(|_| TurnError::Failed)?;
+        bytes.push(b'\n');
+        let mut written = 0;
+        while written < bytes.len() {
+            self.check_deadline(deadline)?;
+            match self.stdin.write(&bytes[written..]) {
+                Ok(0) => return Err(TurnError::Failed),
+                Ok(count) => written += count,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(TurnError::Failed),
+            }
+        }
+        Ok(())
+    }
+
+    fn check_deadline(&self, deadline: Instant) -> Result<(), TurnError> {
+        if self.process.checks.is_closed() {
+            return Err(TurnError::Failed);
+        }
+        if Instant::now() >= deadline {
+            return Err(TurnError::TimedOut);
+        }
+        Ok(())
+    }
+
+    fn read(&mut self, deadline: Instant) -> Result<Value, TurnError> {
+        let mut buffer = [0; 8192];
+        loop {
+            self.check_deadline(deadline)?;
+            if let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
+                if newline > MAX_RECORD {
+                    return Err(TurnError::Failed);
+                }
+                let line: Vec<u8> = self.pending.drain(..=newline).collect();
+                return serde_json::from_slice(&line).map_err(|_| TurnError::Failed);
+            }
+            if self.pending.len() > MAX_RECORD {
+                return Err(TurnError::Failed);
+            }
+            match self.stdout.read(&mut buffer) {
+                Ok(0) => return Err(TurnError::Failed),
+                Ok(count) => self.pending.extend_from_slice(&buffer[..count]),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(_) => return Err(TurnError::Failed),
+            }
+        }
+    }
+
+    fn check(&mut self) -> Readiness {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for (id, command) in [
+            ("ide-state", "get_state"),
+            ("ide-models", "get_available_models"),
+        ] {
+            if self
+                .write(json!({"id":id,"type":command}), deadline)
+                .is_err()
+            {
+                return Readiness::CheckFailed;
+            }
+        }
+        let mut model = None;
+        let mut models = None;
+        let mut has_state = false;
+        loop {
+            let record = match self.read(deadline) {
+                Ok(record) => record,
+                Err(TurnError::TimedOut) => return Readiness::TimedOut,
+                Err(_) => return Readiness::CheckFailed,
+            };
+            if record.get("type").and_then(Value::as_str) != Some("response") {
+                continue;
+            }
+            let id = record.get("id").and_then(Value::as_str);
+            let expected = match id {
+                Some("ide-state") => "get_state",
+                Some("ide-models") => "get_available_models",
+                _ => continue,
+            };
+            if record.get("command").and_then(Value::as_str) != Some(expected)
+                || record.get("success").and_then(Value::as_bool) != Some(true)
+            {
+                return Readiness::CheckFailed;
+            }
+            if id == Some("ide-state") {
+                let Some(data) = record.get("data").filter(|data| data.is_object()) else {
+                    return Readiness::CheckFailed;
+                };
+                has_state = true;
+                model = data.get("model").cloned();
+            } else {
+                let Some(available) = record.pointer("/data/models").and_then(Value::as_array)
+                else {
+                    return Readiness::CheckFailed;
+                };
+                models = Some(available.clone());
+            }
+            if has_state && let Some(models) = &models {
+                let selected = model.as_ref().and_then(model_identity);
+                return if selected.is_some() && models.iter().any(|m| model_identity(m) == selected)
+                {
+                    Readiness::Ready
+                } else {
+                    Readiness::ProviderUnavailable
+                };
+            }
+        }
+    }
+
+    pub(crate) fn run(&mut self, prompt: &str) -> TurnResult {
+        let mut result = TurnResult {
+            messages: Vec::new(),
+            error: None,
+            accepted: false,
+            usable: true,
+        };
+        if let Err(error) = self.run_inner(prompt, &mut result) {
+            result.usable = !matches!(
+                error,
+                TurnError::Failed | TurnError::TimedOut | TurnError::WorkingFolderChanged
+            );
+            result.error = Some(error);
+        }
+        result
+    }
+
+    fn run_inner(&mut self, prompt: &str, result: &mut TurnResult) -> Result<(), TurnError> {
+        if !self.working_folder_is_current() {
+            return Err(TurnError::WorkingFolderChanged);
+        }
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let id = format!("ide-prompt-{}", self.next_request);
+        self.next_request += 1;
+        self.write(json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
+        let mut settled = false;
+        let mut last_message_failed = false;
+        let mut total_text = 0;
+        loop {
+            let record = self.read(deadline)?;
+            match record.get("type").and_then(Value::as_str) {
+                Some("response") if record.get("id").and_then(Value::as_str) == Some(&id) => {
+                    if record.get("command").and_then(Value::as_str) != Some("prompt") {
+                        return Err(TurnError::Failed);
+                    }
+                    match record.get("success").and_then(Value::as_bool) {
+                        Some(true) => result.accepted = true,
+                        Some(false) => return Err(TurnError::Rejected),
+                        None => return Err(TurnError::Failed),
+                    }
+                    if record.pointer("/data/disposition").and_then(Value::as_str)
+                        == Some("handled")
+                    {
+                        return Ok(()); // no run or agent_settled for handled commands
+                    }
+                }
+                Some("message_end")
+                    if record.pointer("/message/role").and_then(Value::as_str)
+                        == Some("assistant") =>
+                {
+                    let message = &record["message"];
+                    last_message_failed = matches!(
+                        message.get("stopReason").and_then(Value::as_str),
+                        Some("error" | "aborted")
+                    );
+                    // Error messages/diagnostics can contain provider credentials.
+                    // Only render normal assistant text, never raw errorMessage.
+                    if !last_message_failed
+                        && let Some(content) = message.get("content").and_then(Value::as_array)
+                    {
+                        let text: String = content
+                            .iter()
+                            .filter(|block| block["type"] == "text")
+                            .filter_map(|block| block["text"].as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        total_text += text.len();
+                        if total_text > MAX_TRANSCRIPT_TURN {
+                            return Err(TurnError::Failed);
+                        }
+                        if !text.is_empty() {
+                            result.messages.push(text);
+                        }
+                    }
+                }
+                Some("agent_settled") => {
+                    settled = true;
+                    if record.get("aborted").and_then(Value::as_bool) == Some(true) {
+                        return Err(TurnError::Provider);
+                    }
+                }
+                _ => {} // deltas, tool events, and agent_end are not final text/completion
+            }
+            if settled && result.accepted {
+                return if last_message_failed {
+                    Err(TurnError::Provider)
+                } else {
+                    Ok(())
+                };
             }
         }
     }
 }
 
-fn check_responses(stdin: &mut impl Write, stdout: &mut impl Read, checks: &PiChecks) -> Readiness {
-    for (id, command) in [
-        ("ide-state", "get_state"),
-        ("ide-models", "get_available_models"),
-    ] {
-        if writeln!(stdin, "{}", json!({"id": id, "type": command})).is_err() {
-            return Readiness::CheckFailed;
+pub(crate) struct TurnResult {
+    pub messages: Vec<String>,
+    pub error: Option<TurnError>,
+    pub accepted: bool,
+    pub usable: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum TurnError {
+    WorkingFolderChanged,
+    Rejected,
+    Provider,
+    Failed,
+    TimedOut,
+}
+
+impl TurnError {
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::WorkingFolderChanged => {
+                "The working folder moved or changed. No prompt was sent. Open New Chat in an existing project folder to retry; your unsent prompt and newer draft edits are retained."
+            }
+            Self::Rejected => {
+                "Pi did not accept the prompt. Review configuration or commands in Pi, then retry. The unsent prompt is retained below; newer draft edits are unchanged."
+            }
+            Self::Provider => {
+                "Pi could not complete the response. Check provider credentials, limits, and configuration in Pi, then retry Send. New draft edits are unchanged."
+            }
+            Self::Failed => {
+                "Pi stopped or returned an invalid response. This chat's connection is closed; open New Chat to retry. New draft edits are unchanged."
+            }
+            Self::TimedOut => {
+                "Pi response timed out after five minutes. This chat's connection is closed; open New Chat to retry. New draft edits are unchanged."
+            }
         }
     }
-    if stdin.flush().is_err() {
-        return Readiness::CheckFailed;
-    }
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let mut model = None;
-    let mut models = None;
-    let mut has_state = false;
-    let mut pending = Vec::new();
-    let mut buffer = [0; 8192];
-    while Instant::now() < deadline {
-        if checks.state().closed {
-            return Readiness::CheckFailed;
-        }
-        let record = if let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
-            if newline > 1024 * 1024 {
-                return Readiness::CheckFailed;
-            }
-            let line: Vec<u8> = pending.drain(..=newline).collect();
-            match serde_json::from_slice::<Value>(&line) {
-                Ok(value) => value,
-                Err(_) => return Readiness::CheckFailed,
-            }
-        } else {
-            if pending.len() > 1024 * 1024 {
-                return Readiness::CheckFailed;
-            }
-            match stdout.read(&mut buffer) {
-                Ok(0) => return Readiness::CheckFailed,
-                Ok(count) => pending.extend_from_slice(&buffer[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Readiness::CheckFailed,
-            }
-            continue;
-        };
-        if record.get("type").and_then(Value::as_str) != Some("response") {
-            continue;
-        }
-        let id = record.get("id").and_then(Value::as_str);
-        let expected = match id {
-            Some("ide-state") => "get_state",
-            Some("ide-models") => "get_available_models",
-            _ => continue,
-        };
-        if record.get("command").and_then(Value::as_str) != Some(expected)
-            || record.get("success").and_then(Value::as_bool) != Some(true)
-        {
-            return Readiness::CheckFailed;
-        }
-        if id == Some("ide-state") {
-            let Some(data) = record.get("data").filter(|data| data.is_object()) else {
-                return Readiness::CheckFailed;
-            };
-            has_state = true;
-            model = data.get("model").cloned();
-        } else {
-            let Some(available) = record.pointer("/data/models").and_then(Value::as_array) else {
-                return Readiness::CheckFailed;
-            };
-            models = Some(available.clone());
-        }
-        if has_state && let Some(models) = &models {
-            let selected = model.as_ref().and_then(model_identity);
-            return if selected.is_some()
-                && models
-                    .iter()
-                    .any(|available| model_identity(available) == selected)
-            {
-                Readiness::Ready
-            } else {
-                Readiness::ProviderUnavailable
-            };
-        }
-    }
-    Readiness::TimedOut
 }
 
 fn model_identity(model: &Value) -> Option<(&str, &str)> {
@@ -226,10 +438,9 @@ fn model_identity(model: &Value) -> Option<(&str, &str)> {
 }
 
 #[cfg(unix)]
-fn set_nonblocking(stdout: &std::process::ChildStdout) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
+fn set_nonblocking(stdout: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
     let fd = stdout.as_raw_fd();
-    // SAFETY: stdout owns a live pipe descriptor throughout both fcntl calls.
+    // SAFETY: the borrowed pipe owns a live descriptor throughout both fcntl calls.
     // F_GETFL takes no extra argument; F_SETFL takes only the integer flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if flags == -1 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
@@ -239,14 +450,14 @@ fn set_nonblocking(stdout: &std::process::ChildStdout) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_nonblocking(_: &std::process::ChildStdout) -> std::io::Result<()> {
+fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Pi readiness requires Unix pipes",
     ))
 }
 
-/// Window-owned readiness children. The lock protects spawn/registration and
+/// Window-owned Pi children. The lock protects spawn/registration and
 /// the complete terminate/wait operation, not RPC I/O. Shutdown thus also waits
 /// for any normal cleanup already in progress, without a PID-only kill race.
 #[derive(Clone, Default)]
