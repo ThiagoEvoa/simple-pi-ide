@@ -68,6 +68,8 @@ unicode-segmentation = "1"
 # Nonblocking child stdout keeps Pi readiness deadlines bounded, including
 # inherited pipes held open by a trusted extension subprocess.
 libc = "0.2"
+# Bounded wakeups from background RPC reads to the foreground transcript task.
+futures = "0.3"
 
 [dev-dependencies]
 # Enables gpui's test-support (TestAppContext, scroll/click simulation, a11y
