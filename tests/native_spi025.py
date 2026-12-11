@@ -125,11 +125,15 @@ def main():
                         action('click', NAMES[owner])
                         action('click', 'New Chat')
                         observe(f'{owner} context ready', lambda t: 'Shared · isolation unavailable' in t)
+                        if not args.readiness:
+                            observe(f'{owner} defaults preview complete', lambda t: 'Model: spi024-fixture/stop-confirmation' in t)
                         action('click', 'Message composer')
                         subprocess.run(['osascript', '-e', f'tell application "System Events" to keystroke "SPI025 run {owner}"'], check=True, capture_output=True)
                         action('click', 'Send')
                         if args.readiness:
-                            wait_for(lambda: len(list((root / 'children').iterdir())) == 1, 'owned startup child')
+                            # SPI-026 also owns a read-only preview child. Both are
+                            # held by this fixture; only Send belongs to the run guard.
+                            wait_for(lambda: len(list((root / 'children').iterdir())) == 2, 'owned preview and Send startup children')
                             quit_app()
                             observe('readiness guarded', lambda t: 'Stop Runs and Quit' in t)
                             action('click', 'Stop Runs and Quit')
@@ -149,7 +153,9 @@ def main():
                             print(f'PASS SPI-025 {args.entry} readiness')
                             return
                         observe(f'{owner} active', lambda t: f'SPI024 sentinel {owner}' in t and 'Running…' in t)
-                    child_pids = [int(p.name) for p in (root / 'children').iterdir()]
+                    all_child_pids = [int(p.name) for p in (root / 'children').iterdir()]
+                    child_pids = [pid for pid in all_child_pids if alive(pid)]
+                    assert len(all_child_pids) == 4, 'each chat has a reaped preview plus its live conversation'
                     assert len(child_pids) == 2 and all(alive(p) for p in child_pids)
                     quit_app()
                     observe('quit guarded for concurrent A and B', lambda t: 'Stay Open' in t and 'Stop Runs and Quit' in t)
@@ -183,7 +189,7 @@ def main():
                     release(f'B-t1-abort-{2 if args.both_fail else 1}-settle')
                     wait_for(lambda: app.poll() is not None, 'successful retry quits app')
                     assert app.returncode == 0, app.returncode
-                    wait_for(lambda: all(not alive(p) for p in child_pids), 'owned Pi children exit')
+                    wait_for(lambda: all(not alive(p) for p in all_child_pids), 'owned preview and conversation children exit')
                     assert alive(unrelated.pid), 'quit affected an unrelated process'
                     for owner in ['A', 'B']:
                         assert json.loads((root / f'inbox-{owner}.json').read_text()) == [
