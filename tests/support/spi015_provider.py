@@ -46,7 +46,7 @@ class Provider(http.server.BaseHTTPRequestHandler):
             if len(sys.argv) > 2:
                 gate = Path(sys.argv[2])
                 gate.with_suffix('.ready').touch()
-                deadline = time.monotonic() + 30
+                deadline = time.monotonic() + (float(sys.argv[3]) if len(sys.argv) > 3 else 30)
                 while not gate.exists() and time.monotonic() < deadline:
                     time.sleep(0.01)
             chunk({'content': 'Actual Pi read result: ' + content})

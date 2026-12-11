@@ -94,6 +94,7 @@ gpui::actions!(
     ]
 );
 mod quit;
+mod resume;
 use quit::{Quit, QuitDialog};
 
 /// Install the macOS pre-termination veto before accepting user actions.
@@ -316,6 +317,7 @@ pub struct RootView {
     pi_checks: PiChecks,
     _pi_lifecycle: [gpui::Subscription; 2],
     quit_dialog: Option<QuitDialog>,
+    resume_chooser: Option<resume::ResumeChooser>,
     quit_generation: u64,
     quit_focus: FocusHandle,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
@@ -987,6 +989,7 @@ impl RootView {
             pi_checks,
             _pi_lifecycle: [closed, quit],
             quit_dialog: None,
+            resume_chooser: None,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
             selected: None,
@@ -2565,6 +2568,9 @@ impl Render for RootView {
             }
             return self.render_quit_dialog(cx);
         }
+        if self.resume_chooser.is_some() {
+            return self.render_resume(window, cx);
+        }
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
@@ -2628,16 +2634,47 @@ impl Render for RootView {
                             .into_any_element()
                     })
                     .when(self.selected_project().is_some(), |sidebar| {
-                        sidebar.child(
-                            div()
-                                .cursor_pointer()
-                                .text_sm()
-                                .text_color(rgb(TEXT_SECONDARY))
-                                .child(text!("New Chat"))
-                                .id("new-chat")
-                                .debug_selector(|| "new-chat-action".to_string())
-                                .on_click(cx.listener(|this, _, _window, cx| this.new_chat(cx))),
-                        )
+                        sidebar
+                            .child(
+                                div()
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(text!("New Chat"))
+                                    .id("new-chat")
+                                    .debug_selector(|| "new-chat-action".to_string())
+                                    .on_click(
+                                        cx.listener(|this, _, _window, cx| this.new_chat(cx)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("resume-pi-session")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Resume Pi Session")
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                    .debug_selector(|| "resume-pi-session".to_owned())
+                                    .child(text!("Resume Pi Session"))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.show_resume(cx);
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &gpui::KeyDownEvent, _, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.show_resume(cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    )),
+                            )
                     }),
             )
             .child(self.workspace(cx))

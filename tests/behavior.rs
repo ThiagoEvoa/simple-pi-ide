@@ -6066,3 +6066,520 @@ async fn spi029_conflicting_or_corrupt_binding_cannot_reassign_a_session_or_deli
         cx.run_until_parked();
     }
 }
+
+#[gpui::test]
+async fn spi030_resume_is_project_level_and_enumeration_failure_is_not_empty(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let resume = vctx
+        .debug_bounds("resume-pi-session")
+        .expect("selected project offers Resume Pi Session");
+    vctx.simulate_click(resume.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Could not list Pi sessions")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "No Pi sessions associated with this project.")
+    );
+    let cancel = vctx.debug_bounds("cancel-resume").unwrap();
+    vctx.simulate_click(cancel.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Keep this retry draft")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+fn install_spi030_sdk(fixture: &DisposableFixture) {
+    install_spi029_boundary(fixture);
+    // Package discovery follows the fixture PATH's Pi executable, never the
+    // developer's real profile. Only the external SDK is substituted.
+    std::fs::write(
+        fixture.root().join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.9.0","type":"module"}"#,
+    )
+    .unwrap();
+    std::fs::create_dir_all(fixture.root().join("dist")).unwrap();
+    std::fs::write(
+        fixture.root().join("dist/index.js"),
+        include_str!("support/spi030_sdk.mjs"),
+    )
+    .unwrap();
+    let output = std::process::Command::new("which")
+        .arg("node")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "Pi discovery requires node");
+    std::os::unix::fs::symlink(
+        String::from_utf8(output.stdout).unwrap().trim(),
+        fixture.root().join("bin/node"),
+    )
+    .unwrap();
+}
+
+fn spi030_cli_history(
+    fixture: &DisposableFixture,
+    cwd: &std::path::Path,
+    id: &str,
+    name: &str,
+) -> std::path::PathBuf {
+    let encoded = format!(
+        "--{}--",
+        cwd.to_str()
+            .unwrap()
+            .trim_start_matches('/')
+            .replace(['/', '\\', ':'], "-")
+    );
+    let directory = fixture.root().join("pi-agent/sessions").join(encoded);
+    std::fs::create_dir_all(&directory).unwrap();
+    let path = directory.join(format!("{id}.jsonl"));
+    std::fs::write(
+        &path,
+        format!(
+            "{}\n",
+            serde_json::json!({"type":"session", "id":id, "cwd":cwd, "name":name})
+        ),
+    )
+    .unwrap();
+    path
+}
+
+fn spi030_click(cx: &mut TestAppContext, vctx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = vctx
+        .debug_bounds(selector)
+        .unwrap_or_else(|| panic!("missing control {selector}"));
+    vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, vctx);
+}
+
+#[gpui::test]
+async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_importing(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_spi030_sdk(&fixture);
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let other = fixture.root().join("project-b");
+    std::fs::create_dir_all(&other).unwrap();
+    let a = spi030_cli_history(
+        &fixture,
+        &project,
+        "00000000-0000-4000-8000-000000000001",
+        "CLI A",
+    );
+    let b = spi030_cli_history(
+        &fixture,
+        &other,
+        "00000000-0000-4000-8000-000000000002",
+        "CLI B",
+    );
+    let custom_a = spi030_cli_history(&fixture, &project, "spi030-Custom.id_1", "Custom CLI A");
+    let custom_b = spi030_cli_history(&fixture, &other, "spi030-unrelated-id", "Custom CLI B");
+    // An enumerated store may contain foreign cwd histories (as with a shared
+    // configured store). Their supported custom IDs must not poison A's list.
+    let foreign = custom_a.parent().unwrap().join("foreign.jsonl");
+    std::fs::rename(&custom_b, &foreign).unwrap();
+    let cli_bytes = [
+        (custom_a.clone(), std::fs::read(&custom_a).unwrap()),
+        (foreign.clone(), std::fs::read(&foreign).unwrap()),
+        (a.clone(), std::fs::read(&a).unwrap()),
+        (b.clone(), std::fs::read(&b).unwrap()),
+    ];
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch.clone()).await;
+    spi030_click(cx, &mut vctx, "send-message");
+    let bindings = fixture.root().join("state/session-associations");
+    let record_path = std::fs::read_dir(&bindings)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let record_bytes = std::fs::read(&record_path).unwrap();
+    let record: serde_json::Value = serde_json::from_slice(&record_bytes).unwrap();
+    let cwd = std::path::PathBuf::from(record["effective_cwd"].as_str().unwrap());
+    assert_ne!(cwd, project);
+    let ide_path = std::path::PathBuf::from(record["session_file"].as_str().unwrap());
+    let ide_bytes = std::fs::read(&ide_path).unwrap();
+    let before = read_a11y_texts(cx, *window);
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    let texts = read_a11y_texts(cx, *window);
+    for expected in [
+        "CLI A",
+        "Custom CLI A",
+        "Session: spi030-Custom.id_1",
+        "Scripted IDE session",
+        "Saved IDE association",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "CLI B" || t == "Custom CLI B" || t.contains("spi030-unrelated-id"))
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("Could not list Pi sessions"))
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Working folder: {}", cwd.display()))
+    );
+    assert_eq!(
+        texts.iter().filter(|t| t.starts_with("Session: ")).count(),
+        3
+    );
+    spi030_click(cx, &mut vctx, "cancel-resume");
+    assert_eq!(
+        read_a11y_texts(cx, *window),
+        before,
+        "cancel must not add CLI/sidebar chats or change the current chat"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let state = fixture.root().join("state");
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    click_sidebar_item(cx, &mut vctx, "remove-project-control");
+    reopened
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![project.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    let texts = read_a11y_texts(cx, *reopened);
+    assert!(
+        texts.iter().any(|t| t == "Scripted IDE session"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "CLI A"));
+    assert!(texts.iter().any(|t| t == "Custom CLI A"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "CLI B" || t == "Custom CLI B" || t.contains("spi030-unrelated-id"))
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("Could not list Pi sessions"))
+    );
+    spi030_click(cx, &mut vctx, "cancel-resume");
+    assert!(
+        read_a11y_texts(cx, *reopened)
+            .iter()
+            .any(|t| t == "No chat selected")
+    );
+    assert!(
+        !read_a11y_texts(cx, *reopened)
+            .iter()
+            .any(|t| t.starts_with("Unsent chat ") || t.starts_with("Chat 1 in"))
+    );
+    for (path, bytes) in cli_bytes
+        .into_iter()
+        .chain([(record_path, record_bytes), (ide_path, ide_bytes)])
+    {
+        assert_eq!(
+            std::fs::read(path).unwrap(),
+            bytes,
+            "listing must not rewrite history/mappings"
+        );
+    }
+    assert!(cwd.is_dir());
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi030_empty_failure_retry_and_keyboard_cancel_leave_no_sidebar_imports(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let project = fixture.project_dir().canonicalize().unwrap();
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "No Pi sessions associated with this project.")
+    );
+    assert!(
+        !fixture.root().join("pi-agent/sessions").exists(),
+        "empty listing is read-only"
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("resume-pi-session").is_some());
+    let path = spi030_cli_history(
+        &fixture,
+        &project,
+        "00000000-0000-4000-8000-000000000003",
+        "Recoverable CLI session",
+    );
+    let bytes = std::fs::read(&path).unwrap();
+    for failure in [
+        "sdk-fail",
+        "corrupt-history",
+        "corrupt-mapping",
+        "directory-not-folder",
+        "unsupported-sdk-version",
+    ] {
+        match failure {
+            "unsupported-sdk-version" => std::fs::write(
+                fixture.root().join("package.json"),
+                r#"{"name":"@earendil-works/pi-coding-agent","version":"2.0.0","type":"module"}"#,
+            )
+            .unwrap(),
+            "sdk-fail" => std::fs::write(fixture.root().join(failure), "").unwrap(),
+            "corrupt-history" => std::fs::write(&path, "not json\n").unwrap(),
+            "corrupt-mapping" => {
+                std::fs::create_dir_all(fixture.root().join("state/session-associations")).unwrap();
+                std::fs::write(
+                    fixture.root().join("state/session-associations/bad.json"),
+                    "{}",
+                )
+                .unwrap();
+            }
+            _ => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::remove_dir(path.parent().unwrap()).unwrap();
+                std::fs::write(path.parent().unwrap(), "not a directory").unwrap();
+            }
+        }
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Could not list Pi sessions")),
+            "{failure}: {texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("synthetic-secret")
+            || t == "No Pi sessions associated with this project."));
+        match failure {
+            "unsupported-sdk-version" => std::fs::write(
+                fixture.root().join("package.json"),
+                r#"{"name":"@earendil-works/pi-coding-agent","version":"1.9.0","type":"module"}"#,
+            )
+            .unwrap(),
+            "sdk-fail" => std::fs::remove_file(fixture.root().join(failure)).unwrap(),
+            "corrupt-history" => std::fs::write(&path, &bytes).unwrap(),
+            "corrupt-mapping" => {
+                std::fs::remove_file(fixture.root().join("state/session-associations/bad.json"))
+                    .unwrap()
+            }
+            _ => {
+                std::fs::remove_file(path.parent().unwrap()).unwrap();
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(&path, &bytes).unwrap();
+            }
+        }
+        spi030_click(cx, &mut vctx, "retry-resume");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|t| t == "Recoverable CLI session"),
+            "{texts:?}"
+        );
+        spi030_click(cx, &mut vctx, "cancel-resume");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "Keep this retry draft")
+        );
+    }
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi030_retry_keeps_keyboard_access_after_recovery_and_repeated_failure(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let project = fixture.project_dir().canonicalize().unwrap();
+    for index in 0..24 {
+        spi030_cli_history(
+            &fixture,
+            &project,
+            &format!("00000000-0000-4000-8000-{index:012}"),
+            &format!("CLI {index:02}"),
+        );
+    }
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let failure = fixture.root().join("sdk-fail");
+    for keyboard_retry in [false, true] {
+        for recover in [true, false] {
+            for keyboard_cancel in [false, true] {
+                std::fs::write(&failure, "").unwrap();
+                spi030_click(cx, &mut vctx, "resume-pi-session");
+                assert!(vctx.debug_bounds("retry-resume").is_some());
+                if recover {
+                    std::fs::remove_file(&failure).unwrap();
+                }
+                // Exercise both production handlers, never call show_resume directly.
+                if keyboard_retry {
+                    vctx.simulate_keystrokes("tab tab enter");
+                    settle_for_a11y(cx, &mut vctx);
+                } else {
+                    spi030_click(cx, &mut vctx, "retry-resume");
+                }
+                let texts = read_a11y_texts(cx, *window);
+                assert!(
+                    if recover {
+                        texts.iter().any(|t| t == "CLI 23")
+                    } else {
+                        texts
+                            .iter()
+                            .any(|t| t.contains("Could not list Pi sessions"))
+                    },
+                    "keyboard_retry={keyboard_retry}, recover={recover}: {texts:?}"
+                );
+                if keyboard_cancel {
+                    vctx.simulate_keystrokes("tab"); // focus the list after retry
+                    if recover {
+                        vctx.simulate_keystrokes("end");
+                        settle_for_a11y(cx, &mut vctx);
+                        let viewport = vctx.debug_bounds("resume-session-list").unwrap();
+                        let last = vctx.debug_bounds("resume-session-23").unwrap();
+                        assert!(
+                            viewport.contains(&last.center()),
+                            "retry must allow list scrolling"
+                        );
+                        vctx.simulate_keystrokes("home");
+                        settle_for_a11y(cx, &mut vctx);
+                        assert!(
+                            viewport
+                                .contains(&vctx.debug_bounds("resume-session-0").unwrap().center())
+                        );
+                    } else {
+                        vctx.simulate_keystrokes("tab"); // skip Retry to reach Cancel
+                    }
+                    vctx.simulate_keystrokes("tab enter");
+                } else {
+                    vctx.simulate_keystrokes("escape");
+                }
+                settle_for_a11y(cx, &mut vctx);
+                assert!(
+                    vctx.debug_bounds("resume-pi-session").is_some(),
+                    "retry must retain dismissal focus: keyboard_retry={keyboard_retry}, recover={recover}, keyboard_cancel={keyboard_cancel}"
+                );
+                assert!(
+                    read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t == "Keep this retry draft")
+                );
+                assert!(!fixture.root().join("state/session-associations").exists());
+            }
+        }
+    }
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi030_saved_parent_wins_over_cwd_and_missing_history_is_not_a_ghost(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let other = fixture.root().join("project-b");
+    std::fs::create_dir_all(&other).unwrap();
+    let id = "00000000-0000-4000-8000-000000000004";
+    let history = spi030_cli_history(&fixture, &project, id, "Owned by B, not A");
+    let records = fixture.root().join("state/session-associations");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(records.join(format!("{id}.json")), serde_json::to_vec(&serde_json::json!({
+        "version":1, "session_id":id, "session_file": history, "project_path":other, "effective_cwd":project
+    })).unwrap()).unwrap();
+    let missing = "00000000-0000-4000-8000-000000000005";
+    std::fs::write(records.join(format!("{missing}.json")), serde_json::to_vec(&serde_json::json!({
+        "version":1, "session_id":missing, "session_file":fixture.root().join("missing-history/deleted.jsonl"),
+        "project_path":project, "effective_cwd":fixture.root().join("missing-worktree")
+    })).unwrap()).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "No Pi sessions associated with this project."),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "Owned by B, not A" || t.contains(missing))
+    );
+    spi030_click(cx, &mut vctx, "cancel-resume");
+    // Move the persisted owner to A but mismatch its effective cwd: it must
+    // report invalid enumeration rather than reinterpret the session.
+    std::fs::write(records.join(format!("{id}.json")), serde_json::to_vec(&serde_json::json!({
+        "version":1, "session_id":id, "session_file": history, "project_path":project, "effective_cwd":other
+    })).unwrap()).unwrap();
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Could not list Pi sessions"))
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi030_keyboard_scrolls_long_listing_and_cancel_preserves_draft(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let project = fixture.project_dir().canonicalize().unwrap();
+    for index in 0..24 {
+        spi030_cli_history(
+            &fixture,
+            &project,
+            &format!("00000000-0000-4000-8000-{index:012}"),
+            &format!("CLI {index:02}"),
+        );
+    }
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    vctx.simulate_keystrokes("tab end");
+    settle_for_a11y(cx, &mut vctx);
+    let viewport = vctx.debug_bounds("resume-session-list").unwrap();
+    let last = vctx.debug_bounds("resume-session-23").unwrap();
+    assert!(
+        viewport.contains(&last.center()),
+        "last session scrolls into view: {last:?}, {viewport:?}"
+    );
+    vctx.simulate_keystrokes("home");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(viewport.contains(&vctx.debug_bounds("resume-session-0").unwrap().center()));
+    vctx.simulate_keystrokes("tab enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Keep this retry draft")
+    );
+    assert!(!fixture.root().join("state/session-associations").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}

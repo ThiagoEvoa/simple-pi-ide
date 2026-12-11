@@ -18,6 +18,9 @@ use serde_json::{Value, json};
 
 use crate::session_association::SessionIdentity;
 
+mod catalog;
+pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
+
 /// How the Pi child inherits its environment. Normal app launches inherit all
 /// configuration unchanged. Isolated launches let integration tests supply a
 /// disposable HOME/agent directory without changing process-global environment.
@@ -54,9 +57,13 @@ impl PiLaunch {
     }
 
     fn executable(&self) -> Option<PathBuf> {
+        self.find_executable("pi")
+    }
+
+    fn find_executable(&self, name: &str) -> Option<PathBuf> {
         let path = self.search_path()?;
         std::env::split_paths(&path)
-            .map(|dir| dir.join("pi"))
+            .map(|dir| dir.join(name))
             .find_map(|candidate| {
                 let metadata = candidate.metadata().ok()?;
                 #[cfg(unix)]
