@@ -2028,6 +2028,11 @@ fn isolated_pi_environment(
     fixture: &DisposableFixture,
     path: std::ffi::OsString,
 ) -> app_pi::PiLaunch {
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    if !bin.join("git").exists() {
+        std::os::unix::fs::symlink("/usr/bin/git", bin.join("git")).unwrap();
+    }
     let home = fixture.root().join("pi-home");
     let agent = fixture.root().join("pi-agent");
     std::fs::create_dir_all(&home).unwrap();
@@ -2499,6 +2504,8 @@ fn install_chat_pi(fixture: &DisposableFixture, outcome: &str) {
     let script = format!(
         r#"#!/usr/bin/python3
 import json, os, sys
+with open({receipt:?}, 'w') as f:
+    json.dump({{'pid': os.getpid(), 'cwd': os.getcwd()}}, f)
 outcome = {outcome:?}
 if sys.argv[1:] != ['--mode', 'rpc', '--no-session']:
     sys.exit(2)
@@ -2540,7 +2547,8 @@ for line in sys.stdin:
     else:
         sys.exit(4)
     emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
-"#
+"#,
+        receipt = fixture.root().join("pi-started"),
     );
     std::fs::write(bin.join("pi"), script).unwrap();
     std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -3128,18 +3136,14 @@ async fn spi016_new_chats_isolate_committed_head_and_reuse_worktrees(cx: &mut Te
 async fn spi016_creation_failure_blocks_send_without_fallback_and_keeps_draft(
     cx: &mut TestAppContext,
 ) {
-    for no_commit in [true, false] {
+    {
         let fixture = DisposableFixture::create();
-        if no_commit {
-            fixture_git(&fixture, &["init", "-b", "empty-fixture"]);
-        } else {
-            dirty_git_fixture(&fixture);
-            let state = fixture.root().join("state");
-            std::fs::create_dir_all(&state).unwrap();
-            // Fail allocation deterministically without relying on root/uid
-            // permission behavior. Must not launch Pi in the source instead.
-            std::fs::write(state.join("worktrees"), "blocked allocation").unwrap();
-        }
+        dirty_git_fixture(&fixture);
+        let state = fixture.root().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        // Unborn repos now deliberately use Shared (SPI-018). Unexpected
+        // app-state allocation failures must still fail closed.
+        std::fs::write(state.join("worktrees"), "blocked allocation").unwrap();
         install_worktree_pi(&fixture);
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
@@ -3782,4 +3786,613 @@ async fn spi017_storage_cannot_escape_into_source_repository_outside_selected_su
         0,
         "no allocation anywhere in source checkout"
     );
+}
+
+// SPI-018 exercises production picker/New Chat/composer/Send, never context helpers.
+// Only Git is relative; Pi stays in an absolute disposable bin so Send also
+// verifies that a different worktree cwd does not break executable discovery.
+fn spi018_relative_git_launch(
+    fixture: &DisposableFixture,
+    project: &std::path::Path,
+    relative: &str,
+) -> app_pi::PiLaunch {
+    let git_dir = project.join(relative);
+    std::fs::create_dir_all(&git_dir).unwrap();
+    std::os::unix::fs::symlink("/usr/bin/git", git_dir.join("git")).unwrap();
+    let path = std::env::join_paths([
+        fixture.root().join("bin"),
+        std::path::PathBuf::from(relative),
+    ])
+    .unwrap();
+    let launch = isolated_pi_environment(fixture, path);
+    std::fs::remove_file(fixture.root().join("bin/git")).unwrap();
+    launch
+}
+
+async fn spi018_assert_shared_send(
+    cx: &mut TestAppContext,
+    fixture: &DisposableFixture,
+    launch: app_pi::PiLaunch,
+    reason: &str,
+) {
+    let (window, mut vctx) = open_readiness_composer(cx, fixture, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    let cwd = fixture.project_dir().canonicalize().unwrap();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Shared · isolation unavailable"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == reason), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == &format!("Effective working path: {}", cwd.display())),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|text| text == &format!("Turn 1: Keep this retry draft | disposable SPI-008 fixture; safe to delete | cwd={}", cwd.display())), "{texts:?}");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert!(!fixture.root().join("state/worktrees").exists());
+    eprintln!(
+        "SPI018 Shared Send: {reason}; cwd={}; response confirms selected-folder relative read",
+        cwd.display()
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi018_missing_git_plain_folder_and_unborn_send_shared_with_explanation(
+    cx: &mut TestAppContext,
+) {
+    for variant in ["missing-git", "plain", "unborn"] {
+        let fixture = DisposableFixture::create();
+        assert!(fixture.is_isolated_from_personal_state());
+        match variant {
+            "missing-git" => {
+                dirty_git_fixture(&fixture);
+            }
+            "unborn" => {
+                fixture_git(&fixture, &["init", "-b", "unborn-fixture"]);
+            }
+            _ => {}
+        }
+        install_chat_pi(&fixture, "success");
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        // Missing executable only in this window's child environment, never a
+        // process-global PATH mutation or a change to the user's Git install.
+        if variant == "missing-git" {
+            let git = fixture.root().join("bin/git");
+            if git.exists() {
+                std::fs::remove_file(git).unwrap();
+            }
+        }
+        let reason = match variant {
+            "missing-git" => {
+                "Git executable not found on PATH. This chat runs directly in the selected folder; Git isolation is unavailable."
+            }
+            "unborn" => {
+                "This Git repository has no first commit. This chat runs directly in the selected folder until a commit is available for isolation."
+            }
+            _ => {
+                "This folder is not in a Git working copy. This chat runs directly in the selected folder."
+            }
+        };
+        spi018_assert_shared_send(cx, &fixture, launch, reason).await;
+    }
+}
+
+#[gpui::test]
+async fn spi018_git_worktree_error_is_visible_blocks_send_and_same_draft_retries(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_chat_pi(&fixture, "success");
+    // Real Git fails inside `worktree add`, not during app-state allocation.
+    let obstruction = fixture.project_dir().join(".git/worktrees");
+    std::fs::write(&obstruction, "force real Git worktree creation failure").unwrap();
+    let launch =
+        spi018_relative_git_launch(&fixture, &fixture.project_dir(), "spi018-relative-git");
+    let index = std::fs::read(fixture.project_dir().join(".git/index")).unwrap();
+    let status = fixture_git(&fixture, &["status", "--porcelain", "--ignored"]);
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.starts_with("Could not prepare or save this chat's Git worktree.")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("fatal:") && text.contains("Not a directory")),
+        "original Git diagnostic must be visible: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Effective working path: Not ready")
+    );
+    assert!(texts.iter().any(|text| text == "New chat · not sent"));
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "Shared · isolation unavailable"
+                || text == "You"
+                || text.starts_with("Turn 1:"))
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+    assert!(
+        !fixture.root().join("pi-started").exists(),
+        "blocked Send must not start Pi"
+    );
+    assert_eq!(
+        std::fs::read(fixture.project_dir().join(".git/index")).unwrap(),
+        index
+    );
+    assert_eq!(
+        fixture_git(&fixture, &["status", "--porcelain", "--ignored"]),
+        status
+    );
+    std::fs::remove_file(&obstruction).unwrap();
+    let retry = vctx
+        .debug_bounds("retry-working-context")
+        .expect("recover without losing this chat's draft");
+    vctx.simulate_click(retry.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let cwd = effective_path(cx, &window);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|text| text == &format!("Turn 1: Keep this retry draft | disposable SPI-008 fixture; safe to delete | cwd={}", cwd.display())), "{texts:?}");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    eprintln!(
+        "SPI018 real Git worktree-add failure: original fatal/Not a directory visible; no Pi launch/message/Shared fallback; same draft retried successfully in isolated cwd={}",
+        cwd.display()
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi018_broken_git_or_corrupt_head_is_not_an_unborn_shared_repo(cx: &mut TestAppContext) {
+    use std::os::unix::fs::PermissionsExt;
+    for variant in [
+        "missing-interpreter",
+        "relative-missing-interpreter",
+        "dangling-git",
+        "non-executable",
+        "corrupt-head",
+        "verbose-worktree-error",
+    ] {
+        let fixture = DisposableFixture::create();
+        dirty_git_fixture(&fixture);
+        install_chat_pi(&fixture, "success");
+        let (launch, git) = if variant == "relative-missing-interpreter" {
+            (
+                spi018_relative_git_launch(&fixture, &fixture.project_dir(), "spi018-relative-git"),
+                fixture.project_dir().join("spi018-relative-git/git"),
+            )
+        } else {
+            (
+                isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string()),
+                fixture.root().join("bin/git"),
+            )
+        };
+        let expected = match variant {
+            "dangling-git" => {
+                std::fs::remove_file(&git).unwrap();
+                std::os::unix::fs::symlink(fixture.root().join("absent-git"), &git).unwrap();
+                "No such file or directory"
+            }
+            "missing-interpreter" | "relative-missing-interpreter" | "non-executable" => {
+                std::fs::remove_file(&git).unwrap();
+                std::fs::write(&git, "#!/missing/spi018/interpreter\n").unwrap();
+                std::fs::set_permissions(
+                    &git,
+                    std::fs::Permissions::from_mode(if variant == "non-executable" {
+                        0o644
+                    } else {
+                        0o755
+                    }),
+                )
+                .unwrap();
+                if variant == "non-executable" {
+                    "Permission denied"
+                } else {
+                    "No such file or directory"
+                }
+            }
+            "corrupt-head" => {
+                std::fs::write(
+                    fixture.project_dir().join(".git/refs/heads/fixture"),
+                    "ffffffffffffffffffffffffffffffffffffffff\n",
+                )
+                .unwrap();
+                "Needed a single revision"
+            }
+            _ => {
+                std::fs::remove_file(&git).unwrap();
+                // Only substitute Git's executable boundary. All discovery and
+                // HEAD reads use real Git; only actual worktree add is rejected.
+                std::fs::write(&git, r#"#!/usr/bin/python3
+import os, sys
+if 'worktree' in sys.argv and 'add' in sys.argv:
+    sys.stderr.write('fatal: SPI018 controlled worktree creation error\n' + 'bounded diagnostic\n' * 10000)
+    sys.exit(73)
+os.execv('/usr/bin/git', ['/usr/bin/git'] + sys.argv[1:])
+"#).unwrap();
+                std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
+                "fatal: SPI018 controlled worktree creation error"
+            }
+        };
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|text| text
+                .starts_with("Could not prepare or save this chat's Git worktree.")
+                && text.contains(expected)),
+            "{variant}: {texts:?}"
+        );
+        assert!(texts.iter().any(|text| text == "New chat · not sent"));
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Shared · isolation unavailable" || text == "You")
+        );
+        assert!(!fixture.root().join("pi-started").exists());
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        assert!(
+            composer.bottom() < gpui::px(640.),
+            "diagnostics must not push draft out of window: {composer:?}"
+        );
+        if variant == "verbose-worktree-error" {
+            let diagnostic = texts.iter().find(|text| text.contains(expected)).unwrap();
+            assert!(diagnostic.ends_with("[Git output truncated]"));
+            assert!(diagnostic.len() < 66000);
+        }
+        eprintln!(
+            "SPI018 unexpected {variant}: original diagnostic {expected:?}; blocked/no Pi launch; draft kept"
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+const SPI018_INSPECT: &str = r#"
+import json, os
+from pathlib import Path
+print('SPI016 snapshot: ' + json.dumps({'cwd': os.getcwd(), 'marker': Path('MARKER.txt').read_text()}))
+"#;
+
+#[gpui::test]
+#[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
+async fn spi018_actual_pi_shared_cases_and_worktree_failure_never_launches(
+    cx: &mut TestAppContext,
+) {
+    use std::io::BufRead;
+    use std::os::unix::fs::PermissionsExt;
+    struct Provider(std::process::Child);
+    impl Drop for Provider {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let mut provider = Provider(
+        std::process::Command::new("/usr/bin/python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi016_provider.py"
+            ))
+            .arg(SPI018_INSPECT)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+    let mut port = String::new();
+    std::io::BufReader::new(provider.0.stdout.take().unwrap())
+        .read_line(&mut port)
+        .unwrap();
+    let port: u16 = port.trim().parse().unwrap();
+    let pi = simple_pi_ide::pi_probe::discover_pi().expect("actual Pi installed on PATH");
+    let version = std::process::Command::new(&pi)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(version.status.success());
+    for variant in [
+        "missing-git",
+        "plain",
+        "unborn",
+        "relative-git",
+        "worktree-failure",
+    ] {
+        let fixture = DisposableFixture::create();
+        assert!(fixture.is_isolated_from_personal_state());
+        match variant {
+            "missing-git" | "relative-git" | "worktree-failure" => {
+                dirty_git_fixture(&fixture);
+            }
+            "unborn" => {
+                fixture_git(&fixture, &["init", "-b", "unborn-fixture"]);
+            }
+            _ => {}
+        }
+        let obstruction = fixture.project_dir().join(".git/worktrees");
+        if variant == "worktree-failure" {
+            std::fs::write(&obstruction, "force real Git failure").unwrap();
+        }
+        let bin = fixture.root().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // PATH contains only disposable links to necessary installed tools. In
+        // the missing-Git variant there is truly no Git executable on PATH.
+        for (name, target) in [
+            ("node", "/opt/homebrew/bin/node"),
+            ("bash", "/bin/bash"),
+            ("sh", "/bin/sh"),
+        ] {
+            std::os::unix::fs::symlink(target, bin.join(name)).unwrap();
+        }
+        let receipt = fixture.root().join("pi-started");
+        std::fs::write(
+            bin.join("pi"),
+            format!(
+                r#"#!/usr/bin/python3
+import json, os, sys
+from pathlib import Path
+Path({receipt:?}).write_text(json.dumps({{'cwd': os.getcwd(), 'pid': os.getpid()}}))
+os.execv({pi:?}, [{pi:?}] + sys.argv[1:])
+"#
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let launch = if matches!(variant, "relative-git" | "worktree-failure") {
+            spi018_relative_git_launch(&fixture, &fixture.project_dir(), "spi018-relative-git")
+        } else {
+            isolated_pi_environment(&fixture, bin.clone().into_os_string())
+        };
+        if variant == "missing-git" {
+            std::fs::remove_file(bin.join("git")).unwrap();
+        }
+        std::fs::write(fixture.root().join("pi-agent/settings.json"), r#"{"defaultProvider":"spi016-local","defaultModel":"fixture-filesystem","defaultProjectTrust":"ask"}"#).unwrap();
+        std::fs::write(fixture.root().join("pi-agent/auth.json"), "{}").unwrap();
+        std::fs::write(fixture.root().join("pi-agent/models.json"), serde_json::json!({"providers":{
+            "spi016-local": {"baseUrl":format!("http://127.0.0.1:{port}/v1"),"api":"openai-completions",
+            "apiKey":"fixture-not-a-secret","models":[{"id":"fixture-filesystem","reasoning":false,
+            "input":["text"],"contextWindow":32768,"maxTokens":2048,
+            "cost":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}}]}
+        }}).to_string()).unwrap();
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let cwd = if variant == "relative-git" {
+            let cwd = effective_path(cx, &window);
+            assert_ne!(cwd, fixture.project_dir().canonicalize().unwrap());
+            assert!(
+                cwd.starts_with(
+                    fixture
+                        .root()
+                        .canonicalize()
+                        .unwrap()
+                        .join("state/worktrees")
+                )
+            );
+            cwd
+        } else {
+            fixture.project_dir().canonicalize().unwrap()
+        };
+        if variant == "worktree-failure" {
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let texts = read_a11y_texts(cx, *window);
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text.contains("fatal:") && text.contains("Not a directory")),
+                "{texts:?}"
+            );
+            assert!(texts.iter().any(|text| text == "New chat · not sent"));
+            assert!(
+                !texts
+                    .iter()
+                    .any(|text| text == "Shared · isolation unavailable" || text == "You")
+            );
+            assert!(
+                !receipt.exists(),
+                "worktree failure must never start actual Pi"
+            );
+            assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+            eprintln!(
+                "SPI018 actual-Pi launcher worktree failure: original error visible, draft kept, no process-start receipt or sent message"
+            );
+        } else {
+            let texts = read_a11y_texts(cx, *window);
+            if variant == "relative-git" {
+                assert!(texts.iter().any(|text| text == "Isolated"), "{texts:?}");
+                assert!(
+                    !texts
+                        .iter()
+                        .any(|text| text == "Shared · isolation unavailable")
+                );
+            } else {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|text| text == "Shared · isolation unavailable"),
+                    "{texts:?}"
+                );
+                let expected_reason = match variant {
+                    "missing-git" => "Git executable not found",
+                    "unborn" => "This Git repository has no first commit",
+                    _ => "This folder is not in a Git working copy",
+                };
+                assert!(
+                    texts.iter().any(|text| text.starts_with(expected_reason)),
+                    "{texts:?}"
+                );
+                assert!(!fixture.root().join("state/worktrees").exists());
+            }
+            assert!(
+                texts
+                    .iter()
+                    .any(|text| text == &format!("Effective working path: {}", cwd.display()))
+            );
+            let snapshot = send_worktree_prompt(
+                cx,
+                &window,
+                &mut vctx,
+                "Inspect selected folder relative MARKER.txt and cwd",
+            );
+            assert_eq!(snapshot["cwd"], cwd.display().to_string());
+            assert_eq!(
+                snapshot["marker"],
+                "disposable SPI-008 fixture; safe to delete"
+            );
+            eprintln!("SPI018 actual Pi {variant}: {snapshot}");
+        }
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+        if receipt.exists() {
+            let started: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+            assert_eq!(
+                unsafe { libc::kill(started["pid"].as_i64().unwrap() as libc::pid_t, 0) },
+                -1,
+                "closed fixture window reaps actual Pi"
+            );
+            assert_eq!(started["cwd"], cwd.display().to_string());
+        }
+        assert!(!fixture.root().join("pi-agent/trust.json").exists());
+        assert!(!fixture.root().join("pi-agent/sessions").exists());
+        assert_eq!(
+            std::fs::read_to_string(fixture.root().join("pi-agent/auth.json")).unwrap(),
+            "{}"
+        );
+    }
+    eprintln!(
+        "SPI018 actual Pi {} at {}; real bash tool/loopback model; disposable HOME/PATH/config, no inherited credentials; not remote model/auth quality or native-window/VoiceOver QA",
+        String::from_utf8_lossy(&version.stdout).trim(),
+        pi.display()
+    );
+}
+
+#[gpui::test]
+async fn spi018_relative_git_path_send_is_isolated_not_silently_shared(cx: &mut TestAppContext) {
+    // Exact reviewer reproduction, plus an empty PATH segment (selected cwd).
+    for relative in ["spi018-relative-git", ""] {
+        let fixture = DisposableFixture::create();
+        dirty_git_fixture(&fixture);
+        install_chat_pi(&fixture, "success");
+        let launch = spi018_relative_git_launch(&fixture, &fixture.project_dir(), relative);
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            fixture.root().join("pi-started").exists(),
+            "exercise actual Send"
+        );
+        assert!(
+            texts.iter().any(|text| text.starts_with("Turn 1:")),
+            "prompt must reach external Pi fixture: {texts:?}"
+        );
+        assert!(
+            texts.iter().any(|text| text == "Isolated"),
+            "available Git must not be mistaken for missing: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|text| text == "Shared · isolation unavailable")
+        );
+        let cwd = effective_path(cx, &window);
+        assert_ne!(cwd, fixture.project_dir().canonicalize().unwrap());
+        assert!(
+            cwd.starts_with(
+                fixture
+                    .root()
+                    .canonicalize()
+                    .unwrap()
+                    .join("state/worktrees")
+            )
+        );
+        assert!(texts.iter().any(|text| text == &format!("Turn 1: Keep this retry draft | disposable SPI-008 fixture; safe to delete | cwd={}", cwd.display())), "{texts:?}");
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+        eprintln!(
+            "SPI018 relative PATH {relative:?}: Send completed in isolated cwd={}",
+            cwd.display()
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi018_relative_git_path_survives_nested_project_to_root_cwd_change(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let (nested, head) = nested_git_fixture(&fixture);
+    let relative = "spi018-relative-git";
+    install_inspecting_pi(&fixture, SPI017_INSPECT);
+    let launch = spi018_relative_git_launch(&fixture, &nested, relative);
+    nested_chat_scenario(cx, &fixture, &nested, &head, launch).await;
+}
+
+#[gpui::test]
+async fn spi018_unset_child_path_uses_native_git_lookup_not_shared(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    let home = fixture.root().join("pi-home");
+    std::fs::create_dir_all(&home).unwrap();
+    // No global env mutation. Native Unix lookup can still find system Git.
+    let launch = app_pi::PiLaunch::isolated(vec![("HOME".into(), home.into_os_string())]);
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|text| text == "Isolated"), "{texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|text| text == "Shared · isolation unavailable")
+    );
+    let cwd = effective_path(cx, &window);
+    assert_ne!(cwd, fixture.project_dir().canonicalize().unwrap());
+    // Pi's existing unset-PATH discovery is separate; don't claim a sent turn.
+    click_send_and_assert(cx, &window, &mut vctx, "Pi executable not found.");
+    eprintln!(
+        "SPI018 unset PATH: native Git isolated cwd={}; Pi discovery separately reports missing Pi with draft retained",
+        cwd.display()
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
 }

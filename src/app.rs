@@ -306,7 +306,7 @@ struct Chat {
     run_error: Option<TurnError>,
     connection_lost: bool,
     // None while New Chat prepares the context. Errors block Send, never fall back.
-    working_context: Option<Result<WorkingContext, &'static str>>,
+    working_context: Option<Result<WorkingContext, String>>,
 }
 
 struct ChatMessage {
@@ -369,6 +369,48 @@ impl RootView {
         self.selected.and_then(|ix| self.projects.get(ix))
     }
 
+    fn prepare_working_context(&mut self, path: PathBuf, id: u64, cx: &mut Context<Self>) {
+        let owner = path.clone();
+        let state_dir = self.state_dir.clone();
+        let launch = self.pi_launch.clone();
+        let prepare =
+            cx.background_spawn(async move { WorkingContext::create(&owner, &state_dir, &launch) });
+        let owner = path.clone();
+        cx.spawn(async move |this, cx| {
+            let context = prepare.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this
+                    .chats
+                    .get_mut(&owner)
+                    .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                {
+                    chat.working_context = Some(context);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn retry_working_context(&mut self, cx: &mut Context<Self>) {
+        let Some((path, id)) = self.selected_chat.clone() else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(&path)
+            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+        else {
+            return;
+        };
+        if !matches!(chat.working_context, Some(Err(_))) {
+            return;
+        }
+        chat.working_context = None;
+        self.prepare_working_context(path, id, cx);
+        cx.notify();
+    }
+
     /// Opens a fresh unsent chat in the selected available project.
     ///
     /// Chat/draft content is in-memory; worktree context metadata is persisted.
@@ -397,25 +439,7 @@ impl RootView {
             connection_lost: false,
             working_context: None,
         });
-        let owner = path.clone();
-        let state_dir = self.state_dir.clone();
-        let prepare =
-            cx.background_spawn(async move { WorkingContext::create(&owner, &state_dir) });
-        let owner = path.clone();
-        cx.spawn(async move |this, cx| {
-            let context = prepare.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(chat) = this
-                    .chats
-                    .get_mut(&owner)
-                    .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
-                {
-                    chat.working_context = Some(context);
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
+        self.prepare_working_context(path.clone(), id, cx);
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
         self.reset_composer_selection();
@@ -893,7 +917,7 @@ impl RootView {
                 .expect("active chat");
             let (context_state, effective_path, context_ready) = match &chat.working_context {
                 None => ("Preparing working context…", "Not ready".to_owned(), false),
-                Some(Err(error)) => (*error, "Not ready".to_owned(), false),
+                Some(Err(error)) => (error.as_str(), "Not ready".to_owned(), false),
                 Some(Ok(context)) => (
                     if context.isolated {
                         "Isolated"
@@ -904,6 +928,12 @@ impl RootView {
                     true,
                 ),
             };
+            let shared_reason = chat
+                .working_context
+                .as_ref()
+                .and_then(|context| context.as_ref().ok())
+                .and_then(|context| context.shared_reason);
+            let context_failed = matches!(chat.working_context, Some(Err(_)));
             let checking_pi = chat.checking_pi;
             let busy = checking_pi || chat.running_pi;
             let has_messages = !chat.messages.is_empty();
@@ -951,8 +981,26 @@ impl RootView {
                         .child(text!(format!("Working context: {project_path}")))
                         .debug_selector(|| "working-context".to_string()),
                 )
-                .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
-                    .child(text!(context_state)))
+                .child(div().id("working-context-status").role(gpui::Role::Status).max_h(px(120.)).overflow_y_scroll().flex_none()
+                    .text_sm().text_color(rgb(TEXT_SECONDARY))
+                    .child(text!(context_state.to_owned())))
+                .when_some(shared_reason, |view, reason| view.child(div().text_sm().text_color(rgb(TEXT_SECONDARY)).child(text!(reason))))
+                .when(context_failed, |view| view.child(
+                    div().id("retry-working-context").role(gpui::Role::Button).aria_label("Retry working context")
+                        .aria_description("Retry Git setup for this chat without sending or clearing the draft")
+                        .tab_index(0).tab_stop(true).cursor_pointer().text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                        .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                        .child(text!("Retry working context"))
+                        .debug_selector(|| "retry-working-context".to_string())
+                        .on_click(cx.listener(|this, _, _, cx| this.retry_working_context(cx)))
+                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                            if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                this.retry_working_context(cx);
+                                cx.stop_propagation();
+                            }
+                        }))
+                ))
                 .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
                     .child(text!(format!("Effective working path: {effective_path}"))))
                 .child(
@@ -1628,8 +1676,8 @@ pub fn open_main_window_with_state_dir(
     open_main_window_with_pi(state_dir, PiLaunch::default(), cx)
 }
 
-/// Production open path with an explicit Pi process environment for isolated
-/// integration fixtures. Normal windows use inherited configuration unchanged.
+/// Production open path with an explicit child environment for isolated Pi
+/// and Git integration fixtures. Normal windows inherit configuration unchanged.
 pub fn open_main_window_with_pi(
     state_dir: &Path,
     pi_launch: PiLaunch,

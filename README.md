@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Per-chat working folders (SPI-015–SPI-017)
+## Per-chat working folders (SPI-015–SPI-018)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
@@ -44,15 +44,32 @@ manually removing a retained worktree with Git. Chat/transcript/session restore
 is not implemented by this card; relaunch still selects nothing, and New Chat
 allocates a fresh context rather than reusing an old chat's directory.
 
-Ordinary non-Git folders retain **Shared · isolation unavailable** and run in
-the selected folder. Differentiated unavailable-isolation states (SPI-018)
-remain a later card. If the nested directory is absent from the creation
-commit (for example, an untracked/dirty-only folder), is a file, or traverses
-a symlink in the new checkout, setup fails before Pi launches. It never falls
-back to the repository root, source folder, or app cwd. Git metadata without
-a valid commit, a failed checkout, or failed context-state write likewise
-blocks Send with guidance and retains the draft. Git work runs off the UI
-thread, bounded to 60 seconds per command. Partial worktrees are preserved on failure.
+Missing Git on the app's `PATH`, ordinary non-Git folders, and **unborn Git
+repositories** (a symbolic HEAD whose branch has no first commit) use
+**Shared · isolation unavailable**, explain why isolation is unavailable, and
+run directly in the canonical selected folder. This choice stays attached to
+the chat; open a new chat after installing Git or creating a first commit if
+you want isolation. Git lookup uses the window's child environment. Relative
+and empty `PATH` entries are anchored to the canonical selected project for
+all Git setup commands, including commands run at an enclosing repository
+root. An unset `PATH` retains native OS default lookup; it is not assumed to
+mean Git is missing. Only a failed launch with confirmed absent candidates
+on an explicit `PATH` selects the missing-Git Shared case; uncertain lookup
+or installed-but-unlaunchable tools block instead.
+
+Unexpected setup failures **block Send**, keep **Effective working path: Not
+ready**, and retain the editable draft. The original local Git diagnostic is
+shown in a scrollable status area, not app logs; output is bounded to 64 KiB
+per pipe with an explicit truncation marker. Fix the cause and choose **Retry
+working context** to prepare the same chat again without sending/clearing its
+draft. Then choose Send explicitly. An installed but unlaunchable Git, corrupt
+HEAD, failed worktree creation, or failed context-state write is never silently
+Shared. Likewise, if a nested directory is absent from the creation commit
+(for example, an untracked/dirty-only folder), is a file, or traverses a symlink
+in the new checkout, setup fails before Pi launches. It never falls back to
+the repository root, source folder, or app cwd. Git work runs off the UI
+thread, bounded to 60 seconds per command. Partial worktrees are preserved on
+failure; retry allocates a fresh context rather than erasing a partial checkout.
 
 The app discovers `pi` on its inherited `PATH` and starts
 `pi --mode rpc --no-session` in the chat's effective working directory, never in
@@ -88,10 +105,12 @@ cargo test --locked --workspace
 cargo test --locked --test behavior
 cargo test --locked --test behavior spi016 -- --nocapture
 cargo test --locked --test behavior spi017 -- --nocapture
+cargo test --locked --test behavior spi018 -- --nocapture
 # Installed Pi, disposable HOME/config, no inherited keys, no remote model:
 cargo test --locked --test behavior spi015_actual_pi_reads_fixture_only_in_selected_directory -- --ignored --nocapture
 cargo test --locked --test behavior spi016_actual_pi_reads_and_changes_only_its_chat_worktree -- --ignored --nocapture
 cargo test --locked --test behavior spi017_actual_pi_uses_nested_cwd_and_dirty_only_folder_never_launches -- --ignored --nocapture
+cargo test --locked --test behavior spi018_actual_pi_shared_cases_and_worktree_failure_never_launches -- --ignored --nocapture
 cargo test --locked --test behavior spi014_actual_pi_without_credentials_respects_trust_and_retains_draft -- --ignored --nocapture
 # Actual macOS UI + Send click; requires GUI and terminal Accessibility permission:
 cargo build --locked --bin simple-pi-ide
@@ -147,6 +166,26 @@ Its disposable launcher records cwd/PID before execing Pi unchanged; the
 positive child is reaped on close, and the negative case never starts one.
 These are GPUI-backend action-path checks on macOS, not a native-window or
 VoiceOver walkthrough. No later-card behavior is implemented.
+
+SPI-018 drives production New Chat/composer/Send with a missing-Git child PATH,
+a plain folder, and an unborn repo; each shows its Shared explanation and its
+actual response confirms cwd and a relative fixture read. A real Git
+`worktree add` failure (a disposable `.git/worktrees` file obstruction) shows
+its original fatal diagnostic, leaves no Pi process-start receipt or sent
+message, and retains the draft. Removing the obstruction and clicking Retry
+working context prepares isolation; only a subsequent Send submits that same
+draft. Additional failures cover an unlaunchable/non-executable Git, a corrupt
+HEAD, and a Git shim emitting oversized worktree-error stderr (bounded without
+blocking or hiding the composer). The opt-in actual-Pi test repeats all three
+Shared cases through Pi's real bash tool/loopback model, then confirms the real
+Git failure never launches actual Pi. Relative/empty Git PATH regressions send
+in isolation (including nested projects whose Git cwd changes to the root);
+unset PATH still uses native Git lookup. The actual-Pi check also sends with
+project-relative Git PATH in an isolated worktree and blocks the real Git
+failure under that same PATH. Its child PATH/HOME/config are disposable,
+no credential variables are inherited, and fixture Pi children are reaped on
+close. These are macOS GPUI-backend action-path checks, not a native-window or
+VoiceOver walkthrough; no concurrency warning or later-card behavior is added.
 
 **Known native baseline limitation on macOS 27.2.1 / GPUI 0.3:** repeated native
 close checks can abort in AppKit with `NSRangeException` in

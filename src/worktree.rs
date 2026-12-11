@@ -1,5 +1,8 @@
 //! Per-chat working contexts. Git worktrees and their metadata outlive windows:
 //! neither Drop nor Remove Project may erase a user's chat edits.
+use crate::pi::{PiLaunch, set_nonblocking};
+use std::ffi::OsString;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,15 +13,16 @@ static ALLOCATION: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct WorkingContext {
     pub path: PathBuf,
     pub isolated: bool,
+    pub shared_reason: Option<&'static str>,
 }
 
 impl WorkingContext {
-    /// Called once by New Chat, off the UI thread, never by Send. A nested
+    /// Called by New Chat or an explicit context retry, off the UI thread. A nested
     /// project keeps its repository-relative directory in the new worktree.
-    pub fn create(project: &Path, state_dir: &Path) -> Result<Self, &'static str> {
+    pub fn create(project: &Path, state_dir: &Path, launch: &PiLaunch) -> Result<Self, String> {
         if !project.is_absolute() || !project.is_dir() {
             return Err(
-                "Working folder unavailable. Open New Chat in an existing project folder. Your draft is unchanged.",
+                "Working folder unavailable. Open New Chat in an existing project folder. Your draft is unchanged.".into(),
             );
         }
         let project = project.canonicalize().map_err(|_| {
@@ -30,10 +34,10 @@ impl WorkingContext {
         for ancestor in project.ancestors() {
             match std::fs::symlink_metadata(ancestor.join(".git")) {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    return Err(
-                        "Could not inspect this project's Git metadata. Open New Chat after checking folder permissions. No prompt was sent.",
-                    );
+                Err(error) => {
+                    return Err(format!(
+                        "Could not inspect this project's Git metadata. No prompt was sent; your draft is unchanged. Check folder permissions and retry working context.\n{error}"
+                    ));
                 }
                 Ok(_) => {
                     repository = Some(ancestor);
@@ -42,21 +46,48 @@ impl WorkingContext {
             }
         }
         let Some(repository) = repository else {
-            return Ok(Self {
-                path: project,
-                isolated: false,
-            });
+            return Ok(Self::shared(
+                project,
+                "This folder is not in a Git working copy. This chat runs directly in the selected folder.",
+            ));
         };
-        Self::isolate(&project, repository, state_dir).map_err(|error| {
-            eprintln!("simple-pi-ide: chat isolation failed for {project:?}: {error}");
-            // Never render subprocess stderr (paths/config/filter errors can
-            // contain private data), nor silently run in the source/app cwd.
-            "Could not prepare or save this chat's Git worktree. No prompt was sent and the original working copy was not changed. Check Git and app-state permissions, then open New Chat. Any created worktree is preserved in app state."
-        })
+        let git = Git::for_project(&project, launch).map_err(Self::setup_error)?;
+        let root = match git.run(&project, &["rev-parse", "--show-toplevel"]) {
+            Ok(root) => root,
+            Err(GitError::Missing) => {
+                return Ok(Self::shared(
+                    project,
+                    "Git executable not found on PATH. This chat runs directly in the selected folder; Git isolation is unavailable.",
+                ));
+            }
+            Err(error) => return Err(Self::setup_error(error)),
+        };
+        Self::isolate(&project, repository, state_dir, &git, root).map_err(Self::setup_error)
     }
 
-    fn isolate(project: &Path, repository: &Path, state_dir: &Path) -> Result<Self, String> {
-        let root = git(project, &["rev-parse", "--show-toplevel"])?;
+    fn shared(path: PathBuf, reason: &'static str) -> Self {
+        Self {
+            path,
+            isolated: false,
+            shared_reason: Some(reason),
+        }
+    }
+
+    fn setup_error(error: impl std::fmt::Display) -> String {
+        // Local Git diagnostics are part of the requested recovery UI. Never
+        // log them (or Pi diagnostics); keep them only in this chat's UI state.
+        format!(
+            "Could not prepare or save this chat's Git worktree. No prompt was sent. Your draft is unchanged. Fix the error and retry working context; any partial worktree is preserved.\n{error}"
+        )
+    }
+
+    fn isolate(
+        project: &Path,
+        repository: &Path,
+        state_dir: &Path,
+        git: &Git<'_>,
+        root: String,
+    ) -> Result<Self, String> {
         let root = Path::new(
             root.strip_suffix('\n')
                 .ok_or("Git root output is incomplete")?,
@@ -77,7 +108,31 @@ impl WorkingContext {
         }
         // Resolve once to an immutable commit before any checkout. No index,
         // stash, file copy, branch switch, or source worktree mutation occurs.
-        let commit = git(&root, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+        let commit = match git.run(&root, &["rev-parse", "--verify", "HEAD^{commit}"]) {
+            Ok(commit) => commit,
+            Err(error) => {
+                // A failed HEAD lookup alone is NOT an unborn repo: malformed
+                // refs, broken objects and permission failures must fail closed.
+                // Only a symbolic HEAD whose branch genuinely does not exist
+                // establishes the expected no-first-commit case.
+                if let Ok(reference) = git.run(&root, &["symbolic-ref", "--quiet", "HEAD"])
+                    && reference.trim().starts_with("refs/heads/")
+                    && matches!(
+                        git.run(
+                            &root,
+                            &["show-ref", "--verify", "--quiet", reference.trim()]
+                        ),
+                        Err(GitError::Exit { code: Some(1), .. })
+                    )
+                {
+                    return Ok(Self::shared(
+                        project.to_path_buf(),
+                        "This Git repository has no first commit. This chat runs directly in the selected folder until a commit is available for isolation.",
+                    ));
+                }
+                return Err(error.to_string());
+            }
+        };
         let commit = commit.trim();
         if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|c| c.is_ascii_hexdigit()) {
             return Err("Git returned an invalid commit ID".into());
@@ -112,10 +167,11 @@ impl WorkingContext {
         };
         let path = allocation.join("worktree");
         let path_str = path.to_str().ok_or("Worktree path is not UTF-8")?;
-        git(
+        git.run(
             &root,
             &["worktree", "add", "--quiet", "--detach", path_str, commit],
-        )?;
+        )
+        .map_err(|error| error.to_string())?;
         // Check every directory before descending so no committed symlink can
         // route Pi into another directory (even one that happens to exist).
         // Missing/dirty-only directories and files are setup failures, never
@@ -153,52 +209,175 @@ impl WorkingContext {
         Ok(Self {
             path,
             isolated: true,
+            shared_reason: None,
         })
     }
 }
 
-/// Argument-vector process API, no shell interpolation. Bound Git execution
-/// and reap our own child on timeout. These commands produce only small commit
-/// output (checkout is quiet); raw stderr is intentionally discarded.
-fn git(project: &Path, args: &[&str]) -> Result<String, String> {
-    let mut command = Command::new("git");
-    command
-        .current_dir(project)
-        .args([
-            "-c",
-            "core.hooksPath=/dev/null",
-            "-c",
-            "core.fsmonitor=false",
-            "-c",
-            "submodule.recurse=false",
-        ])
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    // Inherited Git routing/config overrides must not redirect this operation
-    // to the IDE's own index, working copy, or another repository.
-    for (key, _) in std::env::vars_os() {
-        if key.to_string_lossy().starts_with("GIT_") {
-            command.env_remove(key);
+#[derive(Debug)]
+enum GitError {
+    Missing,
+    Exit {
+        code: Option<i32>,
+        diagnostic: String,
+    },
+    Other(String),
+}
+
+impl std::fmt::Display for GitError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Missing => write!(f, "Git executable not found on PATH"),
+            Self::Exit { code, diagnostic } => {
+                write!(f, "Git failed (exit {code:?}):\n{diagnostic}")
+            }
+            Self::Other(message) => f.write_str(message),
         }
     }
-    let mut child = command.spawn().map_err(|e| e.to_string())?;
-    let deadline = Instant::now() + Duration::from_secs(60);
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            result => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("Git did not complete: {result:?}"));
+}
+
+/// Keep relative/empty PATH entries anchored to the selected source project,
+/// even when subsequent Git commands run at its enclosing repository root.
+/// Never resolve tools relative to the app cwd or a newly allocated worktree.
+struct Git<'a> {
+    launch: &'a PiLaunch,
+    path: Option<OsString>,
+}
+
+impl<'a> Git<'a> {
+    fn for_project(project: &Path, launch: &'a PiLaunch) -> Result<Self, GitError> {
+        let path = launch
+            .search_path()
+            .map(|path| {
+                std::env::join_paths(std::env::split_paths(&path).map(|dir| project.join(dir)))
+                    .map_err(|error| GitError::Other(error.to_string()))
+            })
+            .transpose()?;
+        Ok(Self { launch, path })
+    }
+
+    /// Only a failed native lookup with a definitively empty search establishes
+    /// missing Git. An existing (even dangling) candidate, inaccessible entry,
+    /// broken interpreter or unknown native default must fail closed instead.
+    fn launch_error(&self, error: std::io::Error) -> GitError {
+        if error.kind() == std::io::ErrorKind::NotFound
+            && let Some(path) = &self.path
+            && std::env::split_paths(path).all(|dir| {
+                matches!(std::fs::symlink_metadata(dir.join("git")),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+            })
+        {
+            return GitError::Missing;
+        }
+        GitError::Other(error.to_string())
+    }
+
+    /// Argument-vector process API, no shell interpolation. Drain both pipes
+    /// while polling: verbose failures cannot deadlock. Diagnostics stay local.
+    fn run(&self, project: &Path, args: &[&str]) -> Result<String, GitError> {
+        let mut command = Command::new("git");
+        self.launch.configure_command(&mut command);
+        if let Some(path) = &self.path {
+            command.env("PATH", path);
+        } else {
+            command.env_remove("PATH");
+        }
+        // With no explicit PATH, preserve native default lookup. Do not invent a
+        // missing-Git classification before the OS has even tried to launch it.
+        command
+            .current_dir(project)
+            .args([
+                "-c",
+                "core.hooksPath=/dev/null",
+                "-c",
+                "core.fsmonitor=false",
+                "-c",
+                "submodule.recurse=false",
+            ])
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        // Routing overrides must not redirect to another repository/index. envs()
+        // also includes the isolated environment used by behavior checks.
+        for key in command
+            .get_envs()
+            .map(|(key, _)| key.to_owned())
+            .collect::<Vec<_>>()
+        {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
             }
         }
+        for (key, _) in std::env::vars_os() {
+            if key.to_string_lossy().starts_with("GIT_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command.spawn().map_err(|error| self.launch_error(error))?;
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stderr = child.stderr.take().expect("piped stderr");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let result = (|| {
+            set_nonblocking(&stdout)
+                .and_then(|()| set_nonblocking(&stderr))
+                .map_err(|e| GitError::Other(e.to_string()))?;
+            loop {
+                drain(&mut stdout, &mut out)
+                    .and_then(|()| drain(&mut stderr, &mut err))
+                    .map_err(|e| GitError::Other(e.to_string()))?;
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        drain(&mut stdout, &mut out)
+                            .and_then(|()| drain(&mut stderr, &mut err))
+                            .map_err(|e| GitError::Other(e.to_string()))?;
+                        if !status.success() {
+                            return Err(GitError::Exit {
+                                code: status.code(),
+                                diagnostic: String::from_utf8_lossy(&err).into_owned(),
+                            });
+                        }
+                        return String::from_utf8(out).map_err(|e| GitError::Other(e.to_string()));
+                    }
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10))
+                    }
+                    result => {
+                        return Err(GitError::Other(format!(
+                            "Git did not complete: {result:?}\n{}",
+                            String::from_utf8_lossy(&err)
+                        )));
+                    }
+                }
+            }
+        })();
+        // Also reap after pipe setup/read/timeout errors; only our own Git child.
+        let _ = child.kill();
+        let _ = child.wait();
+        result
     }
-    let output = child.wait_with_output().map_err(|e| e.to_string())?;
-    if !output.status.success() {
-        return Err(format!("Git exited with {}", output.status));
+}
+
+fn drain(pipe: &mut impl Read, output: &mut Vec<u8>) -> std::io::Result<()> {
+    const LIMIT: usize = 64 * 1024;
+    let mut buffer = [0; 8192];
+    // Bound each poll as well as storage, even if a subprocess floods output.
+    for _ in 0..8 {
+        match pipe.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => {
+                let remaining = LIMIT.saturating_sub(output.len());
+                output.extend_from_slice(&buffer[..n.min(remaining)]);
+                if n > remaining && !output.ends_with(b"\n[Git output truncated]") {
+                    output.extend_from_slice(b"\n[Git output truncated]");
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
     }
-    String::from_utf8(output.stdout).map_err(|e| e.to_string())
+    Ok(())
 }

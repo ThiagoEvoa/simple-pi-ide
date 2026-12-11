@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 /// How the Pi child inherits its environment. Normal app launches inherit all
 /// configuration unchanged. Isolated launches let integration tests supply a
 /// disposable HOME/agent directory without changing process-global environment.
+/// The same environment is used for Git context preparation in that window.
 #[derive(Clone, Default)]
 pub struct PiLaunch {
     environment: Option<Vec<(OsString, OsString)>>,
@@ -30,14 +31,26 @@ impl PiLaunch {
         }
     }
 
-    fn executable(&self) -> Option<PathBuf> {
-        let path = match &self.environment {
+    /// Apply the window's child environment to project tools as well as Pi.
+    /// Tests can isolate Git/Pi PATH and config without global env mutations.
+    pub(crate) fn configure_command(&self, command: &mut Command) {
+        if let Some(environment) = &self.environment {
+            command.env_clear().envs(environment.iter().cloned());
+        }
+    }
+
+    pub(crate) fn search_path(&self) -> Option<OsString> {
+        match &self.environment {
             Some(env) => env
                 .iter()
                 .find(|(key, _)| key == "PATH")
                 .map(|(_, value)| value.clone()),
             None => std::env::var_os("PATH"),
-        }?;
+        }
+    }
+
+    fn executable(&self) -> Option<PathBuf> {
+        let path = self.search_path()?;
         std::env::split_paths(&path)
             .map(|dir| dir.join("pi"))
             .find_map(|candidate| {
@@ -74,9 +87,7 @@ impl PiLaunch {
             .stdout(Stdio::piped())
             // Raw startup diagnostics may include secrets. Do not retain them.
             .stderr(Stdio::null());
-        if let Some(environment) = &self.environment {
-            command.env_clear().envs(environment.iter().cloned());
-        }
+        self.configure_command(&mut command);
         // Spawn and register under the same lock as shutdown. Once closing
         // begins, a queued background task cannot start another child.
         let mut state = checks.state();
@@ -438,7 +449,7 @@ fn model_identity(model: &Value) -> Option<(&str, &str)> {
 }
 
 #[cfg(unix)]
-fn set_nonblocking(stdout: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
+pub(crate) fn set_nonblocking(stdout: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
     let fd = stdout.as_raw_fd();
     // SAFETY: the borrowed pipe owns a live descriptor throughout both fcntl calls.
     // F_GETFL takes no extra argument; F_SETFL takes only the integer flags.
@@ -450,7 +461,7 @@ fn set_nonblocking(stdout: &impl std::os::fd::AsRawFd) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
+pub(crate) fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "Pi readiness requires Unix pipes",
