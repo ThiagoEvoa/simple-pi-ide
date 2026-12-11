@@ -111,7 +111,7 @@ for line in sys.stdin:
                 action('click', 'SPI026 defaults fixture')
                 action('click', 'New Chat')
                 initial = observe('actual defaults before any Send', lambda t:
-                    'Model: spi026-local/distinct-reasoner' in t and 'Thinking: high' in t)
+                    'Next prompt model: spi026-local/distinct-reasoner' in t and 'Thinking: high' in t)
                 assert 'Recommended' not in initial
                 action('click', 'Inspect Pi choices')
                 offered = observe('Pi choices inspected', lambda t:
@@ -124,11 +124,11 @@ for line in sys.stdin:
                 model_file.write_text(json.dumps(models))
                 action('click', 'New Chat')
                 missing = observe('removed selection explicitly unavailable', lambda t:
-                    'Model unavailable' in t and 'No replacement was selected by the IDE' in t)
+                    'Next prompt model unavailable' in t and 'No replacement was selected by the IDE' in t)
                 assert 'Recommended' not in missing
                 if not args.actual_pi:
                     assert 'distinct-reasoner' in missing
-                    assert 'Model: spi026-local/other-choice' not in missing
+                    assert 'Next prompt model: spi026-local/other-choice' not in missing
                 assert json.loads((root / 'agent/settings.json').read_text()) == settings
                 assert (root / 'agent/auth.json').read_text() == '{}'
                 # No prompt/session or provider network request is needed to inspect defaults.

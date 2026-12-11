@@ -52,7 +52,7 @@
 //! row keeps its own accessibility node.
 
 use crate::pi::{
-    PiChecks, PiLaunch, PiSelections, PiSession, Readiness, StopControl, StopOutcome,
+    PiChecks, PiLaunch, PiModel, PiSelections, PiSession, Readiness, StopControl, StopOutcome,
     TranscriptEntry, TurnError,
 };
 use crate::worktree::WorkingContext;
@@ -334,6 +334,13 @@ struct Chat {
     run_state: RunState,
     session: Option<PiSession>,
     pi_selections: Option<Result<PiSelections, Readiness>>,
+    // User intent for future Sends, never the active Pi session's model.
+    next_model: Option<PiModel>,
+    response_model: Option<PiModel>,
+    model_picker_expanded: bool,
+    model_cursor: usize,
+    model_scroll: gpui::ScrollHandle,
+    model_focus: FocusHandle,
     preview_pending: bool,
     choices_expanded: bool,
     choices_scroll: gpui::ScrollHandle,
@@ -357,6 +364,7 @@ struct Chat {
 struct PendingSend {
     cwd: PathBuf,
     prompt: String,
+    model: Option<PiModel>,
 }
 
 struct ToolDetails {
@@ -367,7 +375,7 @@ struct ToolDetails {
 
 struct ChatMessage {
     entry: TranscriptEntry,
-    role: &'static str,
+    role: String,
 }
 
 /// A run remains active until settlement, including the interval after a stop
@@ -421,15 +429,152 @@ impl Chat {
 
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
         self.messages.truncate(start);
-        self.messages.extend(
-            messages
-                .into_iter()
-                .map(|entry| ChatMessage { role: "Pi", entry }),
-        );
+        self.messages.extend(messages.into_iter().map(|entry| {
+            ChatMessage {
+                role: self
+                    .response_model
+                    .as_ref()
+                    .map_or_else(|| "Pi".to_owned(), |m| format!("Pi · {}", m.label())),
+                entry,
+            }
+        }));
     }
 }
 
 impl RootView {
+    fn render_model_picker(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+        let choices = chat.pi_selections.as_ref().and_then(|r| r.as_ref().ok());
+        let models = choices.map(|c| c.models.clone()).unwrap_or_default();
+        let expanded = chat.model_picker_expanded;
+        div().flex().flex_col()
+            .child(div().id("choose-next-model").role(gpui::Role::Button)
+                .aria_label("Choose next prompt model").aria_expanded(expanded)
+                .aria_description("Changes only this chat's future prompts, never its current response")
+                .tab_index(0).tab_stop(true).cursor_pointer()
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .child(text!(if expanded { "Hide model picker" } else { "Change model" }))
+                .debug_selector(|| "choose-next-model".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_model_picker(cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.toggle_model_picker(cx);
+                        cx.stop_propagation();
+                    }
+                })))
+            .when(expanded, |view| view.child(div().id("model-picker").role(gpui::Role::Group)
+                .aria_label("Available models for next prompt")
+                .aria_description("Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.")
+                .tab_index(0).tab_stop(true).track_focus(&chat.model_focus)
+                .track_scroll(&chat.model_scroll).max_h(px(112.)).overflow_y_scroll()
+                .debug_selector(|| "model-picker".to_owned())
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some((path, id)) = &this.selected_chat
+                        && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
+                    { chat.model_focus.focus(window, cx); }
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.model_picker_key(&event.keystroke.key, cx)))
+                .when(models.is_empty(), |view| view.child(text!("No models offered by Pi. Retry Send or open a new chat after configuring Pi.")))
+                .children(models.into_iter().enumerate().map(|(index, model)| {
+                    let label = model.label();
+                    div().id(format!("model-option-{index}")).role(gpui::Role::Button)
+                        .aria_label(format!("Use {label} for next prompt"))
+                        .cursor_pointer().h(px(28.)).flex_none()
+                        .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
+                        .child(text!(label))
+                        .debug_selector(move || format!("model-option-{index}"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.choose_model(index, cx);
+                            cx.stop_propagation();
+                        }))
+                }))))
+    }
+
+    fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        {
+            chat.model_picker_expanded = !chat.model_picker_expanded;
+            if chat.model_picker_expanded
+                && let Some(choices) = chat.pi_selections.as_ref().and_then(|r| r.as_ref().ok())
+            {
+                let selected = chat.next_model.as_ref().or(choices.model.as_ref());
+                chat.model_cursor = choices
+                    .models
+                    .iter()
+                    .position(|m| Some(m) == selected)
+                    .unwrap_or(0);
+                chat.model_scroll
+                    .set_offset(gpui::point(px(0.), -px(chat.model_cursor as f32 * 28.)));
+            }
+            cx.notify();
+        }
+    }
+
+    fn choose_model(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+            && let Some(model) = chat
+                .pi_selections
+                .as_ref()
+                .and_then(|r| r.as_ref().ok())
+                .and_then(|c| c.models.get(index))
+        {
+            chat.next_model = Some(model.clone());
+            chat.model_cursor = index;
+            chat.model_picker_expanded = false;
+            cx.notify();
+        }
+    }
+
+    fn model_picker_key(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(path)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        else {
+            return;
+        };
+        let count = chat
+            .pi_selections
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, |c| c.models.len());
+        match key {
+            "enter" | "space" if count > 0 => {
+                let index = chat.model_cursor.min(count - 1);
+                self.choose_model(index, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "down" => chat.model_cursor = (chat.model_cursor + 1).min(count.saturating_sub(1)),
+            "up" => chat.model_cursor = chat.model_cursor.saturating_sub(1),
+            "home" => chat.model_cursor = 0,
+            "end" => chat.model_cursor = count.saturating_sub(1),
+            _ => return,
+        }
+        // Keep the keyboard cursor visible without submitting a selection.
+        let top = chat.model_cursor as f32 * 28.;
+        let offset = chat.model_scroll.offset().y;
+        if px(top) < -offset {
+            chat.model_scroll.set_offset(gpui::point(px(0.), -px(top)));
+        } else if px(top + 28.) > -offset + px(112.) {
+            chat.model_scroll
+                .set_offset(gpui::point(px(0.), -px(top + 28. - 112.)));
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
     fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
@@ -449,18 +594,20 @@ impl RootView {
                     "Pi defaults unavailable — inspect choices for guidance or retry Send."
                         .to_owned(),
                 );
+                if let Some(model) = &chat.next_model {
+                    lines.push(format!("Next prompt model unverified: {}", model.label()));
+                }
                 options.push(error.message().to_owned());
             }
             Some(Ok(choices)) => {
-                let model = choices
-                    .model
-                    .as_ref()
+                let selected = chat.next_model.as_ref().or(choices.model.as_ref());
+                let model = selected
                     .map(|m| m.label())
                     .unwrap_or_else(|| "none reported by Pi".to_owned());
-                lines.push(if choices.model_available() {
-                    format!("Model: {model}")
+                lines.push(if selected.is_some_and(|m| choices.models.contains(m)) {
+                    format!("Next prompt model: {model}")
                 } else {
-                    format!("Model unavailable: {model}")
+                    format!("Next prompt model unavailable: {model}")
                 });
                 let level = choices.thinking.as_deref().unwrap_or("none reported by Pi");
                 lines.push(if choices.thinking_available() {
@@ -487,6 +634,7 @@ impl RootView {
         div().id("composer-pi-selections").role(gpui::Role::Group)
             .aria_label("Composer Pi selections").flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
             .child(div().flex().flex_wrap().gap_3().items_center()
+            .child(self.render_model_picker(chat, cx))
             .children(lines.into_iter().enumerate().map(|(index, line)| div().id(format!("selection-{index}")).child(text!(line))))
             .child(div().id("inspect-pi-choices").role(gpui::Role::Button)
                 .aria_label("Inspect Pi choices").aria_expanded(expanded)
@@ -718,6 +866,12 @@ impl RootView {
             run_state: RunState::Idle,
             session: None,
             pi_selections: None,
+            next_model: None,
+            response_model: None,
+            model_picker_expanded: false,
+            model_cursor: 0,
+            model_scroll: gpui::ScrollHandle::new(),
+            model_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             preview_pending: true,
             choices_expanded: false,
             choices_scroll: gpui::ScrollHandle::new(),
@@ -1113,9 +1267,10 @@ impl RootView {
             return;
         }
         let allow_concurrent = approved.is_some();
-        let PendingSend { cwd, prompt } = approved.unwrap_or_else(|| PendingSend {
+        let PendingSend { cwd, prompt, model } = approved.unwrap_or_else(|| PendingSend {
             cwd: context.path.clone(),
             prompt: chat.message.clone(),
+            model: chat.next_model.clone(),
         });
         chat.checking_pi = true;
         chat.readiness = None;
@@ -1140,7 +1295,9 @@ impl RootView {
                         {
                             chat.checking_pi = false;
                             match result {
-                                Ok(None) => chat.pending_send = Some(PendingSend { cwd, prompt }),
+                                Ok(None) => {
+                                    chat.pending_send = Some(PendingSend { cwd, prompt, model })
+                                }
                                 Err(error) => chat.readiness = Some(error),
                                 Ok(Some(_)) => unreachable!(),
                             }
@@ -1171,17 +1328,15 @@ impl RootView {
             let Some(existing) = existing else {
                 return;
             };
+            let had_session = existing.is_some();
             let check = cx.background_spawn(async move {
-                let ready = match existing {
-                    Some(session) => Ok(session),
-                    None => launch.start(&active_run),
-                };
+                let ready = launch.prepare(&active_run, existing, model.as_ref());
                 (ready, active_run)
             });
             let (ready, active_run) = check.await;
             let mut session = match ready {
                 Ok(session) => session,
-                Err(error) => {
+                Err((session, error)) => {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(chat) = this
                             .chats
@@ -1189,6 +1344,8 @@ impl RootView {
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                         {
                             chat.checking_pi = false;
+                            chat.connection_lost = had_session && session.is_none();
+                            chat.session = session.map(|session| *session);
                             chat.readiness = Some(error);
                             chat.pi_selections = Some(Err(error));
                             cx.notify();
@@ -1230,6 +1387,7 @@ impl RootView {
                         cx.notify();
                         return None;
                     }
+                    chat.response_model = session.selections().model.clone();
                     chat.run_state = RunState::Running;
                     chat.stop = Some(dispatched_stop.clone());
                     chat.run_stopped = false;
@@ -1237,7 +1395,7 @@ impl RootView {
                     let turn_serial = chat.turn_serial;
                     let user_index = chat.messages.len();
                     chat.messages.push(ChatMessage {
-                        role: "You",
+                        role: "You".to_owned(),
                         entry: TranscriptEntry::Text(prompt.clone()),
                     });
                     // Preserve edits made during readiness. Clear only the submitted
@@ -1255,6 +1413,19 @@ impl RootView {
                 .ok()
                 .flatten();
             let Some((turn_serial, user_index)) = dispatched else {
+                // No prompt was dispatched. A valid idle conversation survives
+                // unavailable thinking/context checks so retry never loses history.
+                let _ = this.update(cx, |this, _| {
+                    if had_session
+                        && !this.pi_checks.is_closed()
+                        && let Some(chat) = this
+                            .chats
+                            .get_mut(&path)
+                            .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                    {
+                        chat.session = Some(session);
+                    }
+                });
                 return;
             };
             let submitted = prompt.clone();
@@ -1327,7 +1498,7 @@ impl RootView {
                         // Acceptance was not confirmed. Retain the captured text
                         // even if the user has already started another draft.
                         if let Some(message) = chat.messages.get_mut(user_index) {
-                            message.role = "Not sent (acceptance unconfirmed)";
+                            message.role = "Not sent (acceptance unconfirmed)".to_owned();
                         }
                         if restored {
                             chat.message = prompt;
@@ -1567,7 +1738,7 @@ impl RootView {
                             let row = div().id(format!("message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
                             match &message.entry {
                                 TranscriptEntry::Text(value) => row
-                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role)))
+                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role.clone())))
                                     .child(text!(value.clone())),
                                 TranscriptEntry::Tool(tool) => {
                                     let details = chat.tool_details.get(&index).filter(|details| details.expanded);

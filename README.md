@@ -15,23 +15,37 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Pi defaults and available choices (SPI-026)
+## Pi defaults, choices, and next-prompt model picker (SPI-026–SPI-027)
 
 New Chat reads Pi's effective startup model and thinking level in the chat's
-prepared working folder, before any Send. The composer shows **Model** and
+prepared working folder, before any Send. The composer shows **Next prompt model** and
 **Thinking**; **Inspect Pi choices** opens a read-only list of the models and
 thinking levels Pi offers. No catalog, ranking, or Recommended choice is
 invented by the IDE. Tab/Space opens the disclosure; Tab into its list and use
 arrows, Page Up/Down, Home/End to inspect long lists without changing selections.
-Model/thinking pickers and slash-command wiring are separate, later cards.
+**Change model** opens the models Pi offers for this chat. Click an option,
+or Tab into the picker and use Up/Down, Home/End to browse and Enter/Space to
+select. The selected model is used on this chat's next explicit Send and remains
+selected for subsequent Sends until changed. It never changes or steers a
+response already running, even if selected mid-stream; other chats are untouched.
+Each response's **Pi · provider/model** label retains the model captured for that
+turn, distinct from the composer's next-prompt selection.
+
+Send captures both draft and model, including before a concurrency warning or
+readiness check. Later edits remain for a future Send. Before delivery, the
+adapter rereads Pi's available models, applies the captured selection via
+`set_model`, and verifies Pi's effective state. A removed/rejected selection
+submits nothing and retains the draft for retry; no substitute is chosen.
+Thinking support is reread from Pi after a model change; there is no IDE-selected
+thinking override. The thinking-level picker and slash wiring remain later cards.
 
 Discovery uses the SPI-003/SPI-004 Pi 1.9 RPC contract: `get_state`,
 `get_available_models`, and `get_available_thinking_levels`. It runs off the UI
 thread in a temporary window-owned `pi --mode rpc --no-session` child, with the
 same inherited profile/trust rules as Send, and never submits a prompt or
 reserves an active-writer slot. Quit/close reaps these owned discovery children.
-The first Send rereads the actual conversation's selections and updates the
-composer, so an earlier preview cannot overwrite the session being used.
+Each Send rereads the actual conversation's selections. An earlier preview
+cannot overwrite that session or a newer user model choice.
 
 If a reported model or thinking level is absent from Pi's offered choices, the
 composer explicitly says **unavailable**. No IDE replacement is chosen, Send
@@ -49,6 +63,9 @@ cargo build --locked --bin simple-pi-ide
 python3 tests/native_spi026.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi026-actual
 python3 tests/native_spi026.py --evidence-dir /tmp/spi026-scripted
 cargo test --locked --test behavior spi026
+python3 tests/native_spi027.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi027-actual
+python3 tests/native_spi027.py --evidence-dir /tmp/spi027-scripted
+cargo test --locked --test behavior spi027
 ```
 
 The actual-Pi run checks a distinct local model / `high` default before Send,
@@ -59,6 +76,14 @@ it never replaces a missing reported selection. GPUI action-path checks cover
 unavailable thinking, malformed choice data, draft retention/no delivery,
 changed profile values at first Send, and keyboard scrolling. These checks are
 not a VoiceOver walkthrough or a remote-provider authentication test.
+
+SPI-027 native acceptance streams chats A and B concurrently, changes A's model
+while its first response is held, checks A's original response model and B's
+unchanged selection, then sends A again. External provider request records prove
+A1/B1 used the original model and A2 the selected model. GPUI checks additionally
+cover keyboard browsing of long lists, removed/rejected selections, draft
+retention/no delivery, and retry without losing the retained conversation. Actual Pi uses disposable profiles and a
+loopback SSE endpoint, not personal credentials or a remote provider.
 
 ## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-025)
 

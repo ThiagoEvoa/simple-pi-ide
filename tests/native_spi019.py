@@ -127,7 +127,7 @@ for line in sys.stdin:
                     click(project)
                     click('New Chat')
                     wait_for(lambda: 'Effective working path: Not ready' not in tree(), 'working context')
-                    wait_for(lambda: 'Model: ' in tree(), 'read-only defaults preview completed')
+                    wait_for(lambda: 'Next prompt model: ' in tree(), 'read-only defaults preview completed')
                 def active(label):
                     return wait_for(lambda: json.loads(p.read_text()) if (p := root / f'active-{label}.json').exists() else None,
                                     'active ' + label)

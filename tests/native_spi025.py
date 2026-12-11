@@ -126,7 +126,7 @@ def main():
                         action('click', 'New Chat')
                         observe(f'{owner} context ready', lambda t: 'Shared · isolation unavailable' in t)
                         if not args.readiness:
-                            observe(f'{owner} defaults preview complete', lambda t: 'Model: spi024-fixture/stop-confirmation' in t)
+                            observe(f'{owner} defaults preview complete', lambda t: 'Next prompt model: spi024-fixture/stop-confirmation' in t)
                         action('click', 'Message composer')
                         subprocess.run(['osascript', '-e', f'tell application "System Events" to keystroke "SPI025 run {owner}"'], check=True, capture_output=True)
                         action('click', 'Send')

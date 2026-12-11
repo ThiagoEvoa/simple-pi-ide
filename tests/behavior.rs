@@ -5111,7 +5111,10 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     let initial = read_a11y_texts(cx, *window);
-    for expected in ["Model: profile-provider/distinct-default", "Thinking: high"] {
+    for expected in [
+        "Next prompt model: profile-provider/distinct-default",
+        "Thinking: high",
+    ] {
         assert!(initial.iter().any(|t| t == expected), "{initial:?}");
     }
     assert!(!fixture.root().join("inbox.json").exists());
@@ -5141,7 +5144,7 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
     settle_for_a11y(cx, &mut vctx);
     let after = read_a11y_texts(cx, *window);
     for expected in [
-        "Model: profile-provider/other-option",
+        "Next prompt model: profile-provider/other-option",
         "Thinking: off",
         "Pi response complete.",
     ] {
@@ -5182,7 +5185,7 @@ async fn spi026_missing_model_or_thinking_never_substitutes_or_delivers_the_draf
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
         let initial = read_a11y_texts(cx, *window);
         let expected = match missing {
-            "model" => "Model unavailable: profile-provider/distinct-default",
+            "model" => "Next prompt model unavailable: profile-provider/distinct-default",
             "thinking" => "Thinking unavailable: high",
             _ => "Pi defaults unavailable",
         };
@@ -5202,7 +5205,7 @@ async fn spi026_missing_model_or_thinking_never_substitutes_or_delivers_the_draf
         assert!(
             !after
                 .iter()
-                .any(|t| t == "Model: profile-provider/other-option"
+                .any(|t| t == "Next prompt model: profile-provider/other-option"
                     || t == "Thinking: off"
                     || t.contains("SPI026-private-diagnostic"))
         );
@@ -5256,13 +5259,227 @@ async fn spi026_choices_are_keyboard_inspectable_without_changing_defaults(
         "Home exposes model header"
     );
     for expected in [
-        "Model: profile-provider/distinct-default",
+        "Next prompt model: profile-provider/distinct-default",
         "Thinking: high",
         "Keep this retry draft",
     ] {
         assert!(read_a11y_texts(cx, *window).iter().any(|t| t == expected));
     }
     assert!(!fixture.root().join("inbox.json").exists());
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi027_picker_applies_available_model_to_prompt_and_labels_response(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi027_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let picker = vctx
+        .debug_bounds("choose-next-model")
+        .expect("composer must offer a model picker");
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let option = vctx.debug_bounds("model-option-1").unwrap();
+    vctx.simulate_click(option.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next prompt model: spi027-local/next-model")
+    );
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let after = read_a11y_texts(cx, *window);
+    assert!(
+        after.iter().any(|t| t == "Pi · spi027-local/next-model"),
+        "{after:?}"
+    );
+    let inbox: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("Keep this retry draft-request.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inbox["model"], "next-model");
+    assert_eq!(inbox["prompt"], "Keep this retry draft");
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+fn install_spi027_boundary(fixture: &DisposableFixture) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = include_str!("support/spi027_rpc.py").replace(
+        "os.environ['SPI027_CONTROL_DIR']",
+        &format!("{:?}", fixture.root().to_str().unwrap()),
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(fixture.root().join("Keep this retry draft-release"), "").unwrap();
+}
+
+#[gpui::test]
+async fn spi027_unavailable_or_rejected_next_model_retains_draft_without_delivery(
+    cx: &mut TestAppContext,
+) {
+    for failure in ["remove-model", "reject-model"] {
+        let fixture = DisposableFixture::create();
+        install_spi027_boundary(&fixture);
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let picker = vctx.debug_bounds("choose-next-model").unwrap();
+        vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let option = vctx.debug_bounds("model-option-1").unwrap();
+        vctx.simulate_click(option.center(), gpui::Modifiers::none());
+        std::fs::write(fixture.root().join(failure), "").unwrap();
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible.iter().any(|t| t == "Keep this retry draft"),
+            "{failure}: {visible:?}"
+        );
+        assert!(
+            visible
+                .iter()
+                .any(|t| t.contains("Pi has no usable configured provider/model")),
+            "{visible:?}"
+        );
+        assert!(
+            !fixture
+                .root()
+                .join("Keep this retry draft-request.json")
+                .exists()
+        );
+        // Retry the same captured choice after the external cause is fixed.
+        std::fs::remove_file(fixture.root().join(failure)).unwrap();
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let inbox: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(fixture.root().join("Keep this retry draft-request.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(inbox["model"], "next-model");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "Pi response complete.")
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi027_keyboard_browses_long_pi_catalog_and_only_confirm_changes_next_model(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let mut profile = spi026_profile();
+    for index in 0..20 {
+        profile["models"].as_array_mut().unwrap().push(
+            serde_json::json!({"provider":"profile-provider", "id":format!("extra-{index}")}),
+        );
+    }
+    install_spi026_profile(&fixture, profile);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("shift-tab shift-tab space tab end");
+    settle_for_a11y(cx, &mut vctx);
+    let viewport = vctx.debug_bounds("model-picker").unwrap();
+    let last = vctx.debug_bounds("model-option-21").unwrap();
+    assert!(
+        viewport.contains(&last.center()),
+        "last option visible: {last:?}, {viewport:?}"
+    );
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next prompt model: profile-provider/distinct-default")
+    );
+    vctx.simulate_keystrokes("home");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(viewport.contains(&vctx.debug_bounds("model-option-0").unwrap().center()));
+    vctx.simulate_keystrokes("end enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next prompt model: profile-provider/extra-19")
+    );
+    assert!(!fixture.root().join("inbox.json").exists());
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Keep this retry draft")
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi027_rejected_model_on_retained_chat_retries_without_losing_conversation(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi027_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Pi response complete.")
+    );
+    let picker = vctx.debug_bounds("choose-next-model").unwrap();
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let option = vctx.debug_bounds("model-option-1").unwrap();
+    vctx.simulate_click(option.center(), gpui::Modifiers::none());
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("SPI027 retry");
+    std::fs::write(fixture.root().join("retry-release"), "").unwrap();
+    std::fs::write(fixture.root().join("reject-model"), "").unwrap();
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(!fixture.root().join("retry-request.json").exists());
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI027 retry")
+    );
+    std::fs::remove_file(fixture.root().join("reject-model")).unwrap();
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let inbox: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("retry-request.json")).unwrap())
+            .unwrap();
+    assert_eq!(inbox["model"], "next-model");
+    assert_eq!(
+        inbox["previous"],
+        serde_json::json!(["Keep this retry draft"]),
+        "retry must retain the conversation"
+    );
     window
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
