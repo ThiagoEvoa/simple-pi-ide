@@ -4,10 +4,12 @@
 //! owns running the first chat. Only Pi decides configuration, available models,
 //! and trust. Never inspect auth files or surface child output as UI/log text.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -53,7 +55,7 @@ impl PiLaunch {
             })
     }
 
-    pub(crate) fn check(&self, cwd: &Path) -> Readiness {
+    pub(crate) fn check(&self, cwd: &Path, checks: &PiChecks) -> Readiness {
         let Some(executable) = self.executable() else {
             return Readiness::MissingPi;
         };
@@ -68,15 +70,31 @@ impl PiLaunch {
         if let Some(environment) = &self.environment {
             command.env_clear().envs(environment.iter().cloned());
         }
-        let Ok(child) = command.spawn() else {
-            return Readiness::CannotLaunchPi;
-        };
-        let mut process = PiProcess(child);
-        let mut stdout = process.0.stdout.take().expect("piped stdout");
-        if set_nonblocking(&stdout).is_err() {
+        // Spawn and register under the same lock as shutdown. Once closing
+        // begins, a queued background task cannot start another child.
+        let mut state = checks.state();
+        if state.closed {
             return Readiness::CheckFailed;
         }
-        check_responses(&mut process.0, &mut stdout)
+        let Ok(mut child) = command.spawn() else {
+            return Readiness::CannotLaunchPi;
+        };
+        let mut stdout = child.stdout.take().expect("piped stdout");
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        let id = child.id();
+        state.children.insert(id, child);
+        drop(state);
+        let _process = PiProcess {
+            checks: checks.clone(),
+            id,
+        };
+        if set_nonblocking(&stdout).is_err() {
+            drop(stdin);
+            return Readiness::CheckFailed;
+        }
+        let result = check_responses(&mut stdin, &mut stdout, checks);
+        drop(stdin);
+        result
     }
 }
 
@@ -115,10 +133,7 @@ impl Readiness {
     }
 }
 
-fn check_responses(child: &mut Child, stdout: &mut impl Read) -> Readiness {
-    let Some(stdin) = child.stdin.as_mut() else {
-        return Readiness::CheckFailed;
-    };
+fn check_responses(stdin: &mut impl Write, stdout: &mut impl Read, checks: &PiChecks) -> Readiness {
     for (id, command) in [
         ("ide-state", "get_state"),
         ("ide-models", "get_available_models"),
@@ -137,6 +152,9 @@ fn check_responses(child: &mut Child, stdout: &mut impl Read) -> Readiness {
     let mut pending = Vec::new();
     let mut buffer = [0; 8192];
     while Instant::now() < deadline {
+        if checks.state().closed {
+            return Readiness::CheckFailed;
+        }
         let record = if let Some(newline) = pending.iter().position(|byte| *byte == b'\n') {
             if newline > 1024 * 1024 {
                 return Readiness::CheckFailed;
@@ -228,18 +246,63 @@ fn set_nonblocking(_: &std::process::ChildStdout) -> std::io::Result<()> {
     ))
 }
 
-struct PiProcess(Child);
+/// Window-owned readiness children. The lock protects spawn/registration and
+/// the complete terminate/wait operation, not RPC I/O. Shutdown thus also waits
+/// for any normal cleanup already in progress, without a PID-only kill race.
+#[derive(Clone, Default)]
+pub(crate) struct PiChecks(Arc<Mutex<CheckState>>);
+
+#[derive(Default)]
+struct CheckState {
+    closed: bool,
+    children: HashMap<u32, Child>,
+}
+
+impl PiChecks {
+    fn state(&self) -> MutexGuard<'_, CheckState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.state().closed
+    }
+
+    pub(crate) fn shutdown(&self) {
+        let mut state = self.state();
+        state.closed = true;
+        for (_, mut child) in state.children.drain() {
+            // Normal close must finish ownership before the platform exits.
+            // Kill only our Child handles; never signal a process name/group.
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+struct PiProcess {
+    checks: PiChecks,
+    id: u32,
+}
+
 impl Drop for PiProcess {
     fn drop(&mut self) {
-        drop(self.0.stdin.take());
+        let mut state = self.checks.state();
+        let Some(mut child) = state.children.remove(&self.id) else {
+            return; // Window shutdown already killed and waited for this child.
+        };
+        // stdin is dropped by the caller before this guard. Allow Pi's normal
+        // EOF shutdown, then forcibly end a stalled startup/check. Keep the
+        // lock until wait completes so window shutdown cannot outrun cleanup.
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
-            if matches!(self.0.try_wait(), Ok(Some(_))) {
+            if matches!(child.try_wait(), Ok(Some(_))) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

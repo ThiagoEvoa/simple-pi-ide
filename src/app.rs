@@ -51,7 +51,7 @@
 //! what is drawn. Each project entry carries a unique [`ElementId`] so every
 //! row keeps its own accessibility node.
 
-use crate::pi::{PiLaunch, Readiness};
+use crate::pi::{PiChecks, PiLaunch, Readiness};
 use gpui::{
     App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
@@ -72,7 +72,9 @@ gpui::actions!(
         Right,
         SelectLeft,
         SelectRight,
-        SelectAll
+        SelectAll,
+        FocusNext,
+        FocusPrevious
     ]
 );
 struct ComposerKeyBindings;
@@ -285,6 +287,8 @@ pub struct RootView {
     composer_marked_range: Option<std::ops::Range<usize>>,
     composer_selection_anchor: Option<usize>,
     pi_launch: PiLaunch,
+    pi_checks: PiChecks,
+    _pi_lifecycle: [gpui::Subscription; 2],
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
@@ -302,18 +306,39 @@ impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
-    fn new(state_dir: PathBuf, pi_launch: PiLaunch, cx: &mut Context<Self>) -> Self {
+    fn new(
+        state_dir: PathBuf,
+        pi_launch: PiLaunch,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let projects = load_projects(&state_dir);
+        let pi_checks = PiChecks::default();
+        let window_id = window.window_handle().window_id();
+        let closing_checks = pi_checks.clone();
+        let closed = cx.on_window_closed(move |_, closed_id| {
+            if closed_id == window_id {
+                closing_checks.shutdown();
+            }
+        });
+        let quitting_checks = pi_checks.clone();
+        let quit = cx.on_app_quit(move |_, _| {
+            // App-level hook also covers Quit while the window is still open.
+            quitting_checks.shutdown();
+            async {}
+        });
         Self {
             projects,
             pi_launch,
+            pi_checks,
+            _pi_lifecycle: [closed, quit],
             selected: None,
             state_dir,
             unsent_chats: HashMap::new(),
             selected_chat: None,
             last_selected_chat: HashMap::new(),
             next_chat_id: 0,
-            composer_focus: cx.focus_handle(),
+            composer_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             composer_selection: 0..0,
             composer_selection_reversed: false,
             composer_marked_range: None,
@@ -666,10 +691,14 @@ impl RootView {
         chat.readiness = None;
         let launch = self.pi_launch.clone();
         let cwd = path.clone();
-        let check = cx.background_spawn(async move { launch.check(&cwd) });
+        let checks = self.pi_checks.clone();
+        let check = cx.background_spawn(async move { launch.check(&cwd, &checks) });
         cx.spawn(async move |this, cx| {
             let result = check.await;
             let _ = this.update(cx, |this, cx| {
+                if this.pi_checks.is_closed() {
+                    return;
+                }
                 if let Some(chat) = this
                     .unsent_chats
                     .get_mut(&path)
@@ -1102,9 +1131,18 @@ impl RootView {
     }
 }
 
+impl Drop for RootView {
+    fn drop(&mut self) {
+        // Fallback for entity/application teardown; shutdown is idempotent.
+        self.pi_checks.shutdown();
+    }
+}
+
 impl Render for RootView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div()
+            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
+            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .size_full()
             .flex()
             .flex_row()
@@ -1427,6 +1465,8 @@ pub fn open_main_window_with_pi(
 ) -> gpui::Task<gpui::Result<gpui::WindowHandle<RootView>>> {
     if !cx.has_global::<ComposerKeyBindings>() {
         cx.bind_keys([
+            gpui::KeyBinding::new("tab", FocusNext, None),
+            gpui::KeyBinding::new("shift-tab", FocusPrevious, None),
             gpui::KeyBinding::new("backspace", Backspace, Some("ChatComposer")),
             gpui::KeyBinding::new("delete", Delete, Some("ChatComposer")),
             gpui::KeyBinding::new("left", Left, Some("ChatComposer")),
@@ -1448,6 +1488,6 @@ pub fn open_main_window_with_pi(
             }),
             ..Default::default()
         },
-        move |_, cx| cx.new(move |cx| RootView::new(state_dir, pi_launch, cx)),
+        move |window, cx| cx.new(move |cx| RootView::new(state_dir, pi_launch, window, cx)),
     )
 }

@@ -2147,6 +2147,58 @@ fn click_send_and_assert(
     visible
 }
 
+/// Tab must leave the editable composer for Send; Space activates only there.
+#[gpui::test]
+async fn spi014_tab_to_send_and_back_preserves_space_editing_and_retry(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("space");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft ", 22);
+    assert!(
+        vctx.debug_bounds("pi-readiness").is_none(),
+        "Space in composer edits, not sends"
+    );
+    vctx.simulate_keystrokes("tab space");
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Pi executable not found.")),
+        "Tab then Space must activate Send, visible: {visible:?}"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft ", 22);
+    vctx.simulate_keystrokes("shift-tab");
+    vctx.simulate_input("still editable");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        "Keep this retry draft still editable",
+        36,
+    );
+    install_readiness_pi(&fixture, "no-provider");
+    vctx.simulate_keystrokes("tab enter");
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible
+            .iter()
+            .any(|text| text.starts_with("Pi has no usable configured provider/model.")),
+        "keyboard retry must expose the new result, visible: {visible:?}"
+    );
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        "Keep this retry draft still editable",
+        36,
+    );
+}
+
 #[gpui::test]
 async fn spi014_missing_pi_and_provider_have_distinct_guidance_and_draft_retries(
     cx: &mut TestAppContext,
