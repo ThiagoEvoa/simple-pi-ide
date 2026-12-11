@@ -70,9 +70,20 @@ impl PiLaunch {
     }
 
     pub(crate) fn start(&self, run: &PiRun) -> Result<PiSession, Readiness> {
-        let cwd = &run.cwd;
-        let checks = &run.checks;
-        // All launch pathways require an atomic effective-cwd claim first.
+        let mut session = self.open(&run.cwd, &run.checks)?;
+        session.selections = Some(session.read_selections()?);
+        Ok(session)
+    }
+
+    /// Read-only new-chat discovery. It never prompts, mutates Pi settings or
+    /// reserves a writer slot. The temporary, window-owned child is reaped on
+    /// return; Send opens and validates its own actual conversation again.
+    pub(crate) fn inspect(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSelections, Readiness> {
+        self.open(cwd, checks)?.read_selections()
+    }
+
+    fn open(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSession, Readiness> {
+        // Only start(run) may launch a conversation that can submit prompts.
         // A restored relative path must never resolve against the app's cwd.
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(Readiness::WorkingFolderUnavailable);
@@ -106,13 +117,14 @@ impl PiLaunch {
         let id = child.id();
         state.children.insert(id, child);
         drop(state);
-        let mut session = PiSession {
+        let session = PiSession {
             stdin,
             stdout,
             pending: Vec::new(),
             next_request: 0,
             cwd: cwd.to_path_buf(),
             directory,
+            selections: None,
             process: PiProcess {
                 checks: checks.clone(),
                 id,
@@ -121,10 +133,7 @@ impl PiLaunch {
         if set_nonblocking(&session.stdout).is_err() || set_nonblocking(&session.stdin).is_err() {
             return Err(Readiness::CheckFailed);
         }
-        match session.check() {
-            Readiness::Ready => Ok(session),
-            error => Err(error),
-        }
+        Ok(session)
     }
 }
 
@@ -136,7 +145,7 @@ pub(crate) enum Readiness {
     ProviderUnavailable,
     CheckFailed,
     TimedOut,
-    Ready,
+    ThinkingUnavailable,
 }
 
 impl Readiness {
@@ -160,7 +169,9 @@ impl Readiness {
             Self::TimedOut => {
                 "Pi readiness check timed out. Open Pi in this working folder and resolve startup or extension problems there, then retry Send. Your draft is unchanged."
             }
-            Self::Ready => "Pi configuration is available.",
+            Self::ThinkingUnavailable => {
+                "Pi's selected thinking level is unavailable. Configure an offered thinking level in Pi, then retry Send. No replacement was selected by the IDE. Your draft is unchanged."
+            }
         }
     }
 }
@@ -175,6 +186,7 @@ pub(crate) struct PiSession {
     cwd: PathBuf,
     directory: std::fs::Metadata,
     process: PiProcess,
+    selections: Option<PiSelections>,
 }
 
 const MAX_RECORD: usize = 4 * 1024 * 1024;
@@ -286,28 +298,27 @@ impl PiSession {
         Ok(Some(id))
     }
 
-    fn check(&mut self) -> Readiness {
+    pub(crate) fn selections(&self) -> &PiSelections {
+        self.selections
+            .as_ref()
+            .expect("validated session selections")
+    }
+
+    fn read_selections(&mut self) -> Result<PiSelections, Readiness> {
         let deadline = Instant::now() + Duration::from_secs(15);
         for (id, command) in [
             ("ide-state", "get_state"),
             ("ide-models", "get_available_models"),
+            ("ide-levels", "get_available_thinking_levels"),
         ] {
-            if self
-                .write(json!({"id":id,"type":command}), deadline)
-                .is_err()
-            {
-                return Readiness::CheckFailed;
-            }
+            self.write(json!({"id":id,"type":command}), deadline)
+                .map_err(readiness_error)?;
         }
-        let mut model = None;
+        let mut state = None;
         let mut models = None;
-        let mut has_state = false;
+        let mut levels = None;
         loop {
-            let record = match self.read(deadline) {
-                Ok(record) => record,
-                Err(TurnError::TimedOut) => return Readiness::TimedOut,
-                Err(_) => return Readiness::CheckFailed,
-            };
+            let record = self.read(deadline).map_err(readiness_error)?;
             if record.get("type").and_then(Value::as_str) != Some("response") {
                 continue;
             }
@@ -315,34 +326,66 @@ impl PiSession {
             let expected = match id {
                 Some("ide-state") => "get_state",
                 Some("ide-models") => "get_available_models",
+                Some("ide-levels") => "get_available_thinking_levels",
                 _ => continue,
             };
             if record.get("command").and_then(Value::as_str) != Some(expected)
                 || record.get("success").and_then(Value::as_bool) != Some(true)
             {
-                return Readiness::CheckFailed;
+                return Err(Readiness::CheckFailed);
             }
-            if id == Some("ide-state") {
-                let Some(data) = record.get("data").filter(|data| data.is_object()) else {
-                    return Readiness::CheckFailed;
-                };
-                has_state = true;
-                model = data.get("model").cloned();
-            } else {
-                let Some(available) = record.pointer("/data/models").and_then(Value::as_array)
-                else {
-                    return Readiness::CheckFailed;
-                };
-                models = Some(available.clone());
+            match id {
+                Some("ide-state") => {
+                    state = Some(
+                        record
+                            .get("data")
+                            .filter(|d| d.is_object())
+                            .cloned()
+                            .ok_or(Readiness::CheckFailed)?,
+                    );
+                }
+                Some("ide-models") => {
+                    models = Some(
+                        record
+                            .pointer("/data/models")
+                            .and_then(Value::as_array)
+                            .ok_or(Readiness::CheckFailed)?
+                            .iter()
+                            .map(PiModel::parse)
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(Readiness::CheckFailed)?,
+                    );
+                }
+                Some("ide-levels") => {
+                    levels = Some(
+                        record
+                            .pointer("/data/levels")
+                            .and_then(Value::as_array)
+                            .ok_or(Readiness::CheckFailed)?
+                            .iter()
+                            .map(|v| v.as_str().filter(|s| !s.is_empty()).map(str::to_owned))
+                            .collect::<Option<Vec<_>>>()
+                            .ok_or(Readiness::CheckFailed)?,
+                    );
+                }
+                _ => unreachable!(),
             }
-            if has_state && let Some(models) = &models {
-                let selected = model.as_ref().and_then(model_identity);
-                return if selected.is_some() && models.iter().any(|m| model_identity(m) == selected)
-                {
-                    Readiness::Ready
-                } else {
-                    Readiness::ProviderUnavailable
+            if let (Some(state), Some(models), Some(levels)) = (&state, &models, &levels) {
+                let model = match state.get("model").filter(|v| !v.is_null()) {
+                    Some(value) => Some(PiModel::parse(value).ok_or(Readiness::CheckFailed)?),
+                    None => None,
                 };
+                let thinking = state
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned);
+                return Ok(PiSelections {
+                    model,
+                    thinking,
+                    models: models.clone(),
+                    levels: levels.clone(),
+                });
             }
         }
     }
@@ -884,8 +927,67 @@ impl TurnError {
     }
 }
 
-fn model_identity(model: &Value) -> Option<(&str, &str)> {
-    Some((model.get("provider")?.as_str()?, model.get("id")?.as_str()?))
+fn readiness_error(error: TurnError) -> Readiness {
+    if matches!(error, TurnError::TimedOut) {
+        Readiness::TimedOut
+    } else {
+        Readiness::CheckFailed
+    }
+}
+
+/// Only non-secret identity fields cross into composer state. Pi owns the
+/// catalog and level vocabulary; the IDE neither ranks nor invents options.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PiModel {
+    pub(crate) provider: String,
+    pub(crate) id: String,
+}
+
+impl PiModel {
+    fn parse(value: &Value) -> Option<Self> {
+        Some(Self {
+            provider: value
+                .get("provider")?
+                .as_str()
+                .filter(|s| !s.is_empty())?
+                .to_owned(),
+            id: value
+                .get("id")?
+                .as_str()
+                .filter(|s| !s.is_empty())?
+                .to_owned(),
+        })
+    }
+
+    pub(crate) fn label(&self) -> String {
+        format!("{}/{}", self.provider, self.id)
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct PiSelections {
+    pub(crate) model: Option<PiModel>,
+    pub(crate) thinking: Option<String>,
+    pub(crate) models: Vec<PiModel>,
+    pub(crate) levels: Vec<String>,
+}
+
+impl PiSelections {
+    pub(crate) fn model_available(&self) -> bool {
+        self.model
+            .as_ref()
+            .is_some_and(|model| self.models.contains(model))
+    }
+
+    pub(crate) fn thinking_available(&self) -> bool {
+        self.thinking
+            .as_ref()
+            .is_some_and(|level| self.levels.contains(level))
+    }
+
+    pub(crate) fn available(&self) -> bool {
+        self.model_available() && self.thinking_available()
+    }
 }
 
 #[cfg(unix)]

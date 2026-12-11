@@ -15,12 +15,58 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Pi defaults and available choices (SPI-026)
+
+New Chat reads Pi's effective startup model and thinking level in the chat's
+prepared working folder, before any Send. The composer shows **Model** and
+**Thinking**; **Inspect Pi choices** opens a read-only list of the models and
+thinking levels Pi offers. No catalog, ranking, or Recommended choice is
+invented by the IDE. Tab/Space opens the disclosure; Tab into its list and use
+arrows, Page Up/Down, Home/End to inspect long lists without changing selections.
+Model/thinking pickers and slash-command wiring are separate, later cards.
+
+Discovery uses the SPI-003/SPI-004 Pi 1.9 RPC contract: `get_state`,
+`get_available_models`, and `get_available_thinking_levels`. It runs off the UI
+thread in a temporary window-owned `pi --mode rpc --no-session` child, with the
+same inherited profile/trust rules as Send, and never submits a prompt or
+reserves an active-writer slot. Quit/close reaps these owned discovery children.
+The first Send rereads the actual conversation's selections and updates the
+composer, so an earlier preview cannot overwrite the session being used.
+
+If a reported model or thinking level is absent from Pi's offered choices, the
+composer explicitly says **unavailable**. No IDE replacement is chosen, Send
+retains the draft without submitting it, and the disclosure explains how to
+configure Pi and open a new chat or retry Send. Startup/protocol failures also
+show unavailable defaults and safe guidance; raw diagnostics and credentials
+are never displayed. Pi owns upstream default resolution: RPC reports its
+**effective** selections, not the original settings file or an upstream
+fallback reason. The IDE does not read settings/auth files to second-guess Pi.
+
+Native acceptance (macOS GUI + Accessibility permission; disposable profiles):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 tests/native_spi026.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi026-actual
+python3 tests/native_spi026.py --evidence-dir /tmp/spi026-scripted
+cargo test --locked --test behavior spi026
+```
+
+The actual-Pi run checks a distinct local model / `high` default before Send,
+inspects choices, removes that model, then opens another chat and observes
+explicit unavailability with no model request, saved session or settings/auth
+changes. The scripted RPC run additionally offers an unrelated model and proves
+it never replaces a missing reported selection. GPUI action-path checks cover
+unavailable thinking, malformed choice data, draft retention/no delivery,
+changed profile values at first Send, and keyboard scrolling. These checks are
+not a VoiceOver walkthrough or a remote-provider authentication test.
+
 ## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-025)
 
 In an available project, open **New Chat**, write a draft, and choose **Send**
 (Tab from the composer; Space/Enter to activate, Shift-Tab to return).
-New Chat prepares its working context before enabling Send; the first Send
-validates Pi configuration, then submits the captured prompt. The workspace
+New Chat prepares its working context before enabling Send and previews Pi's
+defaults; the first Send validates Pi configuration, then submits the captured
+prompt. The workspace
 shows the working state, effective path, and user/assistant messages in order.
 
 For an eligible **Git project** (a repository root or nested folder, including

@@ -2079,7 +2079,9 @@ for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
     if kind == 'get_state':
-        data = {{}} if outcome == 'no-model' else {{'model': selected}}
+        data = {{}} if outcome == 'no-model' else {{'model': selected, 'thinkingLevel': 'off'}}
+    elif kind == 'get_available_thinking_levels':
+        data = {{'levels': ['off']}}
     elif kind == 'get_available_models':
         data = {{'models': [selected] if outcome == 'ready' else []}}
     else:
@@ -2518,7 +2520,9 @@ for line in sys.stdin:
     kind = request['type']
     data = {{}}
     if kind == 'get_state':
-        data = {{'model': selected}}
+        data = {{'model': selected, 'thinkingLevel': 'off'}}
+    elif kind == 'get_available_thinking_levels':
+        data = {{'levels': ['off']}}
     elif kind == 'get_available_models':
         data = {{'models': [selected]}}
     elif kind == 'prompt':
@@ -2939,7 +2943,9 @@ for line in sys.stdin:
     kind = request['type']
     data = {{}}
     if kind == 'get_state':
-        data = {{'model': selected}}
+        data = {{'model': selected, 'thinkingLevel': 'off'}}
+    elif kind == 'get_available_thinking_levels':
+        data = {{'levels': ['off']}}
     elif kind == 'get_available_models':
         data = {{'models': [selected]}}
     elif kind == 'prompt':
@@ -4611,7 +4617,38 @@ async fn spi021_send_expands_full_tool_arguments_output_error_and_exposed_progre
             source: gpui::ScrollSource::Pointer,
         });
         settle_for_a11y(cx, &mut vctx);
+        // The composer now includes the Pi selections strip. Scroll the tool
+        // itself into the visible transcript instead of assuming its bounds
+        // fit after jumping to an edge (clipped bounds are still discoverable).
+        for _ in 0..12 {
+            let viewport = vctx.debug_bounds("chat-transcript").unwrap();
+            let target = vctx.debug_bounds(selector).expect(label).center();
+            if target.y >= viewport.top() && target.y < viewport.bottom() {
+                break;
+            }
+            vctx.simulate_event(gpui::ScrollEvent {
+                position: viewport.center(),
+                delta: gpui::ScrollDelta::Pixels(gpui::point(
+                    gpui::px(0.),
+                    gpui::px(if target.y >= viewport.bottom() {
+                        -30.
+                    } else {
+                        30.
+                    }),
+                )),
+                modifiers: gpui::Modifiers::none(),
+                touch_phase: gpui::TouchPhase::Moved,
+                source: gpui::ScrollSource::Pointer,
+            });
+            settle_for_a11y(cx, &mut vctx);
+        }
         let bounds = vctx.debug_bounds(selector).expect(label);
+        assert!(
+            vctx.debug_bounds("chat-transcript")
+                .unwrap()
+                .contains(&bounds.center()),
+            "tool must be visible before click"
+        );
         vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
     }
@@ -4749,7 +4786,7 @@ def emit(v): print(json.dumps(v), flush=True)
 model = {'provider': 'fixture', 'id': 'interleaved'}
 for line in sys.stdin:
     r = json.loads(line)
-    data = {'model':model} if r['type'] == 'get_state' else {'models':[model]}
+    data = {'model':model, 'thinkingLevel': 'off'} if r['type'] == 'get_state' else ({'levels':['off']} if r['type'] == 'get_available_thinking_levels' else {'models':[model]})
     emit({'id':r['id'], 'type':'response', 'command':r['type'], 'success':True, 'data':data})
     if r['type'] != 'prompt': continue
     emit({'type':'tool_execution_start','toolCallId':'outer','toolName':'one','args':{'choice':'first'}})
@@ -5021,4 +5058,213 @@ async fn spi024_only_requested_confirmed_aborts_report_a_stopped_run(cx: &mut Te
             .unwrap();
         cx.run_until_parked();
     }
+}
+
+// SPI-026 substitutes only Pi's executable boundary. All assertions inspect
+// the production composer/a11y tree or the external prompt-delivery inbox.
+fn install_spi026_profile(fixture: &DisposableFixture, profile: serde_json::Value) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(fixture.root().join("profile.json"), profile.to_string()).unwrap();
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = format!(
+        r#"#!/usr/bin/python3
+import json, sys
+from pathlib import Path
+root = Path({root:?})
+profile = json.loads((root / 'profile.json').read_text())
+for line in sys.stdin:
+    r = json.loads(line)
+    kind = r['type']
+    data = {{'get_state': profile['state'], 'get_available_models': {{'models': profile['models']}},
+             'get_available_thinking_levels': {{'levels': profile['levels']}}}}.get(kind)
+    if kind == 'prompt':
+        (root / 'inbox.json').write_text(json.dumps({{'message': r['message'], 'state': profile['state']}}))
+        data = {{'disposition': 'started'}}
+    response = {{'id': r['id'], 'type': 'response', 'command': kind, 'success': True, 'data': data}}
+    if profile.get('broken') and kind == 'get_available_thinking_levels':
+        response['data'] = {{'levels': [{{'secret': 'SPI026-private-diagnostic'}}]}}
+    print(json.dumps(response), flush=True)
+    if kind == 'prompt': print(json.dumps({{'type': 'agent_settled', 'aborted': False}}), flush=True)
+"#,
+        root = fixture.root().to_str().unwrap(),
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+fn spi026_profile() -> serde_json::Value {
+    serde_json::json!({
+        "state": {"model": {"provider":"profile-provider", "id":"distinct-default"}, "thinkingLevel":"high"},
+        "models": [{"provider":"profile-provider", "id":"other-option"},
+                   {"provider":"profile-provider", "id":"distinct-default"}],
+        "levels": ["off", "high"]
+    })
+}
+
+#[gpui::test]
+async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_session(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let initial = read_a11y_texts(cx, *window);
+    for expected in ["Model: profile-provider/distinct-default", "Thinking: high"] {
+        assert!(initial.iter().any(|t| t == expected), "{initial:?}");
+    }
+    assert!(!fixture.root().join("inbox.json").exists());
+    let inspect = vctx.debug_bounds("inspect-pi-choices").unwrap();
+    vctx.simulate_click(inspect.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let offered = read_a11y_texts(cx, *window);
+    for expected in [
+        "Available models (Pi)",
+        "profile-provider/other-option",
+        "profile-provider/distinct-default",
+        "Available thinking levels (Pi)",
+        "off",
+        "high",
+    ] {
+        assert!(offered.iter().any(|t| t == expected), "{offered:?}");
+    }
+    assert!(!offered.iter().any(|t| t.contains("Recommended")));
+    // Change the external profile, not an IDE picker. Send must report the
+    // session it actually starts, rather than keep its earlier preview label.
+    let mut profile = spi026_profile();
+    profile["state"]["model"]["id"] = serde_json::json!("other-option");
+    profile["state"]["thinkingLevel"] = serde_json::json!("off");
+    install_spi026_profile(&fixture, profile.clone());
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let after = read_a11y_texts(cx, *window);
+    for expected in [
+        "Model: profile-provider/other-option",
+        "Thinking: off",
+        "Pi response complete.",
+    ] {
+        assert!(after.iter().any(|t| t == expected), "{after:?}");
+    }
+    let inbox: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("inbox.json")).unwrap()).unwrap();
+    assert_eq!(
+        inbox,
+        serde_json::json!({"message":"Keep this retry draft", "state":profile["state"]})
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi026_missing_model_or_thinking_never_substitutes_or_delivers_the_draft(
+    cx: &mut TestAppContext,
+) {
+    for missing in ["model", "thinking", "malformed"] {
+        let fixture = DisposableFixture::create();
+        let mut profile = spi026_profile();
+        match missing {
+            "model" => {
+                profile["models"].as_array_mut().unwrap().pop();
+            }
+            "thinking" => {
+                profile["levels"] = serde_json::json!(["off"]);
+            }
+            _ => {
+                profile["broken"] = serde_json::json!(true);
+            }
+        }
+        install_spi026_profile(&fixture, profile);
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let initial = read_a11y_texts(cx, *window);
+        let expected = match missing {
+            "model" => "Model unavailable: profile-provider/distinct-default",
+            "thinking" => "Thinking unavailable: high",
+            _ => "Pi defaults unavailable",
+        };
+        assert!(
+            initial.iter().any(|t| t.starts_with(expected)),
+            "{initial:?}"
+        );
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let after = read_a11y_texts(cx, *window);
+        assert!(after.iter().any(|t| t.starts_with(expected)), "{after:?}");
+        assert!(
+            after.iter().any(|t| t == "Keep this retry draft"),
+            "{after:?}"
+        );
+        assert!(
+            !after
+                .iter()
+                .any(|t| t == "Model: profile-provider/other-option"
+                    || t == "Thinking: off"
+                    || t.contains("SPI026-private-diagnostic"))
+        );
+        assert!(
+            !fixture.root().join("inbox.json").exists(),
+            "unavailable must not deliver"
+        );
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi026_choices_are_keyboard_inspectable_without_changing_defaults(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let mut profile = spi026_profile();
+    let offered = profile["models"].as_array_mut().unwrap();
+    for index in 0..18 {
+        offered.push(
+            serde_json::json!({"provider":"profile-provider", "id":format!("extra-{index}")}),
+        );
+    }
+    install_spi026_profile(&fixture, profile);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    // From the composer, Shift-Tab reaches the read-only disclosure.
+    vctx.simulate_keystrokes("shift-tab space");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Hide Pi choices")
+    );
+    vctx.simulate_keystrokes("tab end");
+    settle_for_a11y(cx, &mut vctx);
+    let viewport = vctx.debug_bounds("pi-choices").unwrap();
+    let last = vctx.debug_bounds("pi-choice-23").unwrap();
+    assert!(
+        viewport.contains(&last.center()),
+        "End exposes final offered level: {last:?}, {viewport:?}"
+    );
+    vctx.simulate_keystrokes("home");
+    settle_for_a11y(cx, &mut vctx);
+    let first = vctx.debug_bounds("pi-choice-0").unwrap();
+    assert!(
+        viewport.contains(&first.center()),
+        "Home exposes model header"
+    );
+    for expected in [
+        "Model: profile-provider/distinct-default",
+        "Thinking: high",
+        "Keep this retry draft",
+    ] {
+        assert!(read_a11y_texts(cx, *window).iter().any(|t| t == expected));
+    }
+    assert!(!fixture.root().join("inbox.json").exists());
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
 }

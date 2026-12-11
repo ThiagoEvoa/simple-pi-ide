@@ -70,7 +70,8 @@ selected = {{'provider':'fixture','id':'configured'}}
 for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
-    if kind == 'get_state': data = {{'model':selected}}
+    if kind == 'get_state': data = {{'model':selected, 'thinkingLevel': 'off'}}
+    elif kind == 'get_available_thinking_levels': data = {{'levels':['off']}}
     elif kind == 'get_available_models': data = {{'models':[selected]}}
     else: data = {{'disposition':'started'}}
     print(json.dumps({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}}), flush=True)

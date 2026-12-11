@@ -40,7 +40,9 @@ for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
     if kind == 'get_state':
-        data = {'model': selected}
+        data = {'model': selected, 'thinkingLevel': 'off'}
+    elif kind == 'get_available_thinking_levels':
+        data = {'levels': ['off']}
     elif kind == 'get_available_models':
         data = {'models': [selected]}
     elif kind == 'prompt':

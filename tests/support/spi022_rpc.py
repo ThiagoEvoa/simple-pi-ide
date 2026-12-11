@@ -29,7 +29,9 @@ for line in sys.stdin:
     kind = request['type']
     if kind == 'get_state':
         gate(Path.cwd().name + '-startup')
-        data = {'model': selected}
+        data = {'model': selected, 'thinkingLevel': 'off'}
+    elif kind == 'get_available_thinking_levels':
+        data = {'levels': ['off']}
     elif kind == 'get_available_models':
         data = {'models': [selected]}
     elif kind == 'prompt':

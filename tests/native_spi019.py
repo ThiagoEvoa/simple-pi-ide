@@ -60,7 +60,8 @@ def main():
                     'reasoning': False, 'input': ['text'], 'contextWindow': 32768, 'maxTokens': 1024,
                     'cost': {'input': 0, 'output': 0, 'cacheRead': 0, 'cacheWrite': 0}}]}}}))
         # Startup receipt is an OS-process effect before RPC/configuration. It
-        # establishes that Cancel cannot secretly launch even an idle Pi child.
+        # establishes that Send/Cancel cannot secretly launch a writer child.
+        # SPI-026's allowed read-only New Chat preview is awaited separately.
         executable = root / 'bin/pi'
         script = f'''#!/usr/bin/python3
 import json, os, sys
@@ -79,7 +80,8 @@ def emit(record): print(json.dumps(record), flush=True)
 for line in sys.stdin:
     request = json.loads(line)
     kind = request['type']
-    if kind == 'get_state': data = {{'model':selected}}
+    if kind == 'get_state': data = {{'model':selected, 'thinkingLevel': 'off'}}
+    elif kind == 'get_available_thinking_levels': data = {{'levels':['off']}}
     elif kind == 'get_available_models': data = {{'models':[selected]}}
     elif kind == 'prompt': data = {{'disposition':'started'}}
     else: raise RuntimeError('unexpected command')
@@ -125,6 +127,7 @@ for line in sys.stdin:
                     click(project)
                     click('New Chat')
                     wait_for(lambda: 'Effective working path: Not ready' not in tree(), 'working context')
+                    wait_for(lambda: 'Model: ' in tree(), 'read-only defaults preview completed')
                 def active(label):
                     return wait_for(lambda: json.loads(p.read_text()) if (p := root / f'active-{label}.json').exists() else None,
                                     'active ' + label)
@@ -132,7 +135,10 @@ for line in sys.stdin:
                     (root / ('release-' + label)).touch()
                 def complete(label):
                     release(label)
-                    return wait_for(lambda: (t if 'SPI019 completed ' + label in (t := tree()) and 'Running…' not in t else None),
+                    # Another chat can still show Running in the sidebar (SPI-022).
+                    # Observe this chat's completion and idle composer instead.
+                    return wait_for(lambda: (t if 'SPI019 completed ' + label in (t := tree())
+                                            and 'Pi response complete.' in t and '\nSend\n' in t else None),
                                     'completed ' + label)
                 def starts(): return sorted(p.name for p in (root / 'starts').iterdir())
                 wait_for(lambda: 'SPI019 shared' in tree(), 'owned native window')
@@ -142,8 +148,9 @@ for line in sys.stdin:
                 a = active('A')
                 assert a['cwd'] == str(root / 'shared')
                 initial = starts()
-                assert len(initial) == 1
+                assert len(initial) == 2, 'one reaped preview and one live conversation'
                 new_chat('SPI019 shared')
+                initial = starts()  # Include B's completed, allowed defaults preview.
                 draft('B')
                 click('Send')
                 warning = wait_for(lambda: (t if 'Another IDE run is active' in (t := tree()) else None),
@@ -165,7 +172,7 @@ for line in sys.stdin:
                 draft('Z')
                 click('Continue')
                 b = active('B')
-                assert b['cwd'] == a['cwd'] and len(starts()) == 2
+                assert b['cwd'] == a['cwd'] and len(starts()) == len(initial) + 1
                 assert 'Running…' in tree() and not (root / 'finished-A.json').exists()
                 completed_b = complete('B')
                 assert 'BZ' in completed_b, 'newer draft survives Continue'
@@ -173,10 +180,11 @@ for line in sys.stdin:
                 assert (root / 'shared/.spi019-B.txt').read_text() == 'B'
                 # A canonical alias is the same working folder, not an isolated context.
                 new_chat('SPI019 shared')
+                before_c_send = starts()
                 draft('C')
                 click('Send')
                 wait_for(lambda: 'Another IDE run is active' in tree(), 'symlink alias warning')
-                assert len(starts()) == 2
+                assert starts() == before_c_send
                 click('Cancel')
                 assert not (root / 'active-C.json').exists()
                 click('Chat 1 in SPI019 shared')
@@ -187,7 +195,7 @@ for line in sys.stdin:
                 release('D')
                 click('Send')
                 wait_for(lambda: 'SPI019 completed D' in tree(), 'retained conversation after cleanup')
-                assert 'Another IDE run is active' not in tree() and len(starts()) == 2
+                assert 'Another IDE run is active' not in tree() and starts() == before_c_send
                 new_chat('SPI019 Git')
                 draft('E')
                 click('Send')

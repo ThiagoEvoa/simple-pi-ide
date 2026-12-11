@@ -52,7 +52,8 @@
 //! row keeps its own accessibility node.
 
 use crate::pi::{
-    PiChecks, PiLaunch, PiSession, Readiness, StopControl, StopOutcome, TranscriptEntry, TurnError,
+    PiChecks, PiLaunch, PiSelections, PiSession, Readiness, StopControl, StopOutcome,
+    TranscriptEntry, TurnError,
 };
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
@@ -332,6 +333,11 @@ struct Chat {
     checking_pi: bool,
     run_state: RunState,
     session: Option<PiSession>,
+    pi_selections: Option<Result<PiSelections, Readiness>>,
+    preview_pending: bool,
+    choices_expanded: bool,
+    choices_scroll: gpui::ScrollHandle,
+    choices_focus: FocusHandle,
     messages: Vec<ChatMessage>,
     tool_details: HashMap<usize, ToolDetails>,
     run_error: Option<TurnError>,
@@ -424,6 +430,97 @@ impl Chat {
 }
 
 impl RootView {
+    fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut lines = Vec::new();
+        let mut options = Vec::new();
+        match &chat.pi_selections {
+            None => lines.push(
+                match &chat.working_context {
+                    None => "Pi defaults wait for working context…",
+                    Some(Err(_)) => {
+                        "Pi defaults unavailable until the working context is repaired."
+                    }
+                    Some(Ok(_)) => "Reading Pi defaults…",
+                }
+                .to_owned(),
+            ),
+            Some(Err(error)) => {
+                lines.push(
+                    "Pi defaults unavailable — inspect choices for guidance or retry Send."
+                        .to_owned(),
+                );
+                options.push(error.message().to_owned());
+            }
+            Some(Ok(choices)) => {
+                let model = choices
+                    .model
+                    .as_ref()
+                    .map(|m| m.label())
+                    .unwrap_or_else(|| "none reported by Pi".to_owned());
+                lines.push(if choices.model_available() {
+                    format!("Model: {model}")
+                } else {
+                    format!("Model unavailable: {model}")
+                });
+                let level = choices.thinking.as_deref().unwrap_or("none reported by Pi");
+                lines.push(if choices.thinking_available() {
+                    format!("Thinking: {level}")
+                } else {
+                    format!("Thinking unavailable: {level}")
+                });
+                if !choices.available() {
+                    options.push("Pi's reported selection is not offered. No replacement was selected by the IDE. Configure an available model/thinking level in Pi, then open a new chat or retry Send. Your draft is unchanged.".to_owned());
+                }
+                options.push("Available models (Pi)".to_owned());
+                options.extend(choices.models.iter().map(|m| m.label()));
+                if choices.models.is_empty() {
+                    options.push("No models offered by Pi".to_owned());
+                }
+                options.push("Available thinking levels (Pi)".to_owned());
+                options.extend(choices.levels.iter().cloned());
+                if choices.levels.is_empty() {
+                    options.push("No thinking levels offered by Pi".to_owned());
+                }
+            }
+        }
+        let expanded = chat.choices_expanded;
+        div().id("composer-pi-selections").role(gpui::Role::Group)
+            .aria_label("Composer Pi selections").flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
+            .child(div().flex().flex_wrap().gap_3().items_center()
+            .children(lines.into_iter().enumerate().map(|(index, line)| div().id(format!("selection-{index}")).child(text!(line))))
+            .child(div().id("inspect-pi-choices").role(gpui::Role::Button)
+                .aria_label("Inspect Pi choices").aria_expanded(expanded)
+                .aria_description("Read-only choices reported by Pi. This does not change model or thinking level.")
+                .tab_index(0).tab_stop(true).cursor_pointer()
+                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .child(text!(if expanded { "Hide Pi choices" } else { "Inspect Pi choices" }))
+                .debug_selector(|| "inspect-pi-choices".to_owned())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_pi_choices(cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.toggle_pi_choices(cx);
+                        cx.stop_propagation();
+                    }
+                }))))
+            .when(chat.pi_selections.as_ref().is_some_and(|result| result.as_ref().is_ok_and(|choices| !choices.available())), |view| view.child(div().child(text!("No replacement was selected by the IDE. Inspect Pi choices for guidance."))))
+            .when(expanded, |view| view.child(div().id("pi-choices").role(gpui::Role::Group)
+                .aria_label("Pi available choices").aria_description("Read-only Pi choices; scroll with arrows, Page Up/Down, Home or End. Tab returns to the composer.")
+                .tab_index(0).tab_stop(true).track_focus(&chat.choices_focus)
+                .track_scroll(&chat.choices_scroll)
+                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    if let Some((path, id)) = &this.selected_chat
+                        && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
+                    { chat.choices_focus.focus(window, cx); }
+                }))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.scroll_pi_choices(&event.keystroke.key, cx)))
+                .debug_selector(|| "pi-choices".to_owned())
+                .max_h(px(110.)).overflow_y_scroll()
+                .children(options.into_iter().enumerate().map(|(index, line)| div().id(format!("choice-{index}")).debug_selector(move || format!("pi-choice-{index}")).child(text!(line))))))
+    }
+}
+
+impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
@@ -490,6 +587,7 @@ impl RootView {
         let owner = path.clone();
         cx.spawn(async move |this, cx| {
             let context = prepare.await;
+            let effective = context.as_ref().ok().map(|context| context.path.clone());
             let _ = this.update(cx, |this, cx| {
                 if let Some(chat) = this
                     .chats
@@ -500,8 +598,81 @@ impl RootView {
                     cx.notify();
                 }
             });
+            if let Some(effective) = effective {
+                let _ = this.update(cx, |this, cx| {
+                    this.inspect_pi_defaults(owner, id, effective, cx)
+                });
+            }
         })
         .detach();
+    }
+
+    fn inspect_pi_defaults(
+        &mut self,
+        path: PathBuf,
+        id: u64,
+        cwd: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let launch = self.pi_launch.clone();
+        let checks = self.pi_checks.clone();
+        let inspect = cx.background_spawn(async move { launch.inspect(&cwd, &checks) });
+        cx.spawn(async move |this, cx| {
+            let selections = inspect.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this
+                    .chats
+                    .get_mut(&path)
+                    .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
+                    && chat.preview_pending
+                {
+                    chat.pi_selections = Some(selections);
+                    chat.preview_pending = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn toggle_pi_choices(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+        {
+            chat.choices_expanded = !chat.choices_expanded;
+            cx.notify();
+        }
+    }
+
+    fn scroll_pi_choices(&mut self, key: &str, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get(path)
+            .and_then(|chats| chats.iter().find(|c| c.id == *id))
+        else {
+            return;
+        };
+        let scroll = &chat.choices_scroll;
+        let mut offset = scroll.offset();
+        match key {
+            "up" => offset.y += px(24.),
+            "down" => offset.y -= px(24.),
+            "pageup" => offset.y += scroll.bounds().size.height,
+            "pagedown" => offset.y -= scroll.bounds().size.height,
+            "home" => offset.y = px(0.),
+            "end" => offset.y = -scroll.max_offset().y,
+            _ => return,
+        }
+        offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
+        scroll.set_offset(offset);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     fn retry_working_context(&mut self, cx: &mut Context<Self>) {
@@ -546,6 +717,11 @@ impl RootView {
             checking_pi: false,
             run_state: RunState::Idle,
             session: None,
+            pi_selections: None,
+            preview_pending: true,
+            choices_expanded: false,
+            choices_scroll: gpui::ScrollHandle::new(),
+            choices_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             messages: Vec::new(),
             tool_details: HashMap::new(),
             run_error: None,
@@ -982,7 +1158,13 @@ impl RootView {
                     this.chats
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
-                        .map(|chat| chat.session.take())
+                        .map(|chat| {
+                            // Once actual session readiness begins, a late preview
+                            // must not overwrite it. A concurrency warning/Cancel
+                            // before this point still allows discovery to finish.
+                            chat.preview_pending = false;
+                            chat.session.take()
+                        })
                 })
                 .ok()
                 .flatten();
@@ -1008,6 +1190,7 @@ impl RootView {
                         {
                             chat.checking_pi = false;
                             chat.readiness = Some(error);
+                            chat.pi_selections = Some(Err(error));
                             cx.notify();
                         }
                     });
@@ -1025,6 +1208,19 @@ impl RootView {
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
                     chat.checking_pi = false;
+                    let selections = session.selections().clone();
+                    let available = selections.available();
+                    let model_available = selections.model_available();
+                    chat.pi_selections = Some(Ok(selections));
+                    if !available {
+                        chat.readiness = Some(if model_available {
+                            Readiness::ThinkingUnavailable
+                        } else {
+                            Readiness::ProviderUnavailable
+                        });
+                        cx.notify();
+                        return None;
+                    }
                     if !path.is_dir()
                         || !chat.working_context.as_ref().is_some_and(|context| {
                             context.as_ref().is_ok_and(|context| context.path.is_dir())
@@ -1424,6 +1620,7 @@ impl RootView {
                             }
                         })),
                 )
+                .child(self.render_pi_selections(chat, cx))
                 .child(
                     div()
                         .relative()
