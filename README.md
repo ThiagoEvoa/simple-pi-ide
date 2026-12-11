@@ -36,6 +36,10 @@ readiness check. Later edits remain for a future Send. Before delivery, the
 adapter rereads Pi's available models, applies the captured selection via
 `set_model`, and verifies Pi's effective state. A removed/rejected selection
 submits nothing and retains the draft for retry; no substitute is chosen.
+The latest validated model catalog remains available after rejection: explicitly
+choose another offered model to continue the same chat, even if the rejected
+model remains unavailable. Retrying without changing the choice never substitutes
+another model.
 Thinking support is reread from Pi after a model change; there is no IDE-selected
 thinking override. The thinking-level picker and slash wiring remain later cards.
 
@@ -65,6 +69,8 @@ python3 tests/native_spi026.py --evidence-dir /tmp/spi026-scripted
 cargo test --locked --test behavior spi026
 python3 tests/native_spi027.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi027-actual
 python3 tests/native_spi027.py --evidence-dir /tmp/spi027-scripted
+python3 tests/native_spi027.py --recover-selection remove-model --evidence-dir /tmp/spi027-recover-removed
+python3 tests/native_spi027.py --recover-selection reject-model --evidence-dir /tmp/spi027-recover-rejected
 cargo test --locked --test behavior spi027
 ```
 
@@ -82,7 +88,11 @@ while its first response is held, checks A's original response model and B's
 unchanged selection, then sends A again. External provider request records prove
 A1/B1 used the original model and A2 the selected model. GPUI checks additionally
 cover keyboard browsing of long lists, removed/rejected selections, draft
-retention/no delivery, and retry without losing the retained conversation. Actual Pi uses disposable profiles and a
+retention/no delivery, and retry without losing the retained conversation. The
+scripted native recovery scenarios leave a removal or rejection active while the
+user explicitly selects the still-offered original model; they assert the fresh
+picker catalog, no silent substitution, and retained conversation history.
+Actual Pi uses disposable profiles and a
 loopback SSE endpoint, not personal credentials or a remote provider.
 
 ## Per-chat working folders, streaming, tools, activity and Stop (SPI-015–SPI-025)

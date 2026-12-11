@@ -5485,3 +5485,113 @@ async fn spi027_rejected_model_on_retained_chat_retries_without_losing_conversat
         .unwrap();
     cx.run_until_parked();
 }
+
+#[gpui::test]
+async fn spi027_failed_selection_keeps_latest_choices_for_explicit_recovery(
+    cx: &mut TestAppContext,
+) {
+    for retained in [false, true] {
+        for failure in ["remove-model", "reject-model"] {
+            let fixture = DisposableFixture::create();
+            install_spi027_boundary(&fixture);
+            let launch =
+                isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+            let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+            if retained {
+                let send = vctx.debug_bounds("send-message").unwrap();
+                vctx.simulate_click(send.center(), gpui::Modifiers::none());
+                settle_for_a11y(cx, &mut vctx);
+                assert!(
+                    read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t == "Pi response complete.")
+                );
+                let composer = vctx.debug_bounds("chat-composer").unwrap();
+                vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+                vctx.simulate_input("SPI027 recovery");
+            }
+            let picker = vctx.debug_bounds("choose-next-model").unwrap();
+            vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let option = vctx.debug_bounds("model-option-1").unwrap();
+            vctx.simulate_click(option.center(), gpui::Modifiers::none());
+            std::fs::write(fixture.root().join(failure), "").unwrap();
+            let inbox_path = fixture.root().join(if retained {
+                "recovery-request.json"
+            } else {
+                "Keep this retry draft-request.json"
+            });
+            // Neither the failed Send nor its unchanged retry may substitute original.
+            for _ in 0..2 {
+                let send = vctx.debug_bounds("send-message").unwrap();
+                vctx.simulate_click(send.center(), gpui::Modifiers::none());
+                settle_for_a11y(cx, &mut vctx);
+                assert!(!inbox_path.exists());
+                let visible = read_a11y_texts(cx, *window);
+                assert!(
+                    visible
+                        .iter()
+                        .any(|t| t.contains("Pi has no usable configured provider/model")),
+                    "{visible:?}"
+                );
+                assert!(
+                    visible
+                        .iter()
+                        .any(|t| t == "Next prompt model unverified: spi027-local/next-model"),
+                    "{visible:?}"
+                );
+                assert!(visible.iter().any(|t| t
+                    == if retained {
+                        "SPI027 recovery"
+                    } else {
+                        "Keep this retry draft"
+                    }));
+            }
+            let picker = vctx.debug_bounds("choose-next-model").unwrap();
+            vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            assert!(
+                vctx.debug_bounds("model-option-0").is_some(),
+                "{failure}, retained={retained}: remaining original must stay selectable"
+            );
+            assert_eq!(
+                vctx.debug_bounds("model-option-1").is_some(),
+                failure != "remove-model",
+                "picker must use the latest catalog, not its preview"
+            );
+            let original = vctx.debug_bounds("model-option-0").unwrap();
+            vctx.simulate_click(original.center(), gpui::Modifiers::none());
+            // Leave the external failure in place; only an explicit user choice recovers.
+            std::fs::write(fixture.root().join("recovery-release"), "").unwrap();
+            let send = vctx.debug_bounds("send-message").unwrap();
+            vctx.simulate_click(send.center(), gpui::Modifiers::none());
+            settle_for_a11y(cx, &mut vctx);
+            let inbox: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(inbox_path).unwrap()).unwrap();
+            assert_eq!(inbox["model"], "original");
+            assert_eq!(
+                inbox["previous"],
+                if retained {
+                    serde_json::json!(["Keep this retry draft"])
+                } else {
+                    serde_json::json!([])
+                }
+            );
+            let visible = read_a11y_texts(cx, *window);
+            assert!(
+                visible.iter().any(|t| t == "Pi response complete."),
+                "{visible:?}"
+            );
+            assert!(
+                visible
+                    .iter()
+                    .any(|t| t == "Next prompt model: spi027-local/original")
+            );
+            assert!(fixture.root().join(failure).exists());
+            window
+                .update(cx, |_, window, _| window.remove_window())
+                .unwrap();
+            cx.run_until_parked();
+        }
+    }
+}

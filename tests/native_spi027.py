@@ -26,7 +26,11 @@ def main():
     parser.add_argument('--actual-pi', type=Path)
     parser.add_argument('--app-binary', type=Path)
     parser.add_argument('--evidence-dir', type=Path)
+    parser.add_argument('--recover-selection', choices=['remove-model', 'reject-model'],
+                        help='Exercise explicit recovery while the scripted failure remains active')
     args = parser.parse_args()
+    if args.recover_selection and args.actual_pi:
+        parser.error('--recover-selection requires the scripted RPC boundary')
     repo = Path(__file__).resolve().parents[1]
     with tempfile.TemporaryDirectory(prefix='spi027-native.') as temporary, contextlib.ExitStack() as processes:
         root = Path(temporary)
@@ -118,40 +122,84 @@ def main():
 
             try:
                 observe('production window', lambda t: 'SPI027 project A' in t)
-                for owner in ['A', 'B']:
-                    action('click', f'SPI027 project {owner}')
+                if args.recover_selection:
+                    action('click', 'SPI027 project A')
                     action('click', 'New Chat')
-                    observe(f'{owner} Pi defaults', lambda t: 'Next prompt model: spi027-local/original' in t)
-                    send(owner + '1')
-                action('click', 'Chat 1 in SPI027 project A')
-                observe('A and B concurrently running', lambda t:
-                        'A1 response from original' in t and 'Running · Chat 1' in t and 'Running · Chat 2' in t)
-                action('click', 'Choose next prompt model')
-                observe('offered picker', lambda t: 'Use spi027-local/next-model for next prompt' in t)
-                action('click', 'Use spi027-local/next-model for next prompt')
-                observe('A next selection changed, current response original', lambda t:
-                        'Next prompt model: spi027-local/next-model' in t and 'Pi · spi027-local/original' in t
-                        and 'A1 response from original' in t and 'Pi · spi027-local/next-model' not in t)
-                inbox('A1', 'original')
-                action('click', 'Chat 2 in SPI027 project B')
-                observe('B selection and current response unchanged', lambda t:
-                        'Next prompt model: spi027-local/original' in t and 'B1 response from original' in t)
-                inbox('B1', 'original')
-                (root / 'B1-release').touch()
-                observe('B settled independently', lambda t: 'Pi response complete.' in t)
-                action('click', 'Chat 1 in SPI027 project A')
-                (root / 'A1-release').touch()
-                observe('A selection survives settlement', lambda t:
-                        'Pi response complete.' in t and 'Next prompt model: spi027-local/next-model' in t)
-                action('click', 'Message composer')
-                subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "SPI027 A2"'], check=True, capture_output=True)
-                action('click', 'Send')
-                observe('A next response uses new model', lambda t:
-                        'A2 response from next-model' in t and 'Pi · spi027-local/next-model' in t
-                        and 'Pi · spi027-local/original' in t)
-                inbox('A2', 'next-model')
-                (root / 'A2-release').touch()
-                observe('A second turn settled', lambda t: 'Pi response complete.' in t)
+                    observe('A original offered', lambda t: 'Next prompt model: spi027-local/original' in t)
+                    send('A1')
+                    inbox('A1', 'original')
+                    (root / 'A1-release').touch()
+                    observe('A original settled', lambda t: 'Pi response complete.' in t)
+                    action('click', 'Choose next prompt model')
+                    observe('two offered choices', lambda t: 'Use spi027-local/original for next prompt' in t
+                            and 'Use spi027-local/next-model for next prompt' in t)
+                    action('click', 'Use spi027-local/next-model for next prompt')
+                    failure = root / args.recover_selection
+                    failure.touch()
+                    action('click', 'Message composer')
+                    subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "SPI027 A2"'],
+                                   check=True, capture_output=True)
+                    for attempt in range(2):
+                        action('click', 'Send')
+                        observe(f'rejection {attempt + 1}, original conversation/draft/intent retained', lambda t:
+                                'Pi has no usable configured provider/model' in t
+                                and 'Next prompt model unverified: spi027-local/next-model' in t
+                                and 'SPI027 A2' in t and 'A1 response from original' in t)
+                        assert not (root / 'A2-request.json').exists(), 'No silent substitution'
+                    action('click', 'Choose next prompt model')
+                    tree = observe('remaining original is selectable after rejection', lambda t:
+                                   'Use spi027-local/original for next prompt' in t)
+                    assert 'No models offered by Pi.' not in tree
+                    if args.recover_selection == 'remove-model':
+                        assert 'Use spi027-local/next-model for next prompt' not in tree, 'Catalog must be fresh'
+                    action('click', 'Use spi027-local/original for next prompt')
+                    assert failure.exists(), 'Do not restore the external cause'
+                    action('click', 'Send')
+                    observe('explicit original choice recovers retained conversation', lambda t:
+                            'A2 response from original' in t and 'Running…' in t
+                            and 'Next prompt model: spi027-local/original' in t)
+                    assert inbox('A2', 'original')['previous'] == ['SPI027 A1']
+                    (root / 'A2-release').touch()
+                    observe('recovered second turn settled', lambda t: 'Pi response complete.' in t
+                            and 'A1 response from original' in t and 'A2 response from original' in t)
+                    assert failure.exists()
+                    observations.append({'stage': 'PASS: explicit original recovery with external failure still active; no silent substitution; latest catalog and conversation retained',
+                                         'failure': args.recover_selection})
+                else:
+                    for owner in ['A', 'B']:
+                        action('click', f'SPI027 project {owner}')
+                        action('click', 'New Chat')
+                        observe(f'{owner} Pi defaults', lambda t: 'Next prompt model: spi027-local/original' in t)
+                        send(owner + '1')
+                    action('click', 'Chat 1 in SPI027 project A')
+                    observe('A and B concurrently running', lambda t:
+                            'A1 response from original' in t and 'Running · Chat 1' in t and 'Running · Chat 2' in t)
+                    action('click', 'Choose next prompt model')
+                    observe('offered picker', lambda t: 'Use spi027-local/next-model for next prompt' in t)
+                    action('click', 'Use spi027-local/next-model for next prompt')
+                    observe('A next selection changed, current response original', lambda t:
+                            'Next prompt model: spi027-local/next-model' in t and 'Pi · spi027-local/original' in t
+                            and 'A1 response from original' in t and 'Pi · spi027-local/next-model' not in t)
+                    inbox('A1', 'original')
+                    action('click', 'Chat 2 in SPI027 project B')
+                    observe('B selection and current response unchanged', lambda t:
+                            'Next prompt model: spi027-local/original' in t and 'B1 response from original' in t)
+                    inbox('B1', 'original')
+                    (root / 'B1-release').touch()
+                    observe('B settled independently', lambda t: 'Pi response complete.' in t)
+                    action('click', 'Chat 1 in SPI027 project A')
+                    (root / 'A1-release').touch()
+                    observe('A selection survives settlement', lambda t:
+                            'Pi response complete.' in t and 'Next prompt model: spi027-local/next-model' in t)
+                    action('click', 'Message composer')
+                    subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "SPI027 A2"'], check=True, capture_output=True)
+                    action('click', 'Send')
+                    observe('A next response uses new model', lambda t:
+                            'A2 response from next-model' in t and 'Pi · spi027-local/next-model' in t
+                            and 'Pi · spi027-local/original' in t)
+                    inbox('A2', 'next-model')
+                    (root / 'A2-release').touch()
+                    observe('A second turn settled', lambda t: 'Pi response complete.' in t)
                 assert all((root / 'agent' / name).read_bytes() == value for name, value in before.items())
                 assert not list((root / 'agent').glob('sessions/**/*.jsonl'))
                 assert sentinel.poll() is None
@@ -160,9 +208,9 @@ def main():
                 assert app.returncode == 0
                 children = [int(p.name) for p in (root / 'children').iterdir()]
                 assert children and all(not alive(pid) for pid in children), children
-                observations.append({'stage': 'PASS: original A/B models, next A model, immutable response labels; profile unchanged; no saved session; clean close; owned Pi children reaped; unrelated sentinel survives',
+                observations.append({'stage': 'PASS: ' + ('selection recovery' if args.recover_selection else 'original A/B models, next A model, immutable response labels') + '; profile unchanged; no saved session; clean close; owned Pi children reaped; unrelated sentinel survives',
                                      'boundary': 'actual Pi + loopback SSE' if args.actual_pi else 'scripted RPC'})
-                print('PASS SPI-027 ' + ('actual Pi + macOS UI + loopback model' if args.actual_pi else 'scripted RPC + macOS UI'))
+                print('PASS SPI-027 ' + ((args.recover_selection + ' recovery; ') if args.recover_selection else '') + ('actual Pi + macOS UI + loopback model' if args.actual_pi else 'scripted RPC + macOS UI'))
             finally:
                 # Release owned fixture requests before stopping only our app.
                 for turn in ['A1', 'B1', 'A2']:

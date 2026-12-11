@@ -76,28 +76,35 @@ impl PiLaunch {
         run: &PiRun,
         existing: Option<PiSession>,
         model: Option<&PiModel>,
-    ) -> Result<PiSession, (Option<Box<PiSession>>, Readiness)> {
+    ) -> Result<PiSession, Box<PreparationFailure>> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let had_session = existing.is_some();
         let mut session = match existing {
             Some(session) => session,
             None => self
                 .open(&run.cwd, &run.checks)
-                .map_err(|error| (None, error))?,
+                .map_err(PreparationFailure::without_catalog)?,
         };
         session.selections = Some(
             session
                 .read_selections(deadline)
-                .map_err(|error| (None, error))?,
+                .map_err(PreparationFailure::without_catalog)?,
         );
         if let Some(model) = model
             && let Err(error) = session.select_model(model, deadline)
         {
             // A rejected/removed selection is not a lost conversation. Keep
             // the idle session for retry; its state is revalidated next Send.
+            // Catalog validation succeeded independently of applying the user's
+            // intent. Return those choices even when no session can be retained.
+            let selections = session.selections.clone();
             let retained = (had_session && matches!(error, Readiness::ProviderUnavailable))
                 .then(|| Box::new(session));
-            return Err((retained, error));
+            return Err(Box::new(PreparationFailure {
+                session: retained,
+                selections,
+                error,
+            }));
         }
         Ok(session)
     }
@@ -367,10 +374,11 @@ impl PiSession {
         // Pi may adjust thinking support with the model. Read its effective
         // values rather than invent a level or carry stale availability.
         let selections = self.read_selections(deadline)?;
-        if selections.model.as_ref() != Some(model) {
+        let applied = selections.model.as_ref() == Some(model);
+        self.selections = Some(selections);
+        if !applied {
             return Err(Readiness::ProviderUnavailable);
         }
-        self.selections = Some(selections);
         Ok(())
     }
 
@@ -1030,6 +1038,24 @@ impl PiModel {
 
     pub(crate) fn label(&self) -> String {
         format!("{}/{}", self.provider, self.id)
+    }
+}
+
+/// Readiness and choices are independent: a failed selection must not hide
+/// the validated alternatives, including on the very first Send.
+pub(crate) struct PreparationFailure {
+    pub(crate) session: Option<Box<PiSession>>,
+    pub(crate) selections: Option<PiSelections>,
+    pub(crate) error: Readiness,
+}
+
+impl PreparationFailure {
+    fn without_catalog(error: Readiness) -> Box<Self> {
+        Box::new(Self {
+            session: None,
+            selections: None,
+            error,
+        })
     }
 }
 

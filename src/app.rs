@@ -333,7 +333,10 @@ struct Chat {
     checking_pi: bool,
     run_state: RunState,
     session: Option<PiSession>,
-    pi_selections: Option<Result<PiSelections, Readiness>>,
+    // A validated catalog survives selection/readiness failures. The error
+    // marks intent unverified; it must never remove the user's alternatives.
+    pi_selections: Option<PiSelections>,
+    pi_selection_error: Option<Readiness>,
     // User intent for future Sends, never the active Pi session's model.
     next_model: Option<PiModel>,
     response_model: Option<PiModel>,
@@ -443,7 +446,7 @@ impl Chat {
 
 impl RootView {
     fn render_model_picker(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
-        let choices = chat.pi_selections.as_ref().and_then(|r| r.as_ref().ok());
+        let choices = chat.pi_selections.as_ref();
         let models = choices.map(|c| c.models.clone()).unwrap_or_default();
         let expanded = chat.model_picker_expanded;
         div().flex().flex_col()
@@ -499,7 +502,7 @@ impl RootView {
         {
             chat.model_picker_expanded = !chat.model_picker_expanded;
             if chat.model_picker_expanded
-                && let Some(choices) = chat.pi_selections.as_ref().and_then(|r| r.as_ref().ok())
+                && let Some(choices) = chat.pi_selections.as_ref()
             {
                 let selected = chat.next_model.as_ref().or(choices.model.as_ref());
                 chat.model_cursor = choices
@@ -523,7 +526,6 @@ impl RootView {
             && let Some(model) = chat
                 .pi_selections
                 .as_ref()
-                .and_then(|r| r.as_ref().ok())
                 .and_then(|c| c.models.get(index))
         {
             chat.next_model = Some(model.clone());
@@ -544,11 +546,7 @@ impl RootView {
         else {
             return;
         };
-        let count = chat
-            .pi_selections
-            .as_ref()
-            .and_then(|r| r.as_ref().ok())
-            .map_or(0, |c| c.models.len());
+        let count = chat.pi_selections.as_ref().map_or(0, |c| c.models.len());
         match key {
             "enter" | "space" if count > 0 => {
                 let index = chat.model_cursor.min(count - 1);
@@ -578,7 +576,18 @@ impl RootView {
     fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
+        if let Some(error) = chat.pi_selection_error {
+            lines.push(
+                "Pi defaults unavailable — inspect choices for guidance or retry Send.".to_owned(),
+            );
+            options.push(error.message().to_owned());
+        }
         match &chat.pi_selections {
+            None if chat.pi_selection_error.is_some() => {
+                if let Some(model) = &chat.next_model {
+                    lines.push(format!("Next prompt model unverified: {}", model.label()));
+                }
+            }
             None => lines.push(
                 match &chat.working_context {
                     None => "Pi defaults wait for working context…",
@@ -589,22 +598,14 @@ impl RootView {
                 }
                 .to_owned(),
             ),
-            Some(Err(error)) => {
-                lines.push(
-                    "Pi defaults unavailable — inspect choices for guidance or retry Send."
-                        .to_owned(),
-                );
-                if let Some(model) = &chat.next_model {
-                    lines.push(format!("Next prompt model unverified: {}", model.label()));
-                }
-                options.push(error.message().to_owned());
-            }
-            Some(Ok(choices)) => {
+            Some(choices) => {
                 let selected = chat.next_model.as_ref().or(choices.model.as_ref());
                 let model = selected
                     .map(|m| m.label())
                     .unwrap_or_else(|| "none reported by Pi".to_owned());
-                lines.push(if selected.is_some_and(|m| choices.models.contains(m)) {
+                lines.push(if chat.pi_selection_error.is_some() {
+                    format!("Next prompt model unverified: {model}")
+                } else if selected.is_some_and(|m| choices.models.contains(m)) {
                     format!("Next prompt model: {model}")
                 } else {
                     format!("Next prompt model unavailable: {model}")
@@ -650,7 +651,7 @@ impl RootView {
                         cx.stop_propagation();
                     }
                 }))))
-            .when(chat.pi_selections.as_ref().is_some_and(|result| result.as_ref().is_ok_and(|choices| !choices.available())), |view| view.child(div().child(text!("No replacement was selected by the IDE. Inspect Pi choices for guidance."))))
+            .when(chat.pi_selections.as_ref().is_some_and(|choices| !choices.available()), |view| view.child(div().child(text!("No replacement was selected by the IDE. Inspect Pi choices for guidance."))))
             .when(expanded, |view| view.child(div().id("pi-choices").role(gpui::Role::Group)
                 .aria_label("Pi available choices").aria_description("Read-only Pi choices; scroll with arrows, Page Up/Down, Home or End. Tab returns to the composer.")
                 .tab_index(0).tab_stop(true).track_focus(&chat.choices_focus)
@@ -774,7 +775,13 @@ impl RootView {
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                     && chat.preview_pending
                 {
-                    chat.pi_selections = Some(selections);
+                    match selections {
+                        Ok(selections) => {
+                            chat.pi_selections = Some(selections);
+                            chat.pi_selection_error = None;
+                        }
+                        Err(error) => chat.pi_selection_error = Some(error),
+                    }
                     chat.preview_pending = false;
                     cx.notify();
                 }
@@ -866,6 +873,7 @@ impl RootView {
             run_state: RunState::Idle,
             session: None,
             pi_selections: None,
+            pi_selection_error: None,
             next_model: None,
             response_model: None,
             model_picker_expanded: false,
@@ -1336,7 +1344,7 @@ impl RootView {
             let (ready, active_run) = check.await;
             let mut session = match ready {
                 Ok(session) => session,
-                Err((session, error)) => {
+                Err(failure) => {
                     let _ = this.update(cx, |this, cx| {
                         if let Some(chat) = this
                             .chats
@@ -1344,10 +1352,13 @@ impl RootView {
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                         {
                             chat.checking_pi = false;
-                            chat.connection_lost = had_session && session.is_none();
-                            chat.session = session.map(|session| *session);
-                            chat.readiness = Some(error);
-                            chat.pi_selections = Some(Err(error));
+                            chat.connection_lost = had_session && failure.session.is_none();
+                            chat.session = failure.session.map(|session| *session);
+                            chat.readiness = Some(failure.error);
+                            chat.pi_selection_error = Some(failure.error);
+                            if let Some(selections) = failure.selections {
+                                chat.pi_selections = Some(selections);
+                            }
                             cx.notify();
                         }
                     });
@@ -1368,7 +1379,8 @@ impl RootView {
                     let selections = session.selections().clone();
                     let available = selections.available();
                     let model_available = selections.model_available();
-                    chat.pi_selections = Some(Ok(selections));
+                    chat.pi_selections = Some(selections);
+                    chat.pi_selection_error = None;
                     if !available {
                         chat.readiness = Some(if model_available {
                             Readiness::ThinkingUnavailable
