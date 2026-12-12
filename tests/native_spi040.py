@@ -148,11 +148,14 @@ def main():
         assert 'Unsent chat 3 in SPI040 project' not in tree
         assert not users(), users()
         assert not list((root / 'agent/sessions').rglob('*.jsonl')), 'command must not create sent history'
-        # Unwired and unsupported input cannot fall through as Pi prompts.
+        # SPI-042: /resume opens the project-scoped chooser without sending;
+        # unsupported input still cannot fall through as Pi prompts.
         draft('/resume')
         observe('prefix filters built-ins', lambda t: '/resume ·' in t and '/thinking ·' not in t)
         key(36)
-        observe('unwired command is honest and has no effect', lambda t: '/resume is not wired yet' in t)
+        observe('resume opens project chooser and sends nothing', lambda t: 'Project: SPI040 project' in t and not users())
+        key(53)
+        observe('Esc closes chooser without sending', lambda t: 'Project: ' not in t and not users())
         draft('/unsupported')
         observe('unknown command has no built-in', lambda t: 'No matching built-in' in t)
         key(36)

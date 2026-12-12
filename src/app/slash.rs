@@ -1,12 +1,12 @@
 //! Composer-only built-in selector. Never forwards command text to Pi.
-//! Reuses the existing New Chat and next-prompt settings controls.
+//! Reuses the existing New Chat, Resume and next-prompt settings controls.
 use super::*;
 
 const COMMANDS: [(&str, &str); 12] = [
     ("/model", "Model picker"),
     ("/thinking", "Thinking picker"),
     ("/new", "New Chat"),
-    ("/resume", "Resume session — not wired yet"),
+    ("/resume", "Resume session"),
     ("/name", "Rename — not wired yet"),
     ("/session", "Session information — not wired yet"),
     ("/tree", "History tree — not wired yet"),
@@ -158,6 +158,15 @@ impl RootView {
                 chat.thinking_focus.focus(window, cx);
             }
             cx.notify();
+            return;
+        }
+        if command == "/resume" {
+            // Same draft consumption as /new: the project-scoped chooser owns
+            // the flow, and activating, selecting or canceling never sends the
+            // command text. Exactly the sidebar Resume Pi Session operation.
+            chat.message.clear();
+            chat.slash = Chooser::default();
+            self.show_resume(cx);
             return;
         }
         if command != "/new" {

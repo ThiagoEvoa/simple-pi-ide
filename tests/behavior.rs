@@ -8966,11 +8966,23 @@ async fn spi040_filter_unavailable_unsupported_and_dismissed_commands_never_send
             assert!(!texts.iter().any(|t| t.starts_with("/thinking ·")));
             vctx.simulate_keystrokes("enter");
             settle_for_a11y(cx, &mut vctx);
+            // SPI-042: the same project-scoped chooser as the sidebar action
+            // opens. The consumed command draft is never sent or retained.
+            let opened = read_a11y_texts(cx, *window);
             assert!(
-                read_a11y_texts(cx, *window)
-                    .iter()
-                    .any(|t| t.contains("/resume is not wired yet"))
+                vctx.debug_bounds("resume-session-list").is_some(),
+                "chooser must open: {opened:?}"
             );
+            assert!(!opened.iter().any(|t| t.contains("is not wired yet")));
+            vctx.simulate_keystrokes("escape");
+            settle_for_a11y(cx, &mut vctx);
+            assert!(vctx.debug_bounds("resume-session-list").is_none());
+            assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+            assert!(!fixture.root().join("inbox.json").exists());
+            assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            continue;
         }
         if input == "/new extra" || input == "/unsupported" {
             assert!(
@@ -9250,4 +9262,133 @@ async fn spi041_pointer_uses_same_pickers_preserves_newer_draft_and_chat_ownersh
     );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
+}
+
+// SPI-042: production slash actions, observable chat/project/context state and
+// unchanged saved histories. Pi/SDK boundaries are scripted in these GPUI tests.
+#[gpui::test]
+async fn spi042_new_uses_selected_project_and_allocates_one_unsent_worktree(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let head = dirty_git_fixture(&fixture);
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let original = effective_path(cx, &window);
+    let other = fixture.root().join("project-B");
+    std::fs::create_dir(&other).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("B draft stays in B");
+    spi030_click(cx, &mut vctx, "project-entry-0");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/new");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let fresh = effective_path(cx, &window);
+    assert_ne!(fresh, original);
+    assert_ne!(fresh, other);
+    let output = std::process::Command::new("/usr/bin/git")
+        .args(["-C", fresh.to_str().unwrap(), "rev-parse", "HEAD"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), head);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    // The fresh chat belongs to the selected project: its header names it.
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "disposable-project · Unsent chat")
+    );
+    assert!(vctx.debug_bounds("unsent-chat-2").is_some());
+    assert!(vctx.debug_bounds("unsent-chat-3").is_none());
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_eq!(effective_path(cx, &window), original);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    spi030_click(cx, &mut vctx, "project-entry-1");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "B draft stays in B", 18);
+    assert!(!fixture.root().join("inbox.json").exists());
+    assert!(!fixture.root().join("state/session-associations").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi042_resume_cancel_reopen_select_and_duplicate_preserve_context_without_prompt(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let other = fixture.root().join("project-B");
+    std::fs::create_dir(&other).unwrap();
+    let foreign = spi030_cli_history(&fixture, &other, "spi042-foreign", "Foreign history");
+    let foreign_bytes = std::fs::read(&foreign).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/resume");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        vctx.debug_bounds("resume-session-list").is_some(),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "Resume fixture"));
+    assert!(!texts.iter().any(|t| t == "Foreign history"));
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("resume-session-list").is_none());
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    // Cancel returns focus to the composer; pointer activation reuses the same
+    // project chooser and its explicit CLI-writer handoff.
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("/res");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "slash-option-3");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    let texts = read_a11y_texts(cx, *window);
+    for expected in [
+        "SPI031 saved question",
+        "SPI031 saved answer",
+        "Next thinking: high",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "{texts:?}");
+    }
+    let expected_path = format!(
+        "Effective working path: {}",
+        fixture.project_dir().canonicalize().unwrap().display()
+    );
+    assert!(texts.iter().any(|t| t == &expected_path));
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    // Reopening an already-open history selects it, not another chat/writer.
+    vctx.simulate_input("/resume");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    assert!(vctx.debug_bounds("resume-session-list").is_none());
+    assert!(vctx.debug_bounds("unsent-chat-2").is_none());
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == &expected_path)
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert_eq!(std::fs::read(&foreign).unwrap(), foreign_bytes);
+    assert!(!fixture.root().join("state/worktrees").exists());
+    assert!(!fixture.root().join("inbox.json").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
