@@ -15,6 +15,43 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Open-file refresh (SPI-039)
+
+Leave a file pane open: its current contents and net HEAD-to-disk changes
+refresh automatically after outside edits, saves/replacements, and HEAD changes.
+Reverting disk to HEAD clears the change view even if the index still differs.
+A missing/unreadable/unsupported file replaces old contents with an error;
+restoring a readable file recovers without reopening the link.
+
+Refresh reads run off the UI thread, sequentially, with a one-second delay
+between reads. This is periodic refresh, not an instantaneous filesystem-event
+watcher; slow filesystem/Git reads add latency. Only the selected chat starts
+reads; returning to another chat refreshes its retained pane on the next tick. Each
+pane keeps its original link, chat/worktree identity, focus and scroll, follows
+symlink retargeting, and uses the resolved file's own HEAD. Closing or replacing
+a pane cancels its refresh loop. An in-flight read may finish off-thread, but
+cannot update a replacement/closed pane. Existing 4 MiB/diff limits and content
+fallback remain; nothing edits, stages or attributes changes to a chat.
+
+Acceptance (disposable projects/profile; actual macOS UI, Git and installed Pi
+with a controlled loopback text model, not a remote provider):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+for case in git non-git; do
+  python3 -B tests/native_spi039.py --actual-pi /opt/homebrew/bin/pi --case "$case" --evidence-dir "/tmp/spi039-native-$case"
+done
+cargo test --locked --test behavior spi039
+```
+
+Native checks externally assert live edits, revert-to-HEAD clearing, removal,
+recovery, binary rejection, atomic replacement, HEAD-only changes, separate
+chat/worktree contexts and closed-pane behavior. Scripted-Pi GPUI action checks
+also cover symlink retargeting, directory/non-UTF-8 replacement, switching files
+while open and controlled refresh time. Native checks close the pane to reach
+a second link clipped by the default narrow layout; they do not establish
+VoiceOver behavior or remote model quality.
+
 ## New files and content fallback (SPI-038)
 
 Open an untracked file through an **Open file: …** link. When its own checkout
@@ -28,7 +65,7 @@ outside Git, files in unborn repositories, and files opened when Git or an
 applicable commit is unavailable also show current contents without a diff or
 new-file label. A failed baseline lookup can include a local diagnostic. An
 external path or nested checkout uses its own repository, never the chat's HEAD.
-This adds no editing, staging or automatic refresh controls.
+This adds no editing or staging. SPI-039 supplies automatic refresh as described above.
 
 Acceptance (disposable projects/profile; actual macOS UI, Git and installed Pi
 with a controlled loopback text model, not a remote provider):
@@ -69,8 +106,8 @@ newline. Both sides scroll together with the existing pane controls. Reads and
 line alignment run off the UI thread, never invoking filters, external diffs,
 or a shell. The index and project files are not changed.
 
-This remains a **snapshot on activation**: reopen a link to read again. It adds
-no watcher, editor or staging control. SPI-038 adds new-file classification
+SPI-039 now refreshes this snapshot while the pane remains open. There is
+no editor or staging control. SPI-038 adds new-file classification
 and current-content fallback as described above; a baseline read failure is
 explained alongside current contents, never shown as a clean diff. Each input is limited to 4 MiB; the diff
 display is explicitly capped at 1000 rows and 2000 characters per line. Very

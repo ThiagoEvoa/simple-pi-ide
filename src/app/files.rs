@@ -1,6 +1,6 @@
 //! Explicit text paths (SPI-035) and confirmed Pi write/edit targets (SPI-036).
 //! HEAD-to-disk net changes (SPI-037), new files/content fallback (SPI-038).
-//! No prose inference, watching, editor, shell expansion, or
+//! Open panes refresh periodically (SPI-039). No prose inference, editor, shell expansion, or
 //! writes. Filesystem work stays off UI.
 use super::*;
 use std::collections::BTreeMap;
@@ -8,6 +8,7 @@ use std::io::Read;
 use std::time::Duration;
 
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+const REFRESH_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Default)]
 pub(super) struct Files {
@@ -35,14 +36,18 @@ struct FilePane {
     content: Option<Result<FileSnapshot, String>>,
     focus: FocusHandle,
     scroll: gpui::ScrollHandle,
+    // Dropping/replacing/closing the pane cancels its refresh loop.
+    _refresh: Option<gpui::Task<()>>,
 }
 
 /// Kept only in this chat's in-memory pane. Both snapshots are read off UI.
+#[derive(PartialEq)]
 struct FileSnapshot {
     text: String,
     changes: Result<Option<WorkingChanges>, String>,
 }
 
+#[derive(PartialEq)]
 struct WorkingChanges {
     head: String,
     new_file: bool,
@@ -50,6 +55,7 @@ struct WorkingChanges {
     truncated: bool,
 }
 
+#[derive(PartialEq)]
 struct ChangeRow {
     left: String,
     right: String,
@@ -315,9 +321,9 @@ fn read_file(path: &Path) -> Result<(PathBuf, String), String> {
 
 fn file_error(error: &std::io::Error) -> String {
     match error.kind() {
-        std::io::ErrorKind::NotFound => "The file or a parent folder no longer exists. Check the path or restore it, then activate the link again.".to_owned(),
-        std::io::ErrorKind::PermissionDenied => "Permission denied: this file or a parent folder is unreadable. Check its permissions, then activate the link again.".to_owned(),
-        _ => format!("Cannot read this file: {error}. Check the path and access, then activate the link again."),
+        std::io::ErrorKind::NotFound => "The file or a parent folder no longer exists. Check the path or restore it. The pane retries automatically; you can also activate the link again.".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied: this file or a parent folder is unreadable. Check its permissions. The pane retries automatically; you can also activate the link again.".to_owned(),
+        _ => format!("Cannot read this file: {error}. Check the path and access. The pane retries automatically; you can also activate the link again."),
     }
 }
 
@@ -504,53 +510,93 @@ impl RootView {
             content: None,
             focus,
             scroll: gpui::ScrollHandle::new(),
+            _refresh: None,
         });
         let launch = self.pi_launch.clone();
-        let tools_base = owner.clone();
-        let read = cx.background_spawn(async move {
-            let (resolved, text) = read_file(&path)?;
-            let changes =
-                crate::worktree::head_file(&resolved, &tools_base, &launch, MAX_FILE_BYTES).map(
-                    |baseline| {
-                        baseline.and_then(|baseline| {
-                            // Unchanged files use their complete current contents,
-                            // not an empty diff (even if the index still differs).
-                            if baseline.text.as_deref() == Some(text.as_str()) {
-                                None
-                            } else {
-                                Some(WorkingChanges::new(
-                                    baseline.head,
-                                    baseline.text.as_deref(),
-                                    &text,
-                                ))
-                            }
-                        })
-                    },
-                );
-            Ok::<_, String>((resolved, FileSnapshot { text, changes }))
-        });
-        cx.spawn(async move |this, cx| {
-            let result = read.await;
-            let _ = this.update(cx, |this, cx| {
-                if let Some(pane) = this
-                    .chats
-                    .get_mut(&owner)
-                    .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
-                    .and_then(|chat| chat.files.pane.as_mut())
-                    .filter(|p| p.generation == generation)
-                {
-                    pane.content = Some(match result {
-                        Ok((resolved, text)) => {
-                            pane.path = resolved;
-                            Ok(text)
-                        }
-                        Err(error) => Err(error),
+        let task_owner = owner.clone();
+        let refresh = cx.spawn(async move |this, cx| {
+            loop {
+                // Hidden chats keep their pane, but do no filesystem/Git work.
+                // Capture identity/path/tool context at activation, never from
+                // whichever chat happens to be selected when a read completes.
+                let Ok(visible) = this.update(cx, |this, _| {
+                    this.selected_chat
+                        .as_ref()
+                        .is_some_and(|(owner, chat)| owner == &task_owner && *chat == id)
+                }) else {
+                    break;
+                };
+                if visible {
+                    let read_path = path.clone();
+                    let tools_base = task_owner.clone();
+                    let launch = launch.clone();
+                    let read = cx.background_spawn(async move {
+                        let (resolved, text) = read_file(&read_path)?;
+                        let changes = crate::worktree::head_file(
+                            &resolved,
+                            &tools_base,
+                            &launch,
+                            MAX_FILE_BYTES,
+                        )
+                        .map(|baseline| {
+                            baseline.and_then(|baseline| {
+                                if baseline.text.as_deref() == Some(text.as_str()) {
+                                    None
+                                } else {
+                                    Some(WorkingChanges::new(
+                                        baseline.head,
+                                        baseline.text.as_deref(),
+                                        &text,
+                                    ))
+                                }
+                            })
+                        });
+                        Ok::<_, String>((resolved, FileSnapshot { text, changes }))
                     });
-                    cx.notify();
+                    let result = read.await;
+                    let current = this
+                        .update(cx, |this, cx| {
+                            let Some(pane) = this
+                                .chats
+                                .get_mut(&task_owner)
+                                .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                                .and_then(|chat| chat.files.pane.as_mut())
+                                .filter(|p| p.generation == generation)
+                            else {
+                                return false;
+                            };
+                            let (resolved, content) = match result {
+                                Ok((resolved, snapshot)) => (resolved, Ok(snapshot)),
+                                // Replace old text/diff with the error; keep retrying
+                                // the original link path so replacement and symlink
+                                // retargeting recover without another activation.
+                                Err(error) => (path.clone(), Err(error)),
+                            };
+                            if pane.content.as_ref() != Some(&content) || pane.path != resolved {
+                                pane.path = resolved;
+                                pane.content = Some(content);
+                                cx.notify();
+                            }
+                            true
+                        })
+                        .unwrap_or(false);
+                    if !current {
+                        break;
+                    }
                 }
-            });
-        })
-        .detach();
+                // Await each read before scheduling another: no overlapping
+                // reads or out-of-order results, even on a slow filesystem.
+                cx.background_executor().timer(REFRESH_INTERVAL).await;
+            }
+        });
+        if let Some(pane) = self
+            .chats
+            .get_mut(&owner)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+            .and_then(|chat| chat.files.pane.as_mut())
+        {
+            pane._refresh = Some(refresh);
+        }
         cx.notify();
     }
 

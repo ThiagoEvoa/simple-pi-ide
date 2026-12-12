@@ -8636,3 +8636,245 @@ async fn spi038_untracked_is_new_and_inapplicable_diffs_show_current_contents(
         cx.run_until_parked();
     }
 }
+
+// SPI-039: external filesystem changes, real Git, same production Open file
+// action and visible a11y assertions. Pi text is scripted, time is controlled.
+fn spi039_tick(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(2));
+    settle_for_a11y(cx, vctx);
+}
+
+#[gpui::test]
+async fn spi039_open_pane_refreshes_disk_head_errors_and_recovers_without_reopening(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    let baseline = "SPI039 HEAD contents\n";
+    std::fs::write(fixture.project_dir().join("visible.txt"), baseline).unwrap();
+    fixture_git(&fixture, &["add", "visible.txt"]);
+    fixture_git(&fixture, &["commit", "-m", "Disposable SPI039 baseline"]);
+    install_inspecting_pi(&fixture, "print('Ready')");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1100.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd = effective_path(cx, &window);
+    let path = cwd.join("visible.txt");
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Open visible.txt");
+    spi030_click(cx, &mut vctx, "send-message");
+    spi030_click(cx, &mut vctx, "file-link-visible.txt");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == baseline));
+
+    std::fs::write(&path, "SPI039 external edit\n").unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 + SPI039 external edit"),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "1 − SPI039 HEAD contents"),
+        "{texts:?}"
+    );
+
+    // Revert disk, while leaving a different staged version in the index.
+    spi037_git(&cwd, &["add", "visible.txt"]);
+    let index = spi037_git(&cwd, &["show", ":visible.txt"]);
+    std::fs::write(&path, baseline).unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == baseline), "{texts:?}");
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "Working tree changes" || t == "On disk")
+    );
+    assert_eq!(spi037_git(&cwd, &["show", ":visible.txt"]), index);
+
+    std::fs::remove_file(&path).unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t.contains("no longer exists")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == baseline || t.contains("1 − SPI039"))
+    );
+    std::fs::write(&path, "SPI039 recovered\n").unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 + SPI039 recovered"),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains("no longer exists")));
+
+    // Updating only HEAD must also clear the diff (disk metadata unchanged).
+    spi037_git(&cwd, &["add", "visible.txt"]);
+    spi037_git(
+        &cwd,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Recovered baseline",
+        ],
+    );
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "SPI039 recovered\n"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t == "Working tree changes"));
+    for (bytes, error) in [
+        (&b"binary\0"[..], "binary data"),
+        (&b"\xff"[..], "not UTF-8"),
+    ] {
+        std::fs::write(&path, bytes).unwrap();
+        spi039_tick(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(texts.iter().any(|t| t.contains(error)), "{texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "SPI039 recovered\n" || t == "Working tree changes")
+        );
+    }
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t.contains("not a regular file")),
+        "{texts:?}"
+    );
+    std::fs::remove_dir(&path).unwrap();
+    // Atomic replacement (as used by editors), with same-length content.
+    std::fs::write(cwd.join("replacement"), "SPI039 replaced!\n").unwrap();
+    std::fs::rename(cwd.join("replacement"), &path).unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 + SPI039 replaced!"),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains("not a regular file")));
+    assert_eq!(
+        std::fs::read_to_string(fixture.project_dir().join("visible.txt")).unwrap(),
+        baseline
+    );
+    // Refresh never steals or replaces pane focus: Escape still closes it.
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Read-only file pane")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi039_refresh_stays_with_chat_worktree_and_original_link_and_stops_on_close(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    std::fs::write(
+        fixture.project_dir().join("visible.txt"),
+        "SPI039 baseline\n",
+    )
+    .unwrap();
+    fixture_git(&fixture, &["add", "visible.txt"]);
+    fixture_git(
+        &fixture,
+        &["commit", "-m", "Disposable SPI039 context baseline"],
+    );
+    install_inspecting_pi(&fixture, "print('Ready')");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1100.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd_a = effective_path(cx, &window);
+    let path_a = cwd_a.join("visible.txt");
+    // The requested path, not the first canonical target, must be re-read.
+    let link = cwd_a.join("linked.txt");
+    std::os::unix::fs::symlink(&path_a, &link).unwrap();
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("Open visible.txt linked.txt");
+    spi030_click(cx, &mut vctx, "send-message");
+    spi030_click(cx, &mut vctx, "file-link-linked.txt");
+    std::fs::write(cwd_a.join("alternate.txt"), "SPI039 symlink retarget\n").unwrap();
+    std::fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink(cwd_a.join("alternate.txt"), &link).unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 + SPI039 symlink retarget"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Resolved path: {}", cwd_a.join("alternate.txt").display()))
+    );
+    // Switching the file cancels the previous refresh loop.
+    spi030_click(cx, &mut vctx, "file-link-visible.txt");
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    let cwd_b = effective_path(cx, &window);
+    assert_ne!(cwd_a, cwd_b);
+    let path_b = cwd_b.join("visible.txt");
+    std::fs::write(&path_b, "SPI039 worktree B\n").unwrap();
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Open visible.txt");
+    spi030_click(cx, &mut vctx, "send-message");
+    spi030_click(cx, &mut vctx, "file-link-visible.txt");
+    std::fs::write(&path_a, "SPI039 worktree A while hidden\n").unwrap();
+    std::fs::write(&path_b, "SPI039 worktree B refreshed\n").unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 + SPI039 worktree B refreshed"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("worktree A") || t.contains("symlink retarget"))
+    );
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "1 + SPI039 worktree A while hidden"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("worktree B") || t.contains("symlink retarget"))
+    );
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    std::fs::remove_file(path_a).unwrap();
+    spi039_tick(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "Read-only file pane" || t.contains("no longer exists"))
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
