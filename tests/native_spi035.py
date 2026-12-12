@@ -137,7 +137,9 @@ def main():
         private = cwd / 'private.txt'
         private.write_text('SPI035 restricted contents')
         before = {p: p.read_bytes() for p in [relative, external, private, project / 'relative.txt']}
-        (root / 'response.txt').write_text('Open `relative.txt`, `gone.txt`, `private.txt`, and `' + str(external) + '`; not `missing.txt`.')
+        # Regression SPI035-R1-001: ordinary parentheses contain prose, not
+        # one combined filename. Both links must open through the real UI.
+        (root / 'response.txt').write_text('Open (relative.txt and gone.txt), `private.txt`, and `' + str(external) + '`; not `missing.txt`.')
         action('click', 'Message composer')
         text('Show the explicit fixture paths')
         action('click', 'Send')
@@ -147,6 +149,10 @@ def main():
         assert not (root / 'finish').exists()
         (root / 'finish').touch()
         observe('Pi turn settled', lambda t: 'Pi response complete.' in t)
+        click_visible('Open file: gone.txt')
+        observe('second parenthetical file opens before removal', lambda t:
+                'SPI035 vanished content -- must not render' in t and 'Resolved path: ' + str(cwd / 'gone.txt') in t)
+        close_pane()
         # Mutate only after the links were exposed; link activation must re-read.
         (cwd / 'gone.txt').unlink()
         private.chmod(0)

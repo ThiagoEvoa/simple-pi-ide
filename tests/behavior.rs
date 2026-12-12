@@ -7421,7 +7421,7 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     dirty_git_fixture(&fixture);
     install_inspecting_pi(
         &fixture,
-        "print('See `relative.txt` and `gone.txt` and `private.txt`')",
+        "print('Open (relative.txt and gone.txt), and `private.txt`')",
     );
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
@@ -7456,6 +7456,10 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     assert!(
         texts.iter().any(|t| t == "Open file: relative.txt"),
         "missing relative file link: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Open file: gone.txt"),
+        "missing second parenthetical file link: {texts:?}"
     );
     assert!(!texts.iter().any(|t| t == "Open file: not-here.txt"));
     assert!(
@@ -7515,6 +7519,15 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
             "Resolved path: {}",
             external.canonicalize().unwrap().display()
         )));
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    click_link("gone.txt", cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "disappearing content"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Resolved path: {}", cwd.join("gone.txt").display()))
+    );
     spi030_click(cx, &mut vctx, "close-file-pane");
     std::fs::remove_file(cwd.join("gone.txt")).unwrap();
     std::fs::set_permissions(
@@ -7596,13 +7609,16 @@ async fn spi035_text_formats_keyboard_and_replaced_or_unsupported_targets(cx: &m
         "unreadable",
         "prose",
         "markdown",
+        "markdown-spaces",
+        "parenthetical-prose",
+        "parenthetical-quoted",
         "dotless",
         "spaces",
     ] {
         let fixture = DisposableFixture::create();
         let name = match case {
             "dotless" => "LICENSE",
-            "spaces" => "space name.txt",
+            "spaces" | "markdown-spaces" | "parenthetical-quoted" => "space name.txt",
             _ => "probe.txt",
         };
         let path = fixture.project_dir().join(name);
@@ -7645,7 +7661,9 @@ async fn spi035_text_formats_keyboard_and_replaced_or_unsupported_targets(cx: &m
         }
         let reference = match case {
             "prose" => format!("Don't forget {name}; don't hide it."),
-            "markdown" => format!("See [source]({name})"),
+            "markdown" | "markdown-spaces" => format!("See [source]({name})"),
+            "parenthetical-prose" => format!("Open (please read {name} before continuing)."),
+            "parenthetical-quoted" => format!("Open (please read `{name}` before continuing)."),
             "dotless" => format!("Read {name}."),
             _ => format!("See `{name}`."),
         };

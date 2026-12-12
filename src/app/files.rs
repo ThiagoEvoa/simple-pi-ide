@@ -36,7 +36,8 @@ struct FilePane {
 
 /// Exact existing filenames and paths, never inferred edits or URL navigation.
 /// Quotes/backticks support spaces/punctuation without also linking fragments.
-/// Parentheses and angle brackets cover explicit Markdown destinations.
+/// Only Markdown destination parentheses group a path; ordinary parentheses
+/// leave their prose available for tokenization, including quoted paths.
 fn explicit_paths(text: &str) -> Vec<String> {
     let mut candidates = std::collections::BTreeSet::new();
     let mut add = |value: &str| {
@@ -53,6 +54,9 @@ fn explicit_paths(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some((start, open)) = rest.char_indices().find(|(index, c)| {
         "`\"'(<".contains(*c)
+            // A prose group like (read a.txt and b.txt) is not one path.
+            // Retain grouping for [label](a path.txt) Markdown destinations.
+            && (*c != '(' || rest[..*index].ends_with(']'))
             && (*index == 0
                 || rest[..*index].chars().next_back().is_some_and(|previous| {
                     previous.is_whitespace() || "[(:=<>]".contains(previous)
