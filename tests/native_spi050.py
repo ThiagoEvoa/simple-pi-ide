@@ -221,9 +221,6 @@ def main():
                composer, 'role=AXTextArea' not in composer or 'chat.composer' not in composer)
         send = kbd('describe', 'Send')
         record('Send', 'AXButton role, tab stop, keyboard activation', send, 'role=AXButton' not in send)
-        resume = kbd('describe', 'Resume Pi Session')
-        record('Resume Pi Session', 'AXButton role, tab stop, keyboard activation', resume,
-               'role=AXButton' not in resume)
         # Tab journey: the chooser opens from the composer, Escape dismisses it
         # with the slash intact, then Tab must move internal focus off the
         # composer (a second slash no longer reopens the chooser).
@@ -316,16 +313,142 @@ def main():
         try:
             subprocess.run(['/usr/bin/open', VO_APP], check=True, capture_output=True, timeout=15)
             wait_for(vo_running, 'VoiceOver running', timeout=30)
-            action('click', 'Message composer')
+            action('click', 'Message composer')  # Explicit pointer anchor, not VO success.
             vo['running_verified'] = vo_running()
             vo['focused'] = kbd('focus')
             key(48)
             vo['focused_after_tab'] = kbd('focus')
-            vo['file_link'] = kbd('describe', 'Open file: sentinel.txt')
-            vo['send'] = kbd('describe', 'Send')
-            vo['resume'] = kbd('describe', 'Resume Pi Session')
-            vo['add_project'] = kbd('describe', 'Add Project')
-            vo['row'] = kbd('describe', PROJECT)
+            # Actually attempt VO navigation/activation, rather than treating
+            # an AX inventory as interaction coverage. Start each bounded probe
+            # at the same pointer-anchored composer; navigate with VO keys only.
+            # Never activate an unidentified cursor (could hit a destructive action).
+            vo['landmarks'] = []
+            for label, outcome in [
+                    ('Message composer', 'typing reaches composer'),
+                    ('Send', 'Pi response complete.'),
+                    ('Open file: sentinel.txt', 'Read-only file pane'),
+                    ('Resume Pi Session', 'Associated Pi sessions')]:
+                draft('SPI050 VoiceOver probe' if label == 'Send' else '')
+                steps = [{'setup': 'labeled pointer click composer; Cmd-A; replace draft'}]
+                key(124, ' using {control down, option down}')  # VO-Right
+                key(125, ' using {control down, option down, shift down}')  # VO-Shift-Down
+                steps.append({'keys': 'VO-Right; VO-Shift-Down (interact)'})
+                key(3, ' using {control down, option down}')  # VO-F (find landmark)
+                text(label)
+                key(36)
+                steps.append({'keys': 'VO-F; type exact landmark label; Return', 'query': label})
+                reached = False
+                for index in range(12):
+                    try:
+                        cursor = subprocess.run(
+                            ['osascript', '-e', 'tell application "VoiceOver" to get text under cursor of vo cursor'],
+                            capture_output=True, text=True, timeout=3)
+                    except subprocess.TimeoutExpired:
+                        steps.append({'step': index, 'cursor_query_error': 'timed out after 3s',
+                                      'ax_focus': kbd('focus')})
+                        break  # Verification limit, not evidence that the control is inaccessible.
+                    steps.append({'step': index, 'vo_cursor': cursor.stdout.strip(),
+                                  'cursor_query_status': cursor.returncode,
+                                  'cursor_query_error': cursor.stderr.strip(),
+                                  'ax_focus': kbd('focus')})
+                    if cursor.returncode != 0:
+                        break
+                    if cursor.returncode == 0 and label.lower() in cursor.stdout.lower():
+                        reached = True
+                        break
+                    key(124, ' using {control down, option down}')
+                activated = False
+                if reached:
+                    key(49, ' using {control down, option down}')  # VO-Space
+                    steps.append({'keys': 'VO-Space (activate verified target)'})
+                    if label == 'Message composer':
+                        text('SPI050 VO composer marker')
+                    def activated_target():
+                        tree = action('window-tree')
+                        if label == 'Message composer':
+                            return '\nSPI050 VO composer marker\n' in tree
+                        if label == 'Send':
+                            return '\nSPI050 VoiceOver probe\n' in tree and outcome in tree
+                        return outcome in tree
+                    try:
+                        wait_for(activated_target, 'VO activates ' + label, timeout=8)
+                        activated = True
+                    except AssertionError:
+                        pass  # A spike logs an attempted failure; it must not waive it.
+                tree = action('window-tree')
+                cursor_limit = any(step.get('cursor_query_error') for step in steps)
+                entry = record('VoiceOver ' + label,
+                               'VO navigation reaches labeled control; VO-Space activates: ' + outcome,
+                               {'running_verified': vo_running(), 'steps': steps,
+                                'target_reached': reached, 'activation_observed': activated},
+                               not activated, severity='major' if not activated and not cursor_limit else None,
+                               keyboard_blocked=not activated,
+                               note='VO-Right/VO-Shift-Down, VO-F exact-label search, then up to 12 cursor probes. '
+                                    'No activation unless VO cursor identifies the target. '
+                                    'An unsuccessful probe is a logged gap, not proof that every '
+                                    'possible VoiceOver route is unavailable; cursor-query errors '
+                                    'are verification limits, not product defects.')
+                entry['gap_kind'] = ('verification limit' if cursor_limit else
+                                     'interaction gap' if not activated else None)
+                vo['landmarks'].append(entry['id'])
+                observations.append({'stage': 'VoiceOver interaction: ' + label, 'tree': tree})
+                save()
+                if not reached or 'Read-only file pane' in tree or 'Associated Pi sessions' in tree:
+                    key(53)  # Dismiss only the non-destructive overlay opened by the probe.
+                if '\nStop\n' in action('window-tree'):
+                    key(53)
+            # Separately repeat real keyboard interaction paths while VO is
+            # running. Do not equate these with successful VO-cursor navigation.
+            draft('/model')  # Labeled pointer setup, then keys only for each path.
+            key(36)
+            observe('VO enabled: keyboard model picker opens', lambda t: 'Available models for next prompt' in t)
+            key(36)
+            observe('VO enabled: keyboard model choice consumed', lambda t:
+                    'Available models for next prompt' not in t and 'Write a message…' in t)
+            record('VoiceOver enabled slash selection', 'Enter opens /model and confirms picker while VO runs',
+                   {'running_verified': vo_running(), 'picker_opened_and_consumed': True}, False)
+            (root / 'finish').unlink()
+            text('SPI050 VoiceOver keyboard turn')
+            key(48)
+            key(36)
+            observe('VO enabled: keyboard Send starts turn', lambda t: ANSWER in t and '\nStop\n' in t)
+            key(53)
+            observe('VO enabled: Escape stops turn', lambda t: 'Run stopped.' in t and '\nStop\n' not in t)
+            record('VoiceOver enabled Send and Stop', 'Tab/Enter sends; Escape stops with VO running',
+                   {'running_verified': vo_running(), 'run_started_then_stopped': True}, False)
+            (root / 'finish').touch()
+            draft('')  # Pointer anchor disclosed, then keyboard link activation.
+            for _ in range(4):
+                key(48, ' using shift down')
+            key(36)
+            observe('VO enabled: keyboard file pane opens', lambda t:
+                    'Read-only file pane' in t and 'SPI050 keep project unchanged' in t)
+            key(53)
+            text('SPI050 VO keyboard restored')
+            observe('VO enabled: Escape restores composer', lambda t:
+                    'Read-only file pane' not in t and '\nSPI050 VO keyboard restored\n' in t)
+            record('VoiceOver enabled file pane', 'Four Shift-Tabs/Enter opens file; Escape restores composer',
+                   {'running_verified': vo_running(), 'file_opened_and_composer_restored': True}, False)
+            # No click: replace the just-typed composer marker with /resume.
+            subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "a" using command down'],
+                           check=True, capture_output=True, timeout=10)
+            text('/resume')
+            key(36)
+            observe('VO enabled: keyboard resume opens', lambda t: 'Associated Pi sessions' in t)
+            key(53)
+            observe('VO enabled: resume cancel closes chooser', lambda t: 'Associated Pi sessions' not in t)
+            record('VoiceOver enabled resume', 'Keyboard /resume opens chooser; Escape cancels with VO running',
+                   {'running_verified': vo_running(), 'chooser_opened_and_canceled': True}, False)
+            text('SPI050 VO resume returned')  # No click: probe cancellation focus, do not assume it.
+            tree = action('window-tree')
+            restored = '\nSPI050 VO resume returned\n' in tree
+            record('VoiceOver enabled resume cancel focus', 'After Escape, typing reaches the chat composer',
+                   {'running_verified': vo_running(), 'typed_marker_in_composer': restored,
+                    'ax_focus': kbd('focus')}, not restored, severity='major' if not restored else None,
+                   note='Separate observed focus result; failure is logged, not fixed or treated as '
+                        'a failed chooser dismissal. Composer is explicitly pointer-anchored below.')
+            observations.append({'stage': 'VO enabled: resume cancel typing probe', 'tree': tree})
+            save()
         except BaseException as e:
             vo['landmark_error'] = repr(e)
             raise
@@ -359,8 +482,20 @@ def main():
         # Resume flow (spi045 pattern): the seeded external session is listed,
         # handed off through the CLI-writer-closed confirm, and its history
         # becomes ready without altering the source bytes.
-        action('click', 'Resume Pi Session')
-        observe('source is listed', lambda t: 'Open session ' + SEED in t)
+        # Existing /resume is the same user-facing opener, not a private
+        # helper or pointer opener. Re-anchor the composer after the independent
+        # VO probes; this setup click does not open the chooser.
+        draft('')
+        text('/resume')
+        observe('resume slash command available', lambda t: '/resume · Resume session · selected' in t)
+        key(36)
+        observe('source is listed through keyboard resume command', lambda t:
+                'Associated Pi sessions' in t and 'Open session ' + SEED in t)
+        record('Resume Pi Session', 'Keyboard /resume then Enter opens associated-session chooser',
+               'Pointer-anchored empty composer; then typed /resume, observed selected slash entry, '
+               'pressed Enter; associated-session chooser and seed row observed (no opener click)', False,
+               note='Uses the existing keyboard user-facing command. Sidebar button tab-order '
+                    'reachability is not inferred from its role and is not claimed.')
         key(48)  # Chooser root -> associated-session list.
         key(119)  # Oldest (seed) session; the newer IDE turn sorts first.
         key(36)
@@ -429,7 +564,7 @@ def main():
                              'config_and_project_unchanged': True,
                              'limits': 'Exit 0 means the verification completed, NOT accessibility passed. '
                                        'Screenshots require human visual review; spoken VoiceOver output '
-                                       'is not captured. Sidebar clicks and opening Resume/Delete dialogs '
+                                       'is not captured. Sidebar clicks and opening Delete dialog '
                                        'are labeled pointer setup, not an all-keyboard success. '
                                        'Verification spike: gaps are logged, not waived; the focus '
                                        'tracking and AXStaticText gaps belong in follow-up cards. '
