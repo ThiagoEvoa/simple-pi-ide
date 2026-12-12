@@ -4,9 +4,11 @@ Task: https://github.com/ThiagoEvoa/simple-pi-ide/issues/51
 
 **Release decision: BLOCKED, not a release approval.** This card publishes a
 verification result, not feature fixes or a waiver of failing prerequisites.
-The tested production inputs are pinned to
-`8d98145215590861bbac7cc6d53f0c51277a9120` (SPI-050 merged on main). Only release
-coverage, runner regression tests, and evidence are changed here.
+The production source inputs are pinned to
+`8d98145215590861bbac7cc6d53f0c51277a9120` (SPI-050 merged on main), but the primary
+run's native executable provenance is **unverified**; see the retained runtime
+provenance blocker below. Only release coverage, runner regression tests, and
+evidence are changed here.
 
 ## Reproduce safely
 
@@ -60,6 +62,10 @@ with explicit saved session path and effective working directory.
 The commands and stage names in the JSON are the executed steps; each linked
 fixture contains the exact click/key sequence and observable assertions. A check
 marked FAIL remains failed even if earlier assertions in that fixture succeeded.
+Primary native PASS/FAIL labels describe observed outcomes, **not verification of
+the pinned production binary**: Cargo tests ran after the build hash and before
+native fixtures launched the same mutable executable path. The partial supplements
+do not reverify all affected primary results or establish cross-run binary equality.
 
 | Scenario | Executed coverage / boundary |
 | --- | --- |
@@ -118,6 +124,17 @@ pinned production tree; no warning policy or assertions were weakened.
   resume-cancel focus and blocked VoiceOver-cursor probes. Those findings were
   **not revalidated or fixed here**. Passing ordinary keyboard/native checks is
   not an accessibility or VoiceOver pass.
+- **SPI051-RUNTIME-PROVENANCE** — `primary-results.json` explicitly retains
+  “App binary changed during the run or build was omitted; runtime provenance
+  unverified.” The build passed, but subsequent Cargo tests precede all primary
+  native fixtures and can replace their shared executable path. Matching recorded
+  build-time hashes across runs do **not** establish matching executed binaries.
+  All primary native results therefore retain their observed outcomes only;
+  none establishes pinned production-binary native verification. The partial
+  supplement and corrected command replay do not clear this primary blocker.
+  Before claiming that verification, rebuild/freeze and verify the production
+  executable after Cargo tests and retain a correctly pinned replay of the
+  affected scenarios. No such replay was performed for this evidence correction.
 
 The first primary runner started before the extra release cases were added.
 Its original JSON deliberately retains the then-missing `/new` and `/tree`
@@ -139,8 +156,11 @@ The original failed attempt, exact fixture source/hash and AX observation are
 retained in `supplement-evidence.tar.gz`. Only that literal was corrected; no
 production behavior or acceptance criterion changed.
 
-The corrected sequential run rebuilt the **same pinned binary** and passed the
-entire native command/lifecycle fixture (**36 observed stages**): graphical
+The corrected sequential run rebuilt the pinned source inputs and recorded the
+same **build-time** app hash, then passed the entire native command/lifecycle
+fixture (**36 observed stages**). This partial replay does not establish binary
+equality with the primary native run or clear its runtime provenance blocker.
+Observed command coverage: graphical
 `/new`, `/resume`, `/session`, `/tree` navigation and cancellation; creation and
 inspection of actual branching history; concurrent actual-Pi A/B runs; editable
 inactive A draft with Enter blocked; Stop A preserving output/draft while B
@@ -150,9 +170,11 @@ the run is partial and the inherited release blockers remain.
 
 Across the three preserved runs: **44 command executions: 41 PASS / 3 FAIL**
 (includes duplicate build/provenance checks). One failure is the corrected new
-fixture typo; the two original failing command checks and inherited SPI-050
-findings remain open. No required scenario is declared passed merely because a
-related scripted check passed.
+fixture typo; the two original failing command checks, inherited SPI-050
+findings, and primary runtime provenance blocker remain open. These command
+counts are observed outcomes, not counts of verified production-binary results.
+No required scenario is declared passed merely because a related scripted check
+passed.
 
 Artifacts: [summary](evidence/spi051/summary.json),
 [primary results](evidence/spi051/primary-results.json),
@@ -164,11 +186,17 @@ The exact supplementary commands use the same runner/Pi/revision above with
 by a fresh empty evidence destination and `--only build native-commands` for the
 corrected replay. The final runner includes all these cases in its default plan.
 
-App SHA-256: `9f830b7b49f662da625c5143182c484ef8ed8254447707a18415beab25789d10`.
+Recorded **build-time** app SHA-256 in all three runs:
+`9f830b7b49f662da625c5143182c484ef8ed8254447707a18415beab25789d10`.
+This is not a verified primary native runtime hash; executed-binary equality
+across runs is unknown (`same_app_binary_across_runs: null` in the summary).
 Pi CLI SHA-256: `e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774`.
 
-**Next action:** review the evidence PR; reconcile and rerun the failing legacy
-persistence assertions, capture the SPI-021 directory delta, and resolve or obtain
+**Next action:** review the corrected evidence PR; rebuild/freeze and verify the
+production executable after Cargo tests, then retain a correctly pinned replay
+of affected native scenarios before claiming production-binary verification.
+Reconcile and rerun the failing legacy persistence assertions, capture the
+SPI-021 directory delta, and resolve or obtain
 an explicit product release decision for the existing accessibility gaps. This
 verification card does not fix those behaviors, merge itself, close the issue,
 mark the card Done, or authorize release.

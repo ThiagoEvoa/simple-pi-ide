@@ -27,13 +27,14 @@
       }
     ]
   },
-  "reconciliation": "Primary runner began before the added release cases; supplementary run is sequential and partial. Both originals retained. Duplicate build pins the same app inputs and binary.",
+  "reconciliation": "Primary runner began before the added release cases; supplementary run is sequential and partial. All original run artifacts retained. Recorded build-time hashes match, but primary runtime provenance failed after Cargo tests ran before native fixtures; identical executed binaries across runs are not established.",
   "resolved_fixture_failure": "Supplement native-commands expected a period in the shared-folder warning; real UI correctly includes colon + path. Only that literal was corrected and the entire native command/lifecycle fixture rerun. Original failure retained.",
   "initial_missing_command_blocker_resolved": true,
   "remaining_blockers": [
     "SPI051-REAL-PI-HISTORY: four actual-Pi GPUI cases fail the no-saved-sessions assertion",
     "SPI051-NATIVE-TOOL-PERSISTENCE: native021 recursive config/persistence invariant fails; exact delta unretained",
-    "SPI051-INHERITED-A11Y: SPI050 documented failures/verification gaps remain unverified and unresolved"
+    "SPI051-INHERITED-A11Y: SPI050 documented failures/verification gaps remain unverified and unresolved",
+    "SPI051-RUNTIME-PROVENANCE: primary-results.json retains: App binary changed during the run or build was omitted; runtime provenance unverified. Primary native results are observations of an unverified runtime executable, not verified production-binary results; partial supplementary replays do not clear this blocker."
   ],
   "scenario_results": [
     {
@@ -153,10 +154,13 @@
     "Local configured loopback providers only: no personal credentials, remote-provider/model-quality or network-auth claim.",
     "CLI handoff is close-one-before-opening, never concurrent external writers.",
     "Scripted Pi cancellation failures are labeled separately from real Pi cancellation.",
-    "Native fixtures operate the production app with physical clicks/keys and observe AX/files/CLI results."
+    "Native fixtures use physical clicks/keys and observe AX/files/CLI results; primary native PASS/FAIL labels retain observed outcomes only, not verified execution of the pinned production binary.",
+    "The primary plan runs Cargo tests between the build hash and native fixtures launched from the same mutable executable path. The recorded build hash does not pin the primary native runtime; partial supplementary replays do not reverify those affected results."
   ],
   "provenance": {
-    "same_app_binary_across_runs": true,
+    "same_app_binary_across_runs": null,
+    "runtime_provenance": "UNVERIFIED for primary native results; cross-run executed-binary equality is unknown",
+    "app_sha256_scope": "Recorded build-time hash in all three runs only; not a verified primary native runtime hash",
     "app_sha256": "9f830b7b49f662da625c5143182c484ef8ed8254447707a18415beab25789d10",
     "pi_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774"
   }
