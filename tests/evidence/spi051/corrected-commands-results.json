@@ -1,0 +1,129 @@
+{
+  "schema": 1,
+  "app_revision": "8d98145215590861bbac7cc6d53f0c51277a9120",
+  "started_utc": "2026-12-12T16:48:30.687566+00:00",
+  "environment": {
+    "platform": "macOS-27.2.1-arm64-arm-64bit-Mach-O",
+    "machine": "arm64",
+    "python": "3.14.11",
+    "pi_path": "/private/tmp/spi045-scratch/pi-1.9/package/dist/bundle/cli.js",
+    "pi_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774",
+    "runner_sha256": "304670f970ac752f7b773712dd4bd400e222749da0b8f205467988ace89486dc",
+    "command_fixture_sha256": "9215424052ee4b156797e9badd66256f477fec11ddf80425d1aa62fd3f34e7e9",
+    "pi_version": "1.9.0",
+    "macos": {
+      "exit_code": 0,
+      "output": "ProductName:\t\tmacOS\nProductVersion:\t\t27.2.1\nBuildVersion:\t\t26B131"
+    },
+    "rust": {
+      "exit_code": 0,
+      "output": "rustc 1.100.1 (20ddd0171 2026-11-25)\nbinary: rustc\ncommit-hash: 20ddd01716a87c0fcf06ae4752d85a4abc15bcdf\ncommit-date: 2026-11-25\nhost: aarch64-apple-darwin\nrelease: 1.100.1\nLLVM version: 23.1.5"
+    },
+    "cargo": {
+      "exit_code": 0,
+      "output": "cargo 1.100.1 (3acc79c0c 2026-11-05)"
+    },
+    "node": {
+      "exit_code": 0,
+      "output": "v26.15.0"
+    },
+    "app_sha256": "9f830b7b49f662da625c5143182c484ef8ed8254447707a18415beab25789d10"
+  },
+  "selected_checks": [
+    "build",
+    "native-commands"
+  ],
+  "checks": [
+    {
+      "id": "build",
+      "command": [
+        "cargo",
+        "build",
+        "--locked",
+        "--bins"
+      ],
+      "boundary": "build",
+      "status": "PASS",
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_seconds": 0.24,
+      "log": "build.log",
+      "log_sha256": "d7dae192715495fa89ccbe279af3efb9792c1dae1768228e369035e68a1df673",
+      "tail": [
+        "    Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.19s"
+      ]
+    },
+    {
+      "id": "native-commands",
+      "command": [
+        "/opt/homebrew/opt/python@3.14/bin/python3.14",
+        "-B",
+        "/Users/thiagoevoa/Projects/simple-pi-ide/tests/native_release_spi051_commands.py",
+        "--actual-pi",
+        "/private/tmp/spi045-scratch/pi-1.9/package/dist/bundle/cli.js",
+        "--evidence-dir",
+        "/private/tmp/spi051-commands-corrected/native-commands"
+      ],
+      "boundary": "native macOS UI, real Pi + loopback; /new /resume /session /tree",
+      "status": "PASS",
+      "exit_code": 0,
+      "timed_out": false,
+      "elapsed_seconds": 27.48,
+      "log": "native-commands.log",
+      "log_sha256": "ad943fcbae57047e2b1ade1476603b027c00df65ad1ce96738e93f74f9a18d68",
+      "tail": [
+        "PASS SPI051 native actual-Pi commands, concurrent stop/quit, inactive draft, child cleanup"
+      ],
+      "observed_stages": [
+        "native window",
+        "unsent real Pi defaults",
+        "/resume offered",
+        "slash resume lists CLI source",
+        "resume cancellation leaves unsent chat",
+        "/resume offered",
+        "resume reopens CLI source",
+        "source handoff",
+        "populated source ready",
+        "/session offered",
+        "session reports actual CLI identity",
+        "/tree offered",
+        "actual Pi history tree",
+        "tree cancel returns conversation",
+        "/tree offered",
+        "tree cancel preserves actual position",
+        "real Pi confirms tree move",
+        "new turn follows navigated actual Pi branch",
+        "/tree offered",
+        "actual Pi exposes original and new branches",
+        "branch tree cancellation restores conversation",
+        "/new offered",
+        "slash new creates an unsent same-project chat",
+        "actual Pi A streaming",
+        "running draft Enter never sends",
+        "B unsent real Pi defaults",
+        "actual Pi shared-folder warning",
+        "actual Pi A and B concurrent",
+        "inactive A draft survived B",
+        "real Pi A stop retains output and draft while B runs",
+        "/quit offered",
+        "actual Pi quit guard from idle A",
+        "Stay Open preserves running B",
+        "/quit offered",
+        "second actual Pi quit guard",
+        "PASS"
+      ]
+    }
+  ],
+  "release_status": "BLOCKED",
+  "blockers": [
+    "SPI050 known accessibility failures remain unresolved; see tests/native_spi050.md. Not rerun or waived here.",
+    "Partial run selected; omitted checks are unverified."
+  ],
+  "limits": [
+    "Local configured loopback providers only: no personal credentials, remote-provider/model-quality or network-auth claim.",
+    "CLI handoff is close-one-before-opening, never concurrent external writers.",
+    "Scripted Pi cancellation failures are labeled separately from real Pi cancellation.",
+    "Native fixtures operate the production app with physical clicks/keys and observe AX/files/CLI results."
+  ],
+  "finished_utc": "2026-12-12T16:48:58.837078+00:00"
+}
