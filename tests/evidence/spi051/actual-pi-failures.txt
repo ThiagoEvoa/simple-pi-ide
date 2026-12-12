@@ -1,0 +1,4 @@
+spi015_actual_pi_reads_fixture_only_in_selected_directory: assertion failed: !fixture.root().join("pi-agent/sessions").exists()
+spi016_actual_pi_reads_and_changes_only_its_chat_worktree: assertion failed: !fixture.root().join("pi-agent/sessions").exists()
+spi017_actual_pi_uses_nested_cwd_and_dirty_only_folder_never_launches: assertion failed: !fixture.root().join("pi-agent/sessions").exists()
+spi018_actual_pi_shared_cases_and_worktree_failure_never_launches: assertion failed: !fixture.root().join("pi-agent/sessions").exists()

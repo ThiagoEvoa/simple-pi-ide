@@ -1,0 +1,163 @@
+{
+  "release_status": "BLOCKED",
+  "task": "https://github.com/ThiagoEvoa/simple-pi-ide/issues/51",
+  "app_revision": "8d98145215590861bbac7cc6d53f0c51277a9120",
+  "model": {
+    "id": "gpt-6.1-sol",
+    "provider": "openai-codex"
+  },
+  "commands": {
+    "executed": 44,
+    "passed": 41,
+    "failed": [
+      {
+        "run": "primary",
+        "id": "real-pi-behavior",
+        "exit_code": 101
+      },
+      {
+        "run": "primary",
+        "id": "native-021",
+        "exit_code": 1
+      },
+      {
+        "run": "supplement",
+        "id": "native-commands",
+        "exit_code": 1
+      }
+    ]
+  },
+  "reconciliation": "Primary runner began before the added release cases; supplementary run is sequential and partial. Both originals retained. Duplicate build pins the same app inputs and binary.",
+  "resolved_fixture_failure": "Supplement native-commands expected a period in the shared-folder warning; real UI correctly includes colon + path. Only that literal was corrected and the entire native command/lifecycle fixture rerun. Original failure retained.",
+  "initial_missing_command_blocker_resolved": true,
+  "remaining_blockers": [
+    "SPI051-REAL-PI-HISTORY: four actual-Pi GPUI cases fail the no-saved-sessions assertion",
+    "SPI051-NATIVE-TOOL-PERSISTENCE: native021 recursive config/persistence invariant fails; exact delta unretained",
+    "SPI051-INHERITED-A11Y: SPI050 documented failures/verification gaps remain unverified and unresolved"
+  ],
+  "scenario_results": [
+    {
+      "scenario": "isolated concurrency, dirty source/index, real tool writes",
+      "status": "PASS",
+      "checks": [
+        "native-016",
+        "native-019"
+      ]
+    },
+    {
+      "scenario": "tool output/error and complete CLI parity fixture",
+      "status": "FAIL",
+      "checks": [
+        "native-021"
+      ]
+    },
+    {
+      "scenario": "subfolder and Git fallback Send paths",
+      "status": "FAIL",
+      "checks": [
+        "real-pi-behavior"
+      ],
+      "note": "Older session-persistence invariants fail after scenario actions; not waived"
+    },
+    {
+      "scenario": "concurrent streaming, settings isolation, inactive drafts",
+      "status": "PASS",
+      "checks": [
+        "native-022",
+        "native-023",
+        "native-027",
+        "native-028",
+        "native-040"
+      ]
+    },
+    {
+      "scenario": "shared/isolated CLI round trip; restored settings/cwd",
+      "status": "PASS",
+      "checks": [
+        "native-031",
+        "native-031-shared"
+      ]
+    },
+    {
+      "scenario": "remove/readd isolated session discoverability",
+      "status": "PASS",
+      "checks": [
+        "native-030"
+      ]
+    },
+    {
+      "scenario": "rename persists in interactive CLI",
+      "status": "PASS",
+      "checks": [
+        "native-033"
+      ]
+    },
+    {
+      "scenario": "cancel/fail/succeed actual macOS Trash; IDE and CLI absence, files retained",
+      "status": "PASS",
+      "checks": [
+        "native-034"
+      ]
+    },
+    {
+      "scenario": "links and missing/unreadable errors; live HEAD-to-disk/net diffs; untracked and fallback cases",
+      "status": "PASS",
+      "checks": [
+        "native-035",
+        "native-036",
+        "native-037",
+        "native-038-case-git",
+        "native-038-case-non-git",
+        "native-038-case-no-git",
+        "native-038-case-unborn",
+        "native-039",
+        "native-039-case-non-git"
+      ]
+    },
+    {
+      "scenario": "actual Pi stop/quit, Stay Open, inactive retained draft; graphical new/resume/session/tree branch confirm/cancel",
+      "status": "PASS",
+      "checks": [
+        "native-commands"
+      ]
+    },
+    {
+      "scenario": "graphical model/thinking/name/session/fork/clone/compact/copy",
+      "status": "PASS",
+      "checks": [
+        "native-041",
+        "native-045",
+        "native-046",
+        "native-047",
+        "native-048"
+      ]
+    },
+    {
+      "scenario": "cancellation failure/retry and quit failure",
+      "status": "PASS (scripted Pi only)",
+      "checks": [
+        "native-024",
+        "native-024-scenario-rejected",
+        "native-025-entry-terminate",
+        "native-049"
+      ]
+    },
+    {
+      "scenario": "VoiceOver/accessibility",
+      "status": "BLOCKED / NOT RERUN",
+      "checks": [],
+      "reference": "../../native_spi050.md"
+    }
+  ],
+  "limitations": [
+    "Local configured loopback providers only: no personal credentials, remote-provider/model-quality or network-auth claim.",
+    "CLI handoff is close-one-before-opening, never concurrent external writers.",
+    "Scripted Pi cancellation failures are labeled separately from real Pi cancellation.",
+    "Native fixtures operate the production app with physical clicks/keys and observe AX/files/CLI results."
+  ],
+  "provenance": {
+    "same_app_binary_across_runs": true,
+    "app_sha256": "9f830b7b49f662da625c5143182c484ef8ed8254447707a18415beab25789d10",
+    "pi_sha256": "e79626f2dd6f94aa45d30f3fa63cd84319a6eefcd150b353cfaf274366926774"
+  }
+}

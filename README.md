@@ -1278,3 +1278,11 @@ survived, and worktrees were preserved. The unchanged SPI-015 base `08eacac`
 reproduced the same exception in a disposable exported checkout (two normal
 close passes followed by one abort). The native script deliberately still
 fails on a nonzero exit; this card does not fix that AppKit/GPUI limitation.
+
+## Release behavior gate (SPI-051)
+
+[The pinned real-Pi release report](tests/native_release_spi051.md) records the
+macOS/Pi environment, scenario results, reproduction steps and published evidence.
+The report is **not a release approval**: failing checks and inherited accessibility
+blockers remain explicit. Run `python3 -B tests/native_release_spi051.py --help`
+for the sequential disposable-fixture runner; it never installs Pi or waives gaps.
