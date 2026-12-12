@@ -1,6 +1,6 @@
 //! Project-scoped discovery and explicit external-writer handoff (SPI-030/031).
 use super::*;
-use crate::pi::{CATALOG_FAILURE, SavedSession};
+use crate::pi::{CATALOG_FAILURE, ResumeOutcome, SavedSession};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct ResumeChooser {
@@ -165,7 +165,19 @@ impl RootView {
                     return;
                 };
                 let project = chooser.project.clone();
-                if this.existing_resume(&resumed.saved, window, cx) {
+                // SPI-032: a missing saved working folder still opens as a
+                // read-only, inspectable history; a present folder keeps the
+                // live session. Neither recreates the folder nor falls back
+                // to the project root.
+                let (saved, history, session) = match resumed {
+                    ResumeOutcome::Session(resumed) => {
+                        (resumed.saved, resumed.history, Some(resumed.session))
+                    }
+                    ResumeOutcome::HistoryOnly(history_only) => {
+                        (history_only.saved, history_only.history, None)
+                    }
+                };
+                if this.existing_resume(&saved, window, cx) {
                     return;
                 }
                 // No New Chat path: never allocate a fresh worktree or preview.
@@ -173,23 +185,35 @@ impl RootView {
                 this.next_chat_id += 1;
                 let mut chat = Chat::empty(id, cx);
                 chat.preview_pending = false;
-                chat.history_key = resumed.session.history_key.clone();
-                chat.next_model = resumed.session.selections().model.clone();
-                chat.next_thinking = resumed.session.selections().thinking.clone();
-                chat.record_selections(resumed.session.selections().clone());
-                chat.messages = resumed
-                    .history
+                chat.history_key = Some((saved.id.clone(), saved.path.clone()));
+                chat.next_model = session
+                    .as_ref()
+                    .and_then(|session| session.selections().model.clone())
+                    .or_else(|| saved.saved_model.clone())
+                    .or_else(|| saved.explicit_model.clone());
+                chat.next_thinking = session
+                    .as_ref()
+                    .and_then(|session| session.selections().thinking.clone())
+                    .or_else(|| saved.saved_thinking.clone());
+                if let Some(session) = &session {
+                    chat.record_selections(session.selections().clone());
+                }
+                chat.messages = history
                     .into_iter()
                     .map(|(role, entry)| ChatMessage { role, entry })
                     .collect();
+                let missing = session.is_none();
                 chat.working_context = Some(Ok(WorkingContext {
-                    isolated: resumed.saved.cwd != project,
-                    path: resumed.saved.cwd,
-                    shared_reason: Some(
-                        "Resumed in the original working folder. No new worktree was created.",
-                    ),
+                    isolated: saved.cwd != project,
+                    path: saved.cwd,
+                    missing,
+                    shared_reason: Some(if missing {
+                        "The saved working folder is missing. Its surviving history stays read-only; sending is disabled. The IDE never recreates the folder or falls back to the project root."
+                    } else {
+                        "Resumed in the original working folder. No new worktree was created."
+                    }),
                 }));
-                chat.session = Some(resumed.session);
+                chat.session = session;
                 this.chats.entry(project.clone()).or_default().push(chat);
                 this.resume_chooser = None;
                 this.select_chat(&project, id, cx);
@@ -288,10 +312,16 @@ impl RootView {
                 .children(match &chooser.rows {
                     _ if chooser.selected.is_some() => {
                         let row = chooser.selected.as_ref().unwrap();
+                        let missing = !row.cwd.is_dir();
                         vec![div().flex().flex_col().gap_3()
                             .child(text!(row.title.clone()))
                             .child(text!(format!("History: {}", row.path.display())))
-                            .child(text!(format!("Working folder: {}", row.cwd.display())))
+                            .child(text!(format!(
+                                "Working folder: {}{}",
+                                row.cwd.display(),
+                                if missing { " (missing)" } else { "" }
+                            )))
+                            .when(missing, |v| v.child(text!("The saved working folder no longer exists. Opening imports its surviving history as read-only: the saved path stays shown, and sending stays disabled. The IDE never recreates the folder or falls back to the project root.")))
                             .child(text!("Close this session in Pi CLI (Ctrl-D or /quit) and wait for it to exit. Also close it in any other IDE instance. Then confirm below. The IDE cannot detect or stop an external writer."))
                             .when(chooser.opening, |v| v.child(text!("Opening Pi session…")))
                             .when(self.resume_pending && !chooser.opening, |v| v.child(text!("A prior handoff is still finishing. Wait for it to close, then retry. No second writer will be opened.")))
