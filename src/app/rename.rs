@@ -34,7 +34,7 @@ impl RootView {
                 }))).into_any_element()
     }
 
-    fn show_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn show_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((project, id)) = self.selected_chat.clone() else {
             return;
         };

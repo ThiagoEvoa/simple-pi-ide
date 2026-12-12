@@ -9392,3 +9392,239 @@ async fn spi042_resume_cancel_reopen_select_and_duplicate_preserve_context_witho
     assert!(!fixture.root().join("inbox.json").exists());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+// SPI-043: /name opens the rename UI and /session opens a read-only view
+// mapped to the verified statistics result. Dismissing changes nothing.
+#[gpui::test]
+async fn spi043_slash_name_and_session_map_verified_stats_and_dismiss_without_history_change(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi043_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    settle_for_a11y(cx, &mut vctx);
+    // /name consumes the command draft and opens the rename UI itself.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/name");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "Rename Pi session"), "{texts:?}");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("SPI043 slash renamed");
+    spi030_click(cx, &mut vctx, "confirm-rename");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "SPI043 slash renamed"),
+        "{texts:?}"
+    );
+    // The dialog closed and the consumed command draft left the composer empty.
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    // The rename persists in the saved history, not just the sidebar.
+    let confirmed = std::fs::read(&history).unwrap();
+    assert!(String::from_utf8_lossy(&confirmed).contains("SPI043 slash renamed"));
+    // /session opens the read-only view mapped to the verified result.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/session");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    for expected in [
+        "Session name: SPI043 slash renamed",
+        "Session ID: 00000000-0000-4000-8000-000000000031",
+        "Messages — Total: 3 · User: 1 · Assistant: 1",
+        "Tools: 1 calls, 1 results",
+        "Tokens — Input: 0 · Output: 0 · Cache read: 0 · Cache write: 0 · Total: 0",
+        "Cost: $0.000",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    assert!(
+        texts.iter().any(|t| t.starts_with("Session file: ")
+            && t.contains("00000000-0000-4000-8000-000000000031.jsonl")),
+        "{texts:?}"
+    );
+    // Dismissing the read-only view changes neither history nor draft.
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        !texts.iter().any(|t| t == "Session information"),
+        "{texts:?}"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert_eq!(std::fs::read(&history).unwrap(), confirmed);
+    assert!(!fixture.root().join("inbox.json").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// SPI-043: without an open Pi session, both slash actions stay honest notices
+// and never open a control or touch the surviving history.
+#[gpui::test]
+async fn spi043_slash_session_actions_without_open_session_are_honest_notices(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_spi030_sdk(&fixture);
+    let executable = fixture.root().join("bin/pi");
+    std::fs::write(&executable, include_str!("support/spi043_rpc.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let worktree = fixture.root().join("idle-worktree");
+    fixture_git(
+        &fixture,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let worktree = worktree.canonicalize().unwrap();
+    let id = "00000000-0000-4000-8000-000000000043";
+    let history = spi030_cli_history(&fixture, &worktree, id, "SPI043 missing folder");
+    let entries = [
+        serde_json::json!({"type":"session", "id":id, "cwd":worktree, "name":"SPI043 missing folder"}),
+        serde_json::json!({"type":"message", "message":{"role":"user", "content":"SPI043 saved question"}}),
+        serde_json::json!({"type":"message", "message":{"role":"assistant", "provider":"fixture", "model":"reasoner", "content":[
+            {"type":"text", "text":"SPI043 saved answer"}
+        ]}}),
+    ];
+    std::fs::write(
+        &history,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let records = fixture.root().join("state/session-associations");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join(format!("{id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "session_id":id, "session_file":history,
+            "project_path":project, "effective_cwd":worktree
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task =
+        cx.update(|cx| app::open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let window = task.await.expect("production window opens");
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "SPI043 missing folder"),
+        "{texts:?}"
+    );
+    // Delete the idle worktree outside the IDE before opening the history.
+    std::fs::remove_dir_all(&worktree).unwrap();
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    settle_for_a11y(cx, &mut vctx);
+    let original = std::fs::read(&history).unwrap();
+    // A missing-folder history has no open Pi session: both slash actions
+    // explain themselves instead of opening a control.
+    for command in ["/name", "/session"] {
+        spi030_click(cx, &mut vctx, "chat-composer");
+        vctx.simulate_keystrokes("cmd-a");
+        vctx.simulate_input(command);
+        settle_for_a11y(cx, &mut vctx);
+        vctx.simulate_keystrokes("enter");
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|t| *t == format!(
+                "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
+            )),
+            "{texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "Rename Pi session" || t == "Session information"),
+            "{texts:?}"
+        );
+        // The unavailable explanation follows the existing unwired-command
+        // pattern: the command draft stays visible and can never be sent.
+        assert_composer_text_and_caret(cx, &mut vctx, &window, command, command.len());
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+    }
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// SPI-043: a failed read-only statistics answer stays honest, and the idle
+// conversation survives it: a later /session still maps the verified result.
+#[gpui::test]
+async fn spi043_failed_stats_read_is_honest_and_leaves_the_conversation_usable(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi043_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    settle_for_a11y(cx, &mut vctx);
+    let original = std::fs::read(&history).unwrap();
+    std::fs::write(fixture.root().join("stats-fail"), "").unwrap();
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/session");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "Pi could not answer the read-only session-statistics request. Nothing about the session was changed; close and retry, or inspect the session in Pi."),
+        "{texts:?}"
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    std::fs::remove_file(fixture.root().join("stats-fail")).unwrap();
+    // The failed read returned its idle conversation: a retry maps the
+    // verified result again.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/session");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Messages — Total: 3 · User: 1 · Assistant: 1"),
+        "{texts:?}"
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}

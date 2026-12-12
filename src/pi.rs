@@ -335,6 +335,32 @@ pub(crate) enum RenameFailure {
     Unconfirmed,
 }
 
+/// SPI-043: the verified `/session` command result (RPC `get_session_stats`).
+/// Read-only session statistics; the graphical view maps these fields and
+/// never changes the session through them.
+pub(crate) struct SessionInfo {
+    pub session_file: Option<String>,
+    pub session_id: String,
+    pub user_messages: u64,
+    pub assistant_messages: u64,
+    pub tool_calls: u64,
+    pub tool_results: u64,
+    pub total_messages: u64,
+    pub token_input: u64,
+    pub token_output: u64,
+    pub token_cache_read: u64,
+    pub token_cache_write: u64,
+    pub token_total: u64,
+    pub cost: f64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum SessionInfoFailure {
+    // Pi did not answer the read-only statistics request, or its answer was
+    // not a usable session-statistics result. Nothing about the session changed.
+    Unavailable,
+}
+
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_TURN: usize = 8 * 1024 * 1024;
 
@@ -399,6 +425,82 @@ impl PiSession {
                 Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
                 Some(false) if command == "set_session_name" => Err(RenameFailure::Rejected),
                 _ => Err(RenameFailure::Unconfirmed),
+            };
+        }
+    }
+
+    /// SPI-043: read the verified `/session` result. This RPC is read-only;
+    /// a failed or malformed answer never changes the session or its history.
+    pub(crate) fn session_info(&mut self) -> Result<SessionInfo, SessionInfoFailure> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let data = self.info_command("get_session_stats", json!({}), deadline)?;
+        let count = |key: &str| {
+            data.get(key)
+                .and_then(Value::as_u64)
+                .ok_or(SessionInfoFailure::Unavailable)
+        };
+        let tokens = data.get("tokens").ok_or(SessionInfoFailure::Unavailable)?;
+        let token = |key: &str| {
+            tokens
+                .get(key)
+                .and_then(Value::as_u64)
+                .ok_or(SessionInfoFailure::Unavailable)
+        };
+        Ok(SessionInfo {
+            // Pi reports `undefined` for an unsaved session; the view shows the
+            // same honest "In-memory" mapping as the CLI instead of guessing.
+            session_file: data
+                .get("sessionFile")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
+            session_id: data
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .ok_or(SessionInfoFailure::Unavailable)?
+                .to_owned(),
+            user_messages: count("userMessages")?,
+            assistant_messages: count("assistantMessages")?,
+            tool_calls: count("toolCalls")?,
+            tool_results: count("toolResults")?,
+            total_messages: count("totalMessages")?,
+            token_input: token("input")?,
+            token_output: token("output")?,
+            token_cache_read: token("cacheRead")?,
+            token_cache_write: token("cacheWrite")?,
+            token_total: token("total")?,
+            cost: data
+                .get("cost")
+                .and_then(Value::as_f64)
+                .ok_or(SessionInfoFailure::Unavailable)?,
+        })
+    }
+
+    fn info_command(
+        &mut self,
+        command: &str,
+        mut payload: Value,
+        deadline: Instant,
+    ) -> Result<Value, SessionInfoFailure> {
+        let id = format!("ide-info-{}", self.next_request);
+        self.next_request += 1;
+        payload["id"] = json!(id);
+        payload["type"] = json!(command);
+        self.write(payload, deadline)
+            .map_err(|_| SessionInfoFailure::Unavailable)?;
+        loop {
+            let response = self
+                .read(deadline)
+                .map_err(|_| SessionInfoFailure::Unavailable)?;
+            if response.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if response["type"] != "response" || response["command"] != command {
+                return Err(SessionInfoFailure::Unavailable);
+            }
+            return match response.get("success").and_then(Value::as_bool) {
+                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
+                _ => Err(SessionInfoFailure::Unavailable),
             };
         }
     }

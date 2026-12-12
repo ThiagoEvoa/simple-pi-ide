@@ -1,5 +1,6 @@
 //! Composer-only built-in selector. Never forwards command text to Pi.
-//! Reuses the existing New Chat, Resume and next-prompt settings controls.
+//! Reuses the existing New Chat, Resume, rename, session-information and
+//! next-prompt settings controls.
 use super::*;
 
 const COMMANDS: [(&str, &str); 12] = [
@@ -7,8 +8,8 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/thinking", "Thinking picker"),
     ("/new", "New Chat"),
     ("/resume", "Resume session"),
-    ("/name", "Rename — not wired yet"),
-    ("/session", "Session information — not wired yet"),
+    ("/name", "Rename session"),
+    ("/session", "Session information"),
     ("/tree", "History tree — not wired yet"),
     ("/fork", "Fork session — not wired yet"),
     ("/clone", "Clone session — not wired yet"),
@@ -167,6 +168,41 @@ impl RootView {
             chat.message.clear();
             chat.slash = Chooser::default();
             self.show_resume(cx);
+            return;
+        }
+        if command == "/name" || command == "/session" {
+            let available = command == "/session" || (!chat.messages.is_empty());
+            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            if session_ready && available {
+                // Same draft consumption as /resume: the graphical session
+                // control owns the flow, and activating never sends the
+                // command text.
+                chat.message.clear();
+                chat.slash = Chooser::default();
+                if command == "/name" {
+                    // Exactly the sidebar Rename chat operation, with its own
+                    // availability rules; nothing is renamed before confirmation.
+                    self.show_rename(window, cx);
+                } else {
+                    // Exactly the read-only statistics view; it never changes
+                    // the session or its history.
+                    self.show_session_info(cx);
+                }
+            } else {
+                // The unavailable explanation follows the existing unwired-command
+                // pattern: the command draft and chooser stay visible with the
+                // notice, and a command draft can never be sent.
+                chat.slash.notice = Some(match (session_ready, available) {
+                    (false, _) => format!(
+                        "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
+                    ),
+                    (true, false) => format!(
+                        "{command} is unavailable: rename needs at least one settled message in the open session. Nothing was sent."
+                    ),
+                    _ => unreachable!("guarded above"),
+                });
+                cx.notify();
+            }
             return;
         }
         if command != "/new" {

@@ -106,6 +106,7 @@ mod files;
 mod quit;
 mod rename;
 mod resume;
+mod session_info;
 mod slash;
 mod trash;
 use quit::{Quit, QuitDialog};
@@ -333,6 +334,7 @@ pub struct RootView {
     resume_chooser: Option<resume::ResumeChooser>,
     resume_pending: bool,
     rename_dialog: Option<rename::RenameDialog>,
+    session_info_dialog: Option<session_info::SessionInfoDialog>,
     delete_dialog: Option<trash::DeleteDialog>,
     quit_generation: u64,
     quit_focus: FocusHandle,
@@ -358,6 +360,9 @@ struct Chat {
     deleting: bool,
     delete_failed: bool,
     rename_unconfirmed: bool,
+    // SPI-043: a read-only statistics read owns the idle conversation until
+    // its background answer returns it.
+    session_info_pending: bool,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -461,6 +466,7 @@ impl Chat {
             deleting: false,
             delete_failed: false,
             rename_unconfirmed: false,
+            session_info_pending: false,
             pi_selections: None,
             pi_selection_error: None,
             next_model: None,
@@ -498,7 +504,11 @@ impl Chat {
     }
 
     fn is_busy(&self) -> bool {
-        self.deleting || self.renaming || self.checking_pi || self.run_state.is_active()
+        self.deleting
+            || self.renaming
+            || self.session_info_pending
+            || self.checking_pi
+            || self.run_state.is_active()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
@@ -1115,6 +1125,7 @@ impl RootView {
             resume_chooser: None,
             resume_pending: false,
             rename_dialog: None,
+            session_info_dialog: None,
             delete_dialog: None,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
@@ -2708,6 +2719,9 @@ impl Render for RootView {
         }
         if self.rename_dialog.is_some() {
             return self.render_rename(window, cx);
+        }
+        if self.session_info_dialog.is_some() {
+            return self.render_session_info(window, cx);
         }
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
