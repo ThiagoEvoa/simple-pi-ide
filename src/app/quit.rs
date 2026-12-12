@@ -38,7 +38,10 @@ impl RootView {
         self.quit_dialog = None;
         // A retained Resume chooser restores its own focus when rendered.
         // Never focus a composer that is absent behind that modal.
-        if self.resume_chooser.is_none() && self.rename_dialog.is_none() {
+        if self.resume_chooser.is_none()
+            && self.rename_dialog.is_none()
+            && self.delete_dialog.is_none()
+        {
             self.composer_focus.focus(window, cx);
         }
         cx.notify();
@@ -67,13 +70,13 @@ impl RootView {
                     .map(|chat| (path.clone(), chat.id))
             })
             .collect();
-        let rename_targets: Vec<_> = targets
+        let operation_targets: Vec<_> = targets
             .iter()
             .filter(|(path, id)| {
                 self.chats
                     .get(path)
                     .and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    .is_some_and(|chat| chat.renaming)
+                    .is_some_and(|chat| chat.renaming || chat.deleting)
             })
             .cloned()
             .collect();
@@ -102,11 +105,15 @@ impl RootView {
                                 .get_mut(path)
                                 .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
                             else {
-                                // Modal blocks removal, but never silently accept a lost target.
+                                // A completed deletion intentionally removed this target.
+                                if operation_targets.contains(&(path.clone(), *id)) {
+                                    continue;
+                                }
+                                // Never silently accept another lost target.
                                 failures.push(format!("Chat {} ({})", id + 1, path.display()));
                                 continue;
                             };
-                            if chat.checking_pi || chat.renaming {
+                            if chat.checking_pi || chat.renaming || chat.deleting {
                                 pending.push(label.clone());
                                 continue;
                             }
@@ -124,7 +131,7 @@ impl RootView {
                                 }
                             } else if !chat.run_stopped
                                 && !chat.completed_pi
-                                && !rename_targets.contains(&(path.clone(), *id))
+                                && !operation_targets.contains(&(path.clone(), *id))
                             {
                                 // EOF/protocol failure is not cancellation confirmation.
                                 failures.push(label.clone());
@@ -173,7 +180,10 @@ impl RootView {
         let dialog = self.quit_dialog.as_ref().unwrap();
         let can_retry = !dialog.stopping || !dialog.failures.is_empty();
         let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
-        let status = if renaming && dialog.failures.is_empty() {
+        let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
+        let status = if deleting && dialog.failures.is_empty() {
+            "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
+        } else if renaming && dialog.failures.is_empty() {
             "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()
         } else if !dialog.failures.is_empty() {
             format!(
