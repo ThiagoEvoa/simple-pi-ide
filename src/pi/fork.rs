@@ -31,6 +31,9 @@ pub(crate) struct ForkResult {
 pub(crate) enum ForkFailure {
     /// A read-only RPC failed or answered with a shape that was not parsed.
     Unavailable,
+    /// Pi may have created the fork, but its identity/history or the local
+    /// project association could not be confirmed. Never retry automatically.
+    Unconfirmed,
 }
 
 impl ForkFailure {
@@ -38,6 +41,9 @@ impl ForkFailure {
         match self {
             Self::Unavailable => {
                 "Pi could not answer the fork request. Nothing about the session was changed; close and retry, or inspect the session in Pi."
+            }
+            Self::Unconfirmed => {
+                "Could not confirm the fork's identity, history or project association. Pi may have created a new session. This connection was closed; inspect saved sessions and reopen the intended one before continuing. Nothing was sent to the model."
             }
         }
     }

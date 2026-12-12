@@ -7,7 +7,7 @@
 //! surfaces the existing concurrency warning instead of racing it. Canceling
 //! never creates a session and never changes the source.
 use super::*;
-use crate::pi::{ForkFailure, ForkMessage, ForkResult};
+use crate::pi::{ForkFailure, ForkMessage};
 
 /// The honest outcome notice when the user cancels at Pi's `session_before_fork`
 /// prompt: no session change occurs and the source is left exactly as it was.
@@ -21,6 +21,7 @@ pub(super) struct ForkDialog {
     messages: Option<Result<Vec<ForkMessage>, ForkFailure>>,
     // The row the keyboard/cursor points at; never changes the session.
     cursor: usize,
+    scroll: gpui::ScrollHandle,
     // True while a confirmation runs through Pi's supported operation; the
     // session is out of the chat until the answer returns.
     confirming: bool,
@@ -38,7 +39,9 @@ pub(super) struct ForkDialog {
 enum ForkGuard {
     NeedsApproval(PathBuf),
     GuardFailed(Readiness),
-    Forked(Result<ForkResult, ForkFailure>),
+    Cancelled,
+    Forked(Vec<(String, TranscriptEntry)>),
+    Failed(ForkFailure),
 }
 
 impl RootView {
@@ -67,6 +70,7 @@ impl RootView {
             id,
             messages: None,
             cursor: 0,
+            scroll: gpui::ScrollHandle::new(),
             confirming: false,
             warning: None,
             notice: None,
@@ -141,11 +145,7 @@ impl RootView {
                 return None;
             };
             let message = messages.get(dialog.cursor)?;
-            Some((
-                dialog.project.clone(),
-                dialog.id,
-                message.entry_id.clone(),
-            ))
+            Some((dialog.project.clone(), dialog.id, message.entry_id.clone()))
         }) else {
             return;
         };
@@ -171,20 +171,32 @@ impl RootView {
             dialog.notice = None;
         }
         let checks = self.pi_checks.clone();
+        let state = self.state_dir.clone();
+        let owner = project.clone();
         let fork = cx.background_spawn(async move {
             // Reserve the folder before the fork; a concurrent run needs the
             // user's explicit approval, which Continue supplies.
             match checks.claim_run(&cwd, approved) {
                 Ok(None) => (Some(session), ForkGuard::NeedsApproval(cwd)),
                 Ok(Some(run)) => {
-                    let result = session.fork(&entry_id);
-                    if result.as_ref().is_ok_and(|fork| !fork.cancelled) {
-                        // Adopt the forked identity so the IDE honestly tracks
-                        // the distinct session it now holds.
-                        let _ = session.refresh_forked_identity();
-                    }
+                    let outcome = match session.fork(&entry_id) {
+                        Ok(result) if result.cancelled => ForkGuard::Cancelled,
+                        Ok(_) => match session.refresh_forked_identity().and_then(|history| {
+                            session
+                                .bind(&state, &owner)
+                                .map_err(|_| ForkFailure::Unconfirmed)?;
+                            Ok(history)
+                        }) {
+                            Ok(history) => ForkGuard::Forked(history),
+                            Err(error) => ForkGuard::Failed(error),
+                        },
+                        Err(error) => ForkGuard::Failed(error),
+                    };
                     drop(run);
-                    (Some(session), ForkGuard::Forked(result))
+                    // A partially completed fork must not leave a writable
+                    // connection mislabeled as the old source session.
+                    let usable = !matches!(outcome, ForkGuard::Failed(ForkFailure::Unconfirmed));
+                    (usable.then_some(session), outcome)
                 }
                 Err(error) => (Some(session), ForkGuard::GuardFailed(error)),
             }
@@ -204,13 +216,31 @@ impl RootView {
                 // A confirmed fork is a one-shot operation: the chat now holds
                 // the distinct forked session, so the selector closes (the same
                 // shape the resume chooser uses on success).
-                let close = matches!(&guard, ForkGuard::Forked(Ok(fork)) if !fork.cancelled);
-                if close {
+                let close = matches!(&guard, ForkGuard::Forked(_));
+                if let ForkGuard::Forked(history) = &guard {
                     chat.history_key = chat.session.as_ref().and_then(|s| s.history_key.clone());
-                    if let Some(name) = chat.session.as_ref().and_then(|s| s.session_name.clone())
-                    {
-                        chat.title = Some(name);
+                    chat.title = chat.session.as_ref().and_then(|s| s.session_name.clone());
+                    if let Some(session) = &chat.session {
+                        let selections = session.selections().clone();
+                        chat.next_model = selections.model.clone();
+                        chat.next_thinking = selections.thinking.clone();
+                        chat.record_selections(selections);
                     }
+                    chat.messages = history
+                        .iter()
+                        .cloned()
+                        .map(|(role, entry)| ChatMessage { role, entry })
+                        .collect();
+                    chat.tool_details.clear();
+                    chat.files = files::Files::new();
+                    chat.run_error = None;
+                    chat.completed_pi = false;
+                    chat.run_stopped = false;
+                    chat.readiness = None;
+                    chat.pi_selection_error = None;
+                } else if matches!(&guard, ForkGuard::Failed(ForkFailure::Unconfirmed)) {
+                    chat.history_key = None;
+                    chat.connection_lost = true;
                 }
                 if let Some(dialog) = &mut this.fork_dialog
                     && dialog.project == project
@@ -222,15 +252,13 @@ impl RootView {
                         ForkGuard::GuardFailed(error) => {
                             dialog.notice = Some(error.message().to_owned())
                         }
-                        ForkGuard::Forked(result) => match result {
-                            Ok(fork) if fork.cancelled => {
-                                dialog.notice = Some(FORK_CANCELED_NOTICE.to_owned())
-                            }
-                            Ok(_) => {}
-                            Err(failure) => {
-                                dialog.notice = Some(failure.message().to_owned())
-                            }
-                        },
+                        ForkGuard::Cancelled => {
+                            dialog.notice = Some(FORK_CANCELED_NOTICE.to_owned())
+                        }
+                        ForkGuard::Forked(_) => {}
+                        ForkGuard::Failed(failure) => {
+                            dialog.notice = Some(failure.message().to_owned())
+                        }
                     }
                 }
                 if close {
@@ -257,12 +285,14 @@ impl RootView {
         dialog.cursor = (dialog.cursor as isize)
             .saturating_add(delta)
             .clamp(0, count as isize - 1) as usize;
+        dialog.scroll.scroll_to_item(dialog.cursor);
         cx.notify();
     }
 
     fn move_fork_cursor_to(&mut self, index: usize, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.fork_dialog {
             dialog.cursor = index;
+            dialog.scroll.scroll_to_item(index);
             cx.notify();
         }
     }
@@ -292,8 +322,11 @@ impl RootView {
             Some(Ok(messages)) => {
                 let mut list = div()
                     .id("fork-list")
-                    .flex_1()
+                    .flex()
+                    .flex_none()
                     .flex_col()
+                    .max_h(px(200.))
+                    .track_scroll(&dialog.scroll)
                     .gap_1()
                     .overflow_y_scroll();
                 for (index, message) in messages.iter().enumerate() {
@@ -311,6 +344,9 @@ impl RootView {
                             .aria_label(label)
                             .tab_index(0)
                             .tab_stop(true)
+                            .flex_none()
+                            .min_w_0()
+                            .truncate()
                             .pr_2()
                             .py_1()
                             .bg(if selected {
@@ -332,7 +368,7 @@ impl RootView {
                 } else {
                     "Up/Down moves the selection, Enter forks before the selected turn, Escape cancels. Confirming creates a distinct Pi session in this working folder; the source session and its history are never changed."
                 };
-                div().flex_none().flex_col().gap_2()
+                div().flex().flex_none().flex_col().gap_2()
                     .child(div().id("fork-coverage").role(gpui::Role::Status).child(text!(
                         format!(
                             "{} fork points · the source session is unchanged until you confirm",
