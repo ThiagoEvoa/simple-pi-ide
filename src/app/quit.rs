@@ -152,7 +152,7 @@ impl RootView {
                                 // connection; keep the recovery notice reachable.
                                 if chat.connection_lost {
                                     failures.push(format!(
-                                        "{label} — Could not confirm the fork. Stay Open to see recovery details."
+                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.copy_operation
                                     ));
                                 }
                                 continue;
@@ -222,12 +222,22 @@ impl RootView {
         let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
         let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
         let forking = self.chats.values().flatten().any(|chat| chat.fork_pending);
+        let operation = if self.chats.values().flatten().any(|chat| {
+            chat.copy_operation == "clone"
+                && (chat.fork_pending || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id))
+        }) {
+            "clone"
+        } else {
+            "fork"
+        };
         let status = if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {
             "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()
         } else if forking && dialog.failures.is_empty() {
-            "Still waiting for Pi to finish the fork and verify its session, history and project binding. Stay Open, or Stop Runs and Quit to wait before closing. A confirmed fork cannot be cancelled.".to_string()
+            format!(
+                "Still waiting for Pi to finish the {operation} and verify its session, history and project binding. Stay Open, or Stop Runs and Quit to wait before closing. A confirmed {operation} cannot be cancelled."
+            )
         } else if !dialog.failures.is_empty() {
             format!(
                 "Could not confirm stop — keep the app open. Affected chats:\n{}\nRetry Stop Runs and Quit, or Stay Open.",
@@ -239,7 +249,9 @@ impl RootView {
                 dialog.pending.join("\n")
             )
         } else if !dialog.fork_targets.is_empty() {
-            "Pi returned a fork result. Stay Open to inspect it, or Stop Runs and Quit to check whether the fork was verified before closing.".to_string()
+            format!(
+                "Pi returned a {operation} result. Stay Open to inspect it, or Stop Runs and Quit to check whether the {operation} was verified before closing."
+            )
         } else {
             "Runs are active. Stay Open to let them continue, or Stop Runs and Quit. Partial output and file writes are retained.".to_string()
         };

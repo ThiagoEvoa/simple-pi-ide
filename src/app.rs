@@ -372,10 +372,12 @@ struct Chat {
     // SPI-044: the tree selector and its navigation confirmation own the idle
     // conversation until their background answers return it.
     tree_pending: bool,
-    // SPI-045: the fork selector and its confirmation own the idle
+    // SPI-045/046: fork/clone confirmation owns the idle
     // conversation until their background answers return it.
     fork_pending: bool,
-    // Fork outcomes outlive the dismissible selector, especially when Pi may
+    // Used by quit/recovery guidance for the shared fork/clone lifecycle.
+    copy_operation: &'static str,
+    // Fork/clone outcomes outlive the dismissible dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
     fork_notice: Option<String>,
     // A validated catalog survives selection/readiness failures. The error
@@ -484,6 +486,7 @@ impl Chat {
             session_info_pending: false,
             tree_pending: false,
             fork_pending: false,
+            copy_operation: "fork",
             fork_notice: None,
             pi_selections: None,
             pi_selection_error: None,
@@ -2506,7 +2509,7 @@ impl RootView {
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
                             .child(text!(if chat.connection_lost && chat.fork_notice.is_some() {
-                                "Send unavailable: this connection was closed. See the fork outcome below for recovery."
+                                "Send unavailable: this connection was closed. See the session-copy outcome below for recovery."
                             } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.") }))),
                 )
                 .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(

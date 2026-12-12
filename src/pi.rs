@@ -636,6 +636,17 @@ impl PiSession {
         fork::parse_fork_result(&data).map_err(|_| ForkFailure::Unconfirmed)
     }
 
+    /// SPI-046: Pi duplicates the saved session at its current history position.
+    /// Never copy JSONL ourselves: Pi owns clone/cancellation/runtime switching.
+    pub(crate) fn clone_session(&mut self) -> Result<ForkResult, ForkFailure> {
+        if !self.working_folder_is_current() {
+            return Err(ForkFailure::Unavailable);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let data = self.fork_command("clone", json!({}), deadline)?;
+        fork::parse_fork_result(&data).map_err(|_| ForkFailure::Unconfirmed)
+    }
+
     /// A fork replaces Pi's runtime. Refresh its distinct identity, effective
     /// model/thinking and visible transcript together, never displaying the
     /// source's later turns as if they belonged to the fork.
@@ -692,7 +703,7 @@ impl PiSession {
         payload["type"] = json!(command);
         // A partial write or a lost/malformed answer to a mutating fork is
         // ambiguous. Do not retain an apparently unchanged source.
-        let uncertain = if command == "fork" {
+        let uncertain = if matches!(command, "fork" | "clone") {
             ForkFailure::Unconfirmed
         } else {
             ForkFailure::Unavailable
