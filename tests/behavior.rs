@@ -7243,3 +7243,169 @@ async fn spi033_keyboard_cancel_and_rejected_save_retry_preserve_confirmed_title
     );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+/// SPI-034: deletion starts with a named, explicit history-impact confirmation.
+#[gpui::test]
+async fn spi034_cancel_retains_named_session_and_history(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Delete session"),
+        "saved sessions need a user-facing Delete session action"
+    );
+    spi030_click(cx, &mut vctx, "delete-session");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "Resume fixture"));
+    assert!(texts.iter().any(|t| t.contains("both IDE and CLI history")));
+    spi030_click(cx, &mut vctx, "cancel-delete");
+    spi030_click(cx, &mut vctx, "delete-session");
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "delete-session");
+    // Tab reaches confirm and then Cancel; Space cancels, never deletes.
+    vctx.simulate_keystrokes("tab tab space");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Delete Pi session?")
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Resume fixture"))
+    );
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Open session Resume fixture")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+/// A replaced source must not turn a named confirmation into deletion of
+/// another history, a symlink target, or a working folder. All failures keep
+/// the visible chat and its draft; fixing storage restores Resume listing.
+#[gpui::test]
+async fn spi034_replaced_history_fails_closed_and_retains_chat(cx: &mut TestAppContext) {
+    for replacement in ["identity", "directory", "symlink"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let sentinel = fixture.project_dir().join("SPI034-sentinel.txt");
+        std::fs::write(&sentinel, b"working files must survive").unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        vctx.simulate_input("SPI034 unsent draft");
+        settle_for_a11y(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "delete-session");
+        match replacement {
+            "identity" => std::fs::write(
+                &history,
+                b"{\"type\":\"session\",\"id\":\"another-session\"}\n",
+            )
+            .unwrap(),
+            "directory" => {
+                std::fs::remove_file(&history).unwrap();
+                std::fs::create_dir(&history).unwrap();
+                std::fs::write(history.join("sentinel.txt"), b"not a history").unwrap();
+            }
+            "symlink" => {
+                std::fs::remove_file(&history).unwrap();
+                std::os::unix::fs::symlink(&sentinel, &history).unwrap();
+            }
+            _ => unreachable!(),
+        }
+        spi030_click(cx, &mut vctx, "confirm-delete");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.contains("Could not move the session to macOS Trash."))
+        );
+        assert_eq!(
+            std::fs::read(&sentinel).unwrap(),
+            b"working files must survive"
+        );
+        if replacement == "directory" {
+            assert_eq!(
+                std::fs::read(history.join("sentinel.txt")).unwrap(),
+                b"not a history"
+            );
+            std::fs::remove_dir_all(&history).unwrap();
+        } else {
+            assert!(history.exists());
+            std::fs::remove_file(&history).unwrap();
+        }
+        std::fs::write(&history, &original).unwrap();
+        spi030_click(cx, &mut vctx, "cancel-delete");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(texts.iter().any(|t| t.contains("Resume fixture")));
+        assert!(texts.iter().any(|t| t == "SPI034 unsent draft"));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("idle Pi writer was closed for a failed Trash attempt")),
+            "writer was closed for safety: {texts:?}"
+        );
+        spi030_click(cx, &mut vctx, "send-message");
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "SPI034 unsent draft")
+        );
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "Open session Resume fixture")
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi034_full_length_name_keeps_confirmation_and_cancel_reachable(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi033_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "rename-chat");
+    vctx.simulate_keystrokes("cmd-a");
+    let name = "x".repeat(1024);
+    vctx.simulate_input(&name);
+    spi030_click(cx, &mut vctx, "confirm-rename");
+    let original = std::fs::read(&history).unwrap();
+    spi030_click(cx, &mut vctx, "delete-session");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == &name));
+    for id in ["confirm-delete", "cancel-delete"] {
+        let bounds = vctx.debug_bounds(id).unwrap();
+        assert!(bounds.origin.y >= gpui::px(0.) && bounds.bottom() <= gpui::px(640.));
+    }
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}

@@ -15,6 +15,51 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Delete a saved session (SPI-034)
+
+Open the saved chat (use **Resume Pi Session** for a closed history), then
+choose **Delete session** in its header. The confirmation shows its name and
+history path and explains that it will disappear from both IDE and CLI history.
+**Cancel deletion** or Escape leaves it untouched. A running/busy IDE session
+cannot be deleted: cancel, **Stop**, and wait for settlement first. Close the
+same history in Pi CLI and any other IDE instance before confirming; Pi cannot
+reliably detect external writers, and the IDE never stops them.
+
+**Move session to Trash** closes/reaps this history's owned idle Pi writer,
+then asks macOS Foundation to move **only the history file** to Trash. There is
+no permanent-delete fallback. The chat disappears only on success. Project
+files, edits, working folders, Git worktrees and IDE ownership metadata are
+not removed. Worktree cleanup remains a Git CLI task. A missing working folder
+does not prevent deleting its surviving read-only history.
+
+A Trash/storage failure shows an error and retains the chat, transcript and
+draft. Repair storage/permissions and retry Delete session. Because its idle
+writer was closed before attempting Trash, sending stays disabled after a
+failure: restart the IDE and reopen the saved history to resume sending.
+Cancellation is unavailable once a confirmed Trash operation starts; native
+close/Quit waits for the operation or lets you Stay Open.
+
+Acceptance (disposable profile and isolated Git worktree; actual macOS/Pi,
+controlled loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 -B tests/native_spi034.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi034-native
+cargo test --locked --test behavior spi034
+```
+
+The native test cancels, blocks deletion during an actual running turn, stops
+through production UI, forces a real Foundation Trash failure with an immutable
+disposable history, repairs it and retries. It checks the sidebar, IDE Resume
+and actual interactive Pi CLI `--resume` lists; verifies the exact saved bytes
+in the real account's Trash, then absence after restart; and asserts unchanged
+project/worktree files, an untracked working sentinel, unrelated history/config
+and a surviving sentinel process. Only that verified disposable Trash item is
+cleaned afterward. GPUI checks cover mouse/keyboard cancellation and replaced
+history identity/directory/symlink failures retaining the chat and draft. They
+use a scripted Pi boundary; no VoiceOver, remote-provider, external-writer lock
+or external-volume Trash integration claim is made.
+
 ## Rename a saved chat (SPI-033)
 
 Open the chat and wait for Pi to settle, then choose **Rename chat** in its

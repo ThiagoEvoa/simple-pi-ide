@@ -96,6 +96,7 @@ gpui::actions!(
 mod quit;
 mod rename;
 mod resume;
+mod trash;
 use quit::{Quit, QuitDialog};
 
 /// Install the macOS pre-termination veto before accepting user actions.
@@ -321,6 +322,7 @@ pub struct RootView {
     resume_chooser: Option<resume::ResumeChooser>,
     resume_pending: bool,
     rename_dialog: Option<rename::RenameDialog>,
+    delete_dialog: Option<trash::DeleteDialog>,
     quit_generation: u64,
     quit_focus: FocusHandle,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
@@ -341,6 +343,8 @@ struct Chat {
     history_key: Option<(String, PathBuf)>,
     title: Option<String>,
     renaming: bool,
+    deleting: bool,
+    delete_failed: bool,
     rename_unconfirmed: bool,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
@@ -440,6 +444,8 @@ impl Chat {
             history_key: None,
             title: None,
             renaming: false,
+            deleting: false,
+            delete_failed: false,
             rename_unconfirmed: false,
             pi_selections: None,
             pi_selection_error: None,
@@ -477,10 +483,15 @@ impl Chat {
     }
 
     fn is_busy(&self) -> bool {
-        self.renaming || self.checking_pi || self.run_state.is_active()
+        self.deleting || self.renaming || self.checking_pi || self.run_state.is_active()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
+        if self.delete_failed {
+            return Some(
+                "Send unavailable: the idle Pi writer was closed for a failed Trash attempt. Retry Delete session, or restart the IDE and reopen this saved history to resume sending. Your draft is unchanged.",
+            );
+        }
         if self.rename_unconfirmed {
             return Some(
                 "Send unavailable: Pi's conversation is no longer verified. Close the IDE and reopen this saved session after closing other writers. Your draft is unchanged.",
@@ -1060,6 +1071,7 @@ impl RootView {
             resume_chooser: None,
             resume_pending: false,
             rename_dialog: None,
+            delete_dialog: None,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
             selected: None,
@@ -2085,7 +2097,8 @@ impl RootView {
                     div().flex().flex_none().items_center().gap_2()
                         .child(div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
                             .child(text!(format!("{} · {}", project_name, chat.title.as_deref().unwrap_or(if has_messages { "Chat" } else { "Unsent chat" })))))
-                        .child(self.rename_control(chat, cx)),
+                        .child(self.rename_control(chat, cx))
+                        .child(self.delete_control(chat, cx)),
                 )
                 .child(
                     div()
@@ -2618,6 +2631,9 @@ impl Render for RootView {
                 self.quit_focus.focus(window, cx);
             }
             return self.render_quit_dialog(cx);
+        }
+        if self.delete_dialog.is_some() {
+            return self.render_delete(window, cx);
         }
         if self.resume_chooser.is_some() {
             return self.render_resume(window, cx);

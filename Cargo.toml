@@ -74,6 +74,8 @@ futures = "0.3"
 [target.'cfg(target_os = "macos")'.dependencies]
 # AppKit's pre-termination veto (GPUI 0.3 only exposes will-quit cleanup).
 objc2 = "0.6.5"
+# Foundation implements volume-aware macOS Trash; never fall back to unlink.
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSFileManager", "NSURL", "NSString", "NSError"] }
 
 [dev-dependencies]
 # Enables gpui's test-support (TestAppContext, scroll/click simulation, a11y
