@@ -27,7 +27,7 @@ impl RootView {
                 .flat_map(|(path, chats)| {
                     chats
                         .iter()
-                        .filter(|chat| chat.fork_pending)
+                        .filter(|chat| chat.session_operation_pending)
                         .map(|chat| (path.clone(), chat.id))
                 })
                 .collect();
@@ -140,19 +140,19 @@ impl RootView {
                             if chat.checking_pi
                                 || chat.renaming
                                 || chat.deleting
-                                || chat.fork_pending
+                                || chat.session_operation_pending
                             {
                                 pending.push(label.clone());
                                 continue;
                             }
                             if fork_targets.contains(&(path.clone(), *id)) {
-                                // fork_pending clears only after identity/history
+                                // session_operation_pending clears only after identity/history
                                 // refresh and binding (or an honest failure) have
                                 // returned to the UI. Uncertain forks close their
                                 // connection; keep the recovery notice reachable.
                                 if chat.connection_lost {
                                     failures.push(format!(
-                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.copy_operation
+                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.session_operation
                                     ));
                                 }
                                 continue;
@@ -221,22 +221,27 @@ impl RootView {
         let can_retry = !dialog.stopping || !dialog.failures.is_empty();
         let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
         let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
-        let forking = self.chats.values().flatten().any(|chat| chat.fork_pending);
-        let operation = if self.chats.values().flatten().any(|chat| {
-            chat.copy_operation == "clone"
-                && (chat.fork_pending || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id))
-        }) {
-            "clone"
-        } else {
-            "fork"
-        };
+        let forking = self
+            .chats
+            .values()
+            .flatten()
+            .any(|chat| chat.session_operation_pending);
+        let operation = self
+            .chats
+            .values()
+            .flatten()
+            .find(|chat| {
+                chat.session_operation_pending
+                    || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
+            })
+            .map_or("session operation", |chat| chat.session_operation);
         let status = if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {
             "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()
         } else if forking && dialog.failures.is_empty() {
             format!(
-                "Still waiting for Pi to finish the {operation} and verify its session, history and project binding. Stay Open, or Stop Runs and Quit to wait before closing. A confirmed {operation} cannot be cancelled."
+                "Still waiting for Pi to finish the {operation} and verify its result. Stay Open, or Stop Runs and Quit to wait before closing. A confirmed {operation} cannot be cancelled."
             )
         } else if !dialog.failures.is_empty() {
             format!(

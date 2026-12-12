@@ -102,6 +102,7 @@ gpui::actions!(
         CloseFilePane
     ]
 );
+mod compact;
 mod files;
 mod fork;
 mod quit;
@@ -341,6 +342,7 @@ pub struct RootView {
     tree_dialog: Option<tree::TreeDialog>,
     // SPI-045: the graphical fork selector over Pi's user-message fork points.
     fork_dialog: Option<fork::ForkDialog>,
+    compact_dialog: Option<compact::CompactDialog>,
     delete_dialog: Option<trash::DeleteDialog>,
     quit_generation: u64,
     quit_focus: FocusHandle,
@@ -372,14 +374,14 @@ struct Chat {
     // SPI-044: the tree selector and its navigation confirmation own the idle
     // conversation until their background answers return it.
     tree_pending: bool,
-    // SPI-045/046: fork/clone confirmation owns the idle
+    // SPI-045–047: fork/clone/compact confirmation owns the idle
     // conversation until their background answers return it.
-    fork_pending: bool,
-    // Used by quit/recovery guidance for the shared fork/clone lifecycle.
-    copy_operation: &'static str,
-    // Fork/clone outcomes outlive the dismissible dialog, especially when Pi may
+    session_operation_pending: bool,
+    // Used by quit/recovery guidance for the shared session-operation lifecycle.
+    session_operation: &'static str,
+    // Session-operation outcomes outlive their dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
-    fork_notice: Option<String>,
+    session_notice: Option<String>,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -485,9 +487,9 @@ impl Chat {
             rename_unconfirmed: false,
             session_info_pending: false,
             tree_pending: false,
-            fork_pending: false,
-            copy_operation: "fork",
-            fork_notice: None,
+            session_operation_pending: false,
+            session_operation: "fork",
+            session_notice: None,
             pi_selections: None,
             pi_selection_error: None,
             next_model: None,
@@ -529,7 +531,7 @@ impl Chat {
             || self.renaming
             || self.session_info_pending
             || self.tree_pending
-            || self.fork_pending
+            || self.session_operation_pending
             || self.checking_pi
             || self.run_state.is_active()
     }
@@ -1151,6 +1153,7 @@ impl RootView {
             session_info_dialog: None,
             tree_dialog: None,
             fork_dialog: None,
+            compact_dialog: None,
             delete_dialog: None,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
@@ -1719,7 +1722,7 @@ impl RootView {
         chat.checking_pi = true;
         chat.readiness = None;
         chat.run_error = None;
-        chat.fork_notice = None;
+        chat.session_notice = None;
         chat.completed_pi = false;
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
@@ -2508,8 +2511,8 @@ impl RootView {
                                     })))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
-                            .child(text!(if chat.connection_lost && chat.fork_notice.is_some() {
-                                "Send unavailable: this connection was closed. See the session-copy outcome below for recovery."
+                            .child(text!(if chat.connection_lost && chat.session_notice.is_some() {
+                                "Send unavailable: this connection was closed. See the session-operation outcome below for recovery."
                             } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.") }))),
                 )
                 .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
@@ -2534,7 +2537,7 @@ impl RootView {
                         .child(text!("Pi response complete."))
                         .debug_selector(|| "pi-run-complete".to_string()),
                 ))
-                .when_some(chat.fork_notice.as_ref(), |view, notice| view.child(
+                .when_some(chat.session_notice.as_ref(), |view, notice| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
                         .id("pi-fork-outcome").role(gpui::Role::Status)
                         .child(text!(notice.clone()))
@@ -2759,6 +2762,9 @@ impl Render for RootView {
         }
         if self.tree_dialog.is_some() {
             return self.render_tree(window, cx);
+        }
+        if self.compact_dialog.is_some() {
+            return self.render_compact(window, cx);
         }
         if self.fork_dialog.is_some() {
             return self.render_fork(window, cx);

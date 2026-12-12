@@ -612,6 +612,80 @@ impl PiSession {
         }
     }
 
+    /// Manual compaction is a long-running Pi mutation, never a slash prompt.
+    /// An absent/malformed response is uncertain: callers must close this stream.
+    pub(crate) fn compact(
+        &mut self,
+        instructions: &str,
+    ) -> Result<(String, u64), (bool, &'static str)> {
+        let uncertain = (
+            true,
+            "The IDE could not confirm compaction. Pi may have saved a result. Close the IDE and reopen this session in Pi to verify before retrying.",
+        );
+        if !self.working_folder_is_current() {
+            return Err((
+                false,
+                "Pi could not compact: the working folder is unavailable.",
+            ));
+        }
+        let deadline = Instant::now() + Duration::from_secs(300);
+        let id = format!("ide-compact-{}", self.next_request);
+        self.next_request += 1;
+        let mut payload = json!({"type":"compact", "id":id});
+        if !instructions.trim().is_empty() {
+            payload["customInstructions"] = json!(instructions);
+        }
+        self.write(payload, deadline).map_err(|_| uncertain)?;
+        loop {
+            let response = self.read(deadline).map_err(|_| uncertain)?;
+            if response.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if response["type"] != "response" || response["command"] != "compact" {
+                return Err(uncertain);
+            }
+            match response.get("success").and_then(Value::as_bool) {
+                Some(false) => {
+                    // Do not surface arbitrary provider/extension diagnostics. A
+                    // post-save extension can throw too: never promise no change.
+                    let message = match response.get("error").and_then(Value::as_str) {
+                        Some("Nothing to compact (session too small)") => {
+                            "Pi could not compact: nothing to compact (session too small)."
+                        }
+                        Some("Already compacted") => {
+                            "Pi could not compact: this session is already compacted."
+                        }
+                        Some("Compaction cancelled") => {
+                            "Pi could not compact: compaction was cancelled."
+                        }
+                        _ => {
+                            "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
+                        }
+                    };
+                    return Err((false, message));
+                }
+                Some(true) => {
+                    let data = &response["data"];
+                    let summary = data
+                        .get("summary")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .ok_or(uncertain)?;
+                    data.get("firstKeptEntryId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .ok_or(uncertain)?;
+                    let tokens = data
+                        .get("tokensBefore")
+                        .and_then(Value::as_u64)
+                        .ok_or(uncertain)?;
+                    return Ok((summary.to_owned(), tokens));
+                }
+                _ => return Err(uncertain),
+            }
+        }
+    }
+
     /// SPI-045: read the user turns Pi offers as fork points. This RPC is
     /// read-only; a failed or malformed answer never changes the session.
     pub(crate) fn fork_messages(&mut self) -> Result<Vec<ForkMessage>, ForkFailure> {

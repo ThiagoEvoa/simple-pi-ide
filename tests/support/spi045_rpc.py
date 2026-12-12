@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""Disposable Pi RPC boundary for SPI-045/046; NOT actual Pi.
+"""Disposable Pi RPC boundary for SPI-045/046/047; NOT actual Pi.
 
-Models Pi 1.9/1.10's get_fork_messages/fork/clone/get_state contract. A fork switches
+Models Pi 1.9/1.10's fork/clone/get_state and manual compact contracts. A fork switches
 this RPC process to a new persisted session before the selected user turn,
 without touching the source file or changing cwd. Marker files control
 external rejection, cancellation, and a held model response. Tests assert
@@ -74,6 +74,19 @@ for line in sys.stdin:
             emit(request, {'messages': [{'entryId': e['id'], 'text': e['message']['content']}
                                        for e in entries if e.get('type') == 'message'
                                        and e['message']['role'] == 'user']})
+    elif kind == 'compact':
+        if (root / 'compact-fail').exists():
+            fail(request)
+        elif (root / 'compact-disconnect').exists():
+            sys.exit(0)
+        elif (root / 'compact-malformed').exists():
+            emit(request, {})
+        else:
+            summary = 'SPI047 actual boundary summary: ' + request.get('customInstructions', '')
+            with file.open('a') as saved:
+                saved.write(json.dumps({'type': 'compaction', 'summary': summary,
+                                       'firstKeptEntryId': 'turn-2', 'tokensBefore': 1234}) + '\n')
+            emit(request, {'summary': summary, 'firstKeptEntryId': 'turn-2', 'tokensBefore': 1234})
     elif kind in ['fork', 'clone']:
         if (root / 'fork-fail').exists():
             fail(request)

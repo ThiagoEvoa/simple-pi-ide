@@ -13,7 +13,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/tree", "History tree"),
     ("/fork", "Fork session"),
     ("/clone", "Clone session"),
-    ("/compact", "Compact session — not wired yet"),
+    ("/compact", "Compact session"),
     ("/copy", "Copy response — not wired yet"),
     ("/quit", "Quit — not wired yet"),
 ];
@@ -223,6 +223,17 @@ impl RootView {
                 chat.slash.notice = Some(format!(
                     "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
                 ));
+                cx.notify();
+            }
+            return;
+        }
+        if command == "/compact" {
+            if chat.session.is_some() && !chat.connection_lost {
+                chat.message.clear();
+                chat.slash = Chooser::default();
+                self.show_compact(window, cx);
+            } else {
+                chat.slash.notice = Some("/compact is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent.".to_owned());
                 cx.notify();
             }
             return;

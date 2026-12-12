@@ -225,19 +225,24 @@ impl RootView {
 
 /// Separate native text-input entity: a rename draft can never replace the
 /// chat composer or its IME/selection state. The same UTF-16/grapheme rules apply.
-struct NameInput {
-    text: String,
+pub(super) struct NameInput {
+    pub(super) text: String,
+    label: &'static str,
     anchor: usize,
     head: usize,
-    marked: Option<std::ops::Range<usize>>,
-    focus: FocusHandle,
-    enabled: bool,
+    pub(super) marked: Option<std::ops::Range<usize>>,
+    pub(super) focus: FocusHandle,
+    pub(super) enabled: bool,
     layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
 impl NameInput {
     fn new(text: String, cx: &mut Context<Self>) -> Self {
+        Self::with_label(text, "Session name", cx)
+    }
+    pub(super) fn with_label(text: String, label: &'static str, cx: &mut Context<Self>) -> Self {
         Self {
+            label,
             head: text.len(),
             anchor: 0,
             text,
@@ -336,7 +341,7 @@ impl Render for NameInput {
         div()
             .id("rename-name")
             .role(gpui::Role::TextInput)
-            .aria_label("Session name")
+            .aria_label(self.label)
             .debug_selector(|| "rename-name".to_owned())
             .relative()
             .w_full()
