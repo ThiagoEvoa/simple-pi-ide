@@ -1,0 +1,377 @@
+//! Explicit text paths only (SPI-035). No tool-result inference, Git diff,
+//! watching, editor, shell expansion, or writes. Filesystem work stays off UI.
+use super::*;
+use std::collections::BTreeMap;
+use std::io::Read;
+
+const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+#[derive(Default)]
+pub(super) struct Files {
+    pub dirty: bool,
+    scanning: bool,
+    // Keep an established link when its target disappears: activation must
+    // report that failure rather than silently making the path unclickable.
+    links: BTreeMap<String, PathBuf>,
+    pane: Option<FilePane>,
+    generation: u64,
+}
+
+impl Files {
+    pub fn new() -> Self {
+        Self {
+            dirty: true,
+            ..Default::default()
+        }
+    }
+}
+
+struct FilePane {
+    generation: u64,
+    path: PathBuf,
+    content: Option<Result<String, String>>,
+    focus: FocusHandle,
+    scroll: gpui::ScrollHandle,
+}
+
+/// Exact existing filenames and paths, never inferred edits or URL navigation.
+/// Quotes/backticks support spaces/punctuation without also linking fragments.
+/// Parentheses and angle brackets cover explicit Markdown destinations.
+fn explicit_paths(text: &str) -> Vec<String> {
+    let mut candidates = std::collections::BTreeSet::new();
+    let mut add = |value: &str| {
+        if !value.is_empty()
+            && value.len() <= 4096
+            && !value.chars().any(char::is_control)
+            && !value.contains("://")
+            && !value.starts_with(['~', '$'])
+        {
+            candidates.insert(value.to_owned());
+        }
+    };
+    let mut plain = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some((start, open)) = rest.char_indices().find(|(index, c)| {
+        "`\"'(<".contains(*c)
+            && (*index == 0
+                || rest[..*index].chars().next_back().is_some_and(|previous| {
+                    previous.is_whitespace() || "[(:=<>]".contains(previous)
+                }))
+    }) {
+        plain.push_str(&rest[..start]);
+        rest = &rest[start + open.len_utf8()..];
+        let close = match open {
+            '(' => ')',
+            '<' => '>',
+            _ => open,
+        };
+        if let Some(end) = rest.find(close) {
+            add(&rest[..end]);
+            plain.push(' ');
+            rest = &rest[end + close.len_utf8()..];
+        } else {
+            plain.push(open);
+        }
+    }
+    plain.push_str(rest);
+    for token in plain.split_whitespace() {
+        add(token
+            .trim_matches(|c: char| "`\"'()[]<>,;:!?".contains(c))
+            .trim_end_matches('.'));
+    }
+    candidates.into_iter().collect()
+}
+
+fn read_file(path: &Path) -> Result<(PathBuf, String), String> {
+    let resolved = path.canonicalize().map_err(|error| file_error(&error))?;
+    if !resolved
+        .metadata()
+        .map_err(|error| file_error(&error))?
+        .is_file()
+    {
+        return Err("This path is not a regular file. Choose an existing text file.".to_owned());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    // A linked regular file could have been replaced with a FIFO. Never wait
+    // for a writer, and check the opened handle rather than trusting discovery.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file = options
+        .open(&resolved)
+        .map_err(|error| file_error(&error))?;
+    let metadata = file.metadata().map_err(|error| file_error(&error))?;
+    if !metadata.is_file() {
+        return Err("This path is not a regular file. Choose an existing text file.".to_owned());
+    }
+    if metadata.len() > MAX_FILE_BYTES {
+        return Err(
+            "This file exceeds the read-only pane's 4 MiB limit. Open it in an external viewer."
+                .to_owned(),
+        );
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|error| file_error(&error))?;
+    if bytes.len() as u64 > MAX_FILE_BYTES {
+        return Err(
+            "This file exceeds the read-only pane's 4 MiB limit. Open it in an external viewer."
+                .to_owned(),
+        );
+    }
+    let text = String::from_utf8(bytes)
+        .map_err(|_| "This file is not UTF-8 text. Open it in an external viewer.".to_owned())?;
+    if text.contains('\0') {
+        return Err("This file contains binary data. Open it in an external viewer.".to_owned());
+    }
+    Ok((resolved, text))
+}
+
+fn file_error(error: &std::io::Error) -> String {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "The file or a parent folder no longer exists. Check the path or restore it, then activate the link again.".to_owned(),
+        std::io::ErrorKind::PermissionDenied => "Permission denied: this file or a parent folder is unreadable. Check its permissions, then activate the link again.".to_owned(),
+        _ => format!("Cannot read this file: {error}. Check the path and access, then activate the link again."),
+    }
+}
+
+impl RootView {
+    /// A single coalesced discovery task per chat. Text updates during a scan
+    /// leave dirty set, so the next render scans the latest snapshot. Render
+    /// itself never stats files (including external/network-mounted paths).
+    pub(super) fn discover_file_links(&mut self, cx: &mut Context<Self>) {
+        let Some((owner, id)) = self.selected_chat.clone() else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(&owner)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+        else {
+            return;
+        };
+        if !chat.files.dirty || chat.files.scanning {
+            return;
+        }
+        let Some(cwd) = chat
+            .working_context
+            .as_ref()
+            .and_then(|c| c.as_ref().ok())
+            .map(|c| c.path.clone())
+        else {
+            return;
+        };
+        let messages: Vec<_> = chat
+            .messages
+            .iter()
+            .filter_map(|m| match &m.entry {
+                TranscriptEntry::Text(text) => Some(text.clone()),
+                TranscriptEntry::Tool(_) => None,
+            })
+            .collect();
+        let known = chat.files.links.clone();
+        chat.files.dirty = false;
+        chat.files.scanning = true;
+        let scan = cx.background_spawn(async move {
+            let mut links = known;
+            for text in messages {
+                for candidate in explicit_paths(&text) {
+                    if links.contains_key(&candidate) {
+                        continue;
+                    }
+                    let path = Path::new(&candidate);
+                    let path = if path.is_absolute() {
+                        path.to_owned()
+                    } else {
+                        cwd.join(path)
+                    };
+                    if path.is_file() {
+                        links.insert(candidate, path);
+                    }
+                }
+            }
+            links
+        });
+        cx.spawn(async move |this, cx| {
+            let links = scan.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(chat) = this
+                    .chats
+                    .get_mut(&owner)
+                    .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                {
+                    chat.files.links = links;
+                    chat.files.scanning = false;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn text_file_links(
+        &self,
+        chat: &Chat,
+        text: &str,
+        message: usize,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        explicit_paths(text).into_iter().filter_map(|candidate| {
+            let path = chat.files.links.get(&candidate)?.clone();
+            let keyboard_path = path.clone();
+            let selector = format!("file-link-{candidate}");
+            let label = format!("Open file: {candidate}");
+            Some(div().id(format!("file-link-{message}-{candidate}"))
+                .role(gpui::Role::Link).aria_label(label.clone())
+                .aria_description("Open current contents in the read-only side pane. Enter or Space opens; Escape in the pane returns to the composer.")
+                .tab_index(0).tab_stop(true).cursor_pointer().text_color(rgb(0x9fc5ff))
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .debug_selector(move || selector.clone())
+                .child(text!(label))
+                .on_click(cx.listener(move |this, _, window, cx| this.open_file(path.clone(), window, cx)))
+                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.open_file(keyboard_path.clone(), window, cx);
+                        cx.stop_propagation();
+                    }
+                })).into_any_element())
+        }).collect()
+    }
+
+    fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((owner, id)) = self.selected_chat.clone() else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(&owner)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+        else {
+            return;
+        };
+        chat.files.generation += 1;
+        let generation = chat.files.generation;
+        let focus = cx.focus_handle().tab_index(0).tab_stop(true);
+        focus.focus(window, cx);
+        chat.files.pane = Some(FilePane {
+            generation,
+            path: path.clone(),
+            content: None,
+            focus,
+            scroll: gpui::ScrollHandle::new(),
+        });
+        let read = cx.background_spawn(async move { read_file(&path) });
+        cx.spawn(async move |this, cx| {
+            let result = read.await;
+            let _ = this.update(cx, |this, cx| {
+                if let Some(pane) = this
+                    .chats
+                    .get_mut(&owner)
+                    .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                    .and_then(|chat| chat.files.pane.as_mut())
+                    .filter(|p| p.generation == generation)
+                {
+                    pane.content = Some(match result {
+                        Ok((resolved, text)) => {
+                            pane.path = resolved;
+                            Ok(text)
+                        }
+                        Err(error) => Err(error),
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn close_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some((owner, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(owner)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        {
+            chat.files.pane = None;
+        }
+        self.composer_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn scroll_file(&mut self, key: &str, cx: &mut Context<Self>) {
+        if let Some(pane) = self
+            .selected_chat
+            .as_ref()
+            .and_then(|(owner, id)| self.chats.get(owner)?.iter().find(|c| c.id == *id))
+            .and_then(|c| c.files.pane.as_ref())
+        {
+            let scroll = &pane.scroll;
+            let mut offset = scroll.offset();
+            match key {
+                "up" => offset.y += px(24.),
+                "down" => offset.y -= px(24.),
+                "left" => offset.x += px(24.),
+                "right" => offset.x -= px(24.),
+                "pageup" => offset.y += scroll.bounds().size.height,
+                "pagedown" => offset.y -= scroll.bounds().size.height,
+                "home" => offset = gpui::point(px(0.), px(0.)),
+                "end" => offset = -scroll.max_offset(),
+                _ => return,
+            }
+            offset.x = offset.x.clamp(-scroll.max_offset().x, px(0.));
+            offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(offset);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn render_file_pane(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+        let pane = self
+            .selected_chat
+            .as_ref()
+            .and_then(|(owner, id)| self.chats.get(owner)?.iter().find(|c| c.id == *id))?
+            .files
+            .pane
+            .as_ref()?;
+        let content = match &pane.content {
+            None => "Loading current file contents…".to_owned(),
+            Some(Ok(text)) if text.is_empty() => "(Empty file)".to_owned(),
+            Some(Ok(text)) => text.clone(),
+            Some(Err(error)) => error.clone(),
+        };
+        Some(div().w(px(340.)).flex_shrink_0().h_full().min_h_0().flex().flex_col().gap_2().p_3()
+            .border_l_1().border_color(rgb(0x44464d)).text_color(rgb(TEXT_PRIMARY)).text_sm()
+            .child(div().child(text!("Read-only file pane")))
+            .child(div().id("file-pane-path").max_h(px(100.)).overflow_y_scroll().flex_none()
+                .child(text!(format!("Resolved path: {}", pane.path.display()))))
+            .child(div().id("close-file-pane").debug_selector(|| "close-file-pane".to_owned())
+                .role(gpui::Role::Button).aria_label("Close file pane").tab_index(0).tab_stop(true).cursor_pointer()
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .child(text!("Close file pane"))
+                .on_click(cx.listener(|this, _, w, cx| this.close_file(w, cx)))
+                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                    if matches!(e.keystroke.key.as_str(), "enter" | "space" | "escape") { this.close_file(w, cx); cx.stop_propagation(); }
+                })))
+            .child(div().id("file-pane-content").debug_selector(|| "file-pane-content".to_owned())
+                .role(gpui::Role::Group).aria_label("Read-only file contents")
+                .aria_description("Current UTF-8 contents, not an editor. Arrow keys, Page Up/Down, Home/End scroll. Escape closes and returns to the composer; Tab reaches other controls.")
+                .tab_index(0).tab_stop(true).track_focus(&pane.focus).key_context("FilePane")
+                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .track_scroll(&pane.scroll).overflow_scroll().flex_1().min_h_0().min_w_0().font_family("Menlo")
+                .on_action(cx.listener(|this, _: &CloseFilePane, w, cx| { this.close_file(w, cx); cx.stop_propagation(); }))
+                .on_action(cx.listener(|this, _: &ToolUp, _, cx| this.scroll_file("up", cx)))
+                .on_action(cx.listener(|this, _: &ToolDown, _, cx| this.scroll_file("down", cx)))
+                .on_action(cx.listener(|this, _: &ToolLeft, _, cx| this.scroll_file("left", cx)))
+                .on_action(cx.listener(|this, _: &ToolRight, _, cx| this.scroll_file("right", cx)))
+                .on_action(cx.listener(|this, _: &ToolPageUp, _, cx| this.scroll_file("pageup", cx)))
+                .on_action(cx.listener(|this, _: &ToolPageDown, _, cx| this.scroll_file("pagedown", cx)))
+                .on_action(cx.listener(|this, _: &ToolHome, _, cx| this.scroll_file("home", cx)))
+                .on_action(cx.listener(|this, _: &ToolEnd, _, cx| this.scroll_file("end", cx)))
+                .child(div().flex_none().debug_selector(|| "file-pane-text".to_owned()).child(text!(content)))))
+    }
+}
