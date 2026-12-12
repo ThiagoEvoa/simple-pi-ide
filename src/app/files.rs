@@ -327,12 +327,22 @@ impl RootView {
         let Some(cwd) = chat.working_context.as_ref().and_then(|c| c.as_ref().ok()) else {
             return Vec::new();
         };
-        let path = Path::new(candidate);
-        let path = if path.is_absolute() {
-            path.to_owned()
-        } else {
-            cwd.path.join(path)
-        };
+        // Pi's resolveToCwd uses Node path.resolve: collapse dot components
+        // lexically BEFORE accessing the filesystem. Canonicalizing a raw
+        // `link/../file` instead can follow the symlink to an unrelated file;
+        // `missing/../file` must not require that intermediate folder either.
+        // The working context is absolute, so parents at the root clamp there.
+        // Keep ordinary text-path discovery's filesystem semantics separate.
+        let mut path = PathBuf::new();
+        for component in cwd.path.join(candidate).components() {
+            match component {
+                std::path::Component::CurDir => (),
+                std::path::Component::ParentDir => {
+                    path.pop();
+                }
+                component => path.push(component.as_os_str()),
+            }
+        }
         // An explicitly reported target remains actionable even if removed
         // before rendering; the existing pane explains errors on activation.
         vec![self.file_link(candidate.to_owned(), path, message, cx)]

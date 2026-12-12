@@ -41,9 +41,11 @@ class Provider(http.server.BaseHTTPRequestHandler):
             self.wfile.flush()
 
         chunk({'role': 'assistant'})
+        paths_file = root / 'tool-paths.json'
+        paths = json.loads(paths_file.read_text()) if paths_file.exists() else {}
         if len(tools) < 2:
-            name, args = ('write', {'path': 'created [one].txt', 'content': 'SPI036 PI CREATED contents\nSecond line'}) if not tools else (
-                'edit', {'path': 'edited.txt', 'edits': [{'oldText': 'SPI036 before', 'newText': 'SPI036 PI EDITED contents'}]})
+            name, args = ('write', {'path': paths.get('created [one].txt', 'created [one].txt'), 'content': 'SPI036 PI CREATED contents\nSecond line'}) if not tools else (
+                'edit', {'path': paths.get('edited.txt', 'edited.txt'), 'edits': [{'oldText': 'SPI036 before', 'newText': 'SPI036 PI EDITED contents'}]})
             chunk({'tool_calls': [{'index': 0, 'id': name + '-fixture', 'type': 'function',
                                    'function': {'name': name, 'arguments': json.dumps(args)}}]})
             if not tools:

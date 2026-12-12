@@ -26,7 +26,11 @@ the IDE does not invent a created/modified classification.
 Click the link, or Tab to it and press Enter/Space. It uses the **same read-only
 file pane** described below, with the selected chat's effective working folder
 (including isolated worktrees) for relative targets. Absolute targets and exact
-filenames containing spaces/punctuation are supported. Each activation reads
+filenames containing spaces/punctuation are supported. Tool targets use Pi's
+lexical `.`/`..` resolution before filesystem access: `link/../file.txt` names
+the working folder's `file.txt`, not a symlink target's parent, and
+`missing/../file.txt` does not require `missing` to exist. Ordinary text links
+keep their separate filesystem-path semantics. Each activation reads
 current contents; a removed/unreadable target opens the existing error/retry
 view. The pane, draft and links stay with their chat. Saved successful tool
 history exposes the same links on resume.
@@ -46,6 +50,10 @@ write/edit tools, controlled loopback model):
 cargo build --locked --bin simple-pi-ide
 python3 -B tests/native_spi036.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi036-native
 cargo test --locked --test behavior spi036
+# Path-resolution regressions, each running actual Pi write + edit:
+for case in symlink-parent missing-parent absolute-parent root-and-dots; do
+  python3 -B tests/native_spi036.py --actual-pi /opt/homebrew/bin/pi --path-case "$case" --evidence-dir "/tmp/spi036-native-$case"
+done
 ```
 
 The native check sends via the production UI, asserts no link for a speculative

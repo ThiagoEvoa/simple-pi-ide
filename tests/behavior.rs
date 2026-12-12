@@ -8022,68 +8022,117 @@ async fn spi036_successful_reported_paths_open_live_contents_in_their_chat(
 async fn spi036_saved_successful_tool_targets_use_current_files_and_keyboard_links(
     cx: &mut TestAppContext,
 ) {
-    let fixture = DisposableFixture::create();
-    let history = install_spi031_history(&fixture);
-    let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
-        .unwrap()
-        .lines()
-        .map(|line| serde_json::from_str(line).unwrap())
-        .collect();
-    for entry in &mut entries {
-        if entry["message"]["role"] == "assistant" {
-            for block in entry["message"]["content"].as_array_mut().unwrap() {
-                if block["type"] == "toolCall" {
-                    block["name"] = "edit".into();
-                    block["arguments"] = serde_json::json!({"path":"saved file.txt", "edits":[{"oldText":"old", "newText":"new"}]});
+    // Saved reports use the same production link/open action as live reports.
+    // Node path.resolve is lexical, unlike filesystem canonicalize through `..`.
+    for case in [
+        "plain",
+        "symlink-parent",
+        "missing-parent",
+        "absolute-parent",
+        "root-and-dots",
+    ] {
+        let fixture = DisposableFixture::create();
+        let file = fixture.project_dir().join("saved file.txt");
+        let candidate = match case {
+            "plain" => "saved file.txt".to_owned(),
+            "symlink-parent" => "link/../saved file.txt".to_owned(),
+            "missing-parent" => "missing/../saved file.txt".to_owned(),
+            "absolute-parent" => {
+                format!("{}/link/../saved file.txt", fixture.project_dir().display())
+            }
+            "root-and-dots" => format!(
+                "/../../{}/missing/.././saved file.txt//",
+                fixture.project_dir().strip_prefix("/").unwrap().display()
+            ),
+            _ => unreachable!(),
+        };
+        let outside = fixture.root().join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(
+            outside.join("saved file.txt"),
+            "WRONG symlink-parent contents",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("deep"), fixture.project_dir().join("link"))
+            .unwrap();
+        assert!(!fixture.project_dir().join("missing").exists());
+        let history = install_spi031_history(&fixture);
+        let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for entry in &mut entries {
+            if entry["message"]["role"] == "assistant" {
+                for block in entry["message"]["content"].as_array_mut().unwrap() {
+                    if block["type"] == "toolCall" {
+                        block["name"] = "edit".into();
+                        block["arguments"] = serde_json::json!({"path":candidate, "edits":[{"oldText":"old", "newText":"new"}]});
+                    }
                 }
             }
+            if entry["message"]["role"] == "toolResult" {
+                entry["message"]["toolName"] = "edit".into();
+                // Deliberately no path in output; exact target comes from the
+                // correlated tool execution, not a result-text guess.
+                entry["message"]["content"] =
+                    serde_json::json!([{"type":"text", "text":"Completed edit"}]);
+            }
         }
-        if entry["message"]["role"] == "toolResult" {
-            entry["message"]["toolName"] = "edit".into();
-            // Deliberately no path in output; exact target comes from the
-            // correlated tool execution, not a result-text guess.
-            entry["message"]["content"] =
-                serde_json::json!([{"type":"text", "text":"Completed edit"}]);
-        }
+        std::fs::write(
+            &history,
+            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let original = std::fs::read(&history).unwrap();
+        std::fs::write(&file, "SPI036 live saved-file contents").unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == &format!("Open file: {candidate}")),
+            "{texts:?}"
+        );
+        let selector = Box::leak(format!("file-link-{candidate}").into_boxed_str());
+        spi030_click(cx, &mut vctx, selector);
+        let opened = read_a11y_texts(cx, *window);
+        assert!(
+            opened
+                .iter()
+                .any(|t| t == "SPI036 live saved-file contents"),
+            "case {case}: {opened:?}"
+        );
+        let resolved = format!("Resolved path: {}", file.canonicalize().unwrap().display());
+        assert!(
+            opened.iter().any(|t| t == &resolved),
+            "case {case}: {opened:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("saved file.txt")).unwrap(),
+            "WRONG symlink-parent contents"
+        );
+        spi030_click(cx, &mut vctx, "close-file-pane");
+        // Mouse focus stays on Close's prior position; focus the preceding tool
+        // toggle then use the production Tab/Enter path into its adjacent link.
+        spi030_click(cx, &mut vctx, "tool-toggle-2");
+        vctx.simulate_keystrokes("tab enter");
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "SPI036 live saved-file contents"),
+            "case {case}: {:?}",
+            read_a11y_texts(cx, *window)
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
     }
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
-    let original = std::fs::read(&history).unwrap();
-    let file = fixture.project_dir().join("saved file.txt");
-    std::fs::write(&file, "SPI036 live saved-file contents").unwrap();
-    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
-    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
-    spi030_click(cx, &mut vctx, "resume-pi-session");
-    spi030_click(cx, &mut vctx, "open-resume-0");
-    spi030_click(cx, &mut vctx, "confirm-resume");
-    let texts = read_a11y_texts(cx, *window);
-    assert!(
-        texts.iter().any(|t| t == "Open file: saved file.txt"),
-        "{texts:?}"
-    );
-    spi030_click(cx, &mut vctx, "file-link-saved file.txt");
-    assert!(
-        read_a11y_texts(cx, *window)
-            .iter()
-            .any(|t| t == "SPI036 live saved-file contents")
-    );
-    spi030_click(cx, &mut vctx, "close-file-pane");
-    // Mouse focus stays on Close's prior position; focus the preceding tool
-    // toggle then use the production Tab/Enter path into its adjacent link.
-    spi030_click(cx, &mut vctx, "tool-toggle-2");
-    vctx.simulate_keystrokes("tab enter");
-    settle_for_a11y(cx, &mut vctx);
-    assert!(
-        read_a11y_texts(cx, *window)
-            .iter()
-            .any(|t| t == "SPI036 live saved-file contents")
-    );
-    assert_eq!(std::fs::read(&history).unwrap(), original);
-    window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
 #[gpui::test]
