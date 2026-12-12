@@ -6943,8 +6943,13 @@ async fn spi032_deleted_worktree_history_stays_inspectable_and_cannot_send(
         serde_json::json!({"type":"session", "id":id, "cwd":worktree, "name":"SPI032 deleted worktree"}),
         serde_json::json!({"type":"message", "message":{"role":"user", "content":"SPI032 saved question"}}),
         serde_json::json!({"type":"message", "message":{"role":"assistant", "provider":"fixture", "model":"reasoner", "content":[
-            {"type":"text", "text":"SPI032 saved answer"}
+            {"type":"text", "text":"SPI032 saved answer"},
+            // Valid source histories can exceed the 4 MiB discovery response
+            // cap. Private thinking must neither block nor enter the transcript.
+            {"type":"thinking", "thinking":format!("SPI032 private thinking{}", "x".repeat(4 * 1024 * 1024))}
         ]}}),
+        serde_json::json!({"type":"custom_message", "content":"SPI032 visible notice", "display":true}),
+        serde_json::json!({"type":"custom_message", "content":"SPI032 hidden state", "display":false}),
     ];
     std::fs::write(
         &history,
@@ -6995,8 +7000,15 @@ async fn spi032_deleted_worktree_history_stays_inspectable_and_cannot_send(
     settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     // The surviving history is inspectable…
-    for expected in ["SPI032 saved question", "SPI032 saved answer"] {
+    for expected in [
+        "SPI032 saved question",
+        "SPI032 saved answer",
+        "SPI032 visible notice",
+    ] {
         assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    for hidden in ["SPI032 hidden state", "SPI032 private thinking"] {
+        assert!(!texts.iter().any(|t| t.contains(hidden)), "{texts:?}");
     }
     // …shown under the deleted worktree's path, never the project root…
     assert!(

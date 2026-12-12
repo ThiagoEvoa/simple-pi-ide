@@ -208,15 +208,29 @@ def main():
         observe('cancel creates no sidebar chat', lambda t: 'No chat selected' in t)
         list_and_choose('SPI031 IDE history')
         observe('confirm available again', lambda t: 'CLI writer closed — Open session' in t)
-        # Reject a missing original cwd rather than create/fall back to a new one.
+        # SPI-032 supersedes the missing-worktree rejection: import read-only,
+        # never recreate/fall back. A missing project itself still blocks discovery.
         moved = root / 'temporarily-moved-cwd'
         cwd.rename(moved)
         try:
             action('click', 'CLI writer closed — Open session')
-            observe('missing original cwd fails without importing or fallback', lambda t: 'Could not open Pi session' in t)
+            if args.shared:
+                observe('missing project blocks discovery without fallback', lambda t: 'Could not open Pi session' in t)
+            else:
+                observe('missing original worktree opens read-only without fallback', lambda t:
+                        'SPI031 IDEseed result:' in t and 'Missing working folder' in t
+                        and f'Effective working path: {cwd}' in t)
+                assert not cwd.exists()
+                close()
             assert ide_file.read_bytes() == ide_bytes and mapping.read_bytes() == binding_bytes
         finally:
             moved.rename(cwd)
+        if not args.shared:
+            start()
+            observe('restart after restoring original worktree', lambda t: 'No chat selected' in t)
+            action('click', 'SPI031 project')
+            list_and_choose('SPI031 IDE history')
+            observe('restored worktree handoff', lambda t: 'CLI writer closed — Open session' in t)
         models_path = root / 'agent/models.json'
         unavailable = json.loads(config['models.json'])
         unavailable['providers']['spi031-local']['models'] = [unavailable['providers']['spi031-local']['models'][0]]

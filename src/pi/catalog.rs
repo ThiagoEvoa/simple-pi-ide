@@ -14,6 +14,9 @@ pub(crate) struct SavedSession {
     pub saved_model: Option<PiModel>,
     pub explicit_model: Option<PiModel>,
     pub saved_thinking: Option<String>,
+    // Only requested for missing-folder handoffs; projected by Pi's SDK,
+    // never reconstructed from append-order records by the IDE.
+    pub history: Option<Vec<Value>>,
 }
 
 // Match Pi 1.9 assertValidSessionId, not the UUID-only identity used when
@@ -38,7 +41,7 @@ impl PiLaunch {
         checks: &PiChecks,
         cancelled: &AtomicBool,
     ) -> Result<Vec<SavedSession>, ()> {
-        self.catalog(project, state_dir, checks, cancelled, None)
+        self.catalog(project, state_dir, checks, cancelled, None, false)
     }
 
     pub(super) fn catalog(
@@ -48,6 +51,7 @@ impl PiLaunch {
         checks: &PiChecks,
         cancelled: &AtomicBool,
         selected: Option<&Path>,
+        include_history: bool,
     ) -> Result<Vec<SavedSession>, ()> {
         if !project.is_absolute() || !project.is_dir() || cancelled.load(Ordering::Acquire) {
             return Err(());
@@ -75,7 +79,7 @@ impl PiLaunch {
         }
         let node = self.find_executable("node").ok_or(())?;
         let request = serde_json::to_vec(
-            &json!({"project": project, "stateDir": state_dir, "selected": selected}),
+            &json!({"project": project, "stateDir": state_dir, "selected": selected, "includeHistory": include_history}),
         )
         .map_err(|_| ())?;
         let mut command = Command::new(node);
@@ -110,6 +114,15 @@ impl PiLaunch {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut written = 0;
         let mut output = Vec::new();
+        // Discovery/settings stay small. A missing-folder handoff carries the
+        // SDK projection of a source bounded to 32 MiB, plus JSON/row overhead.
+        // Keep that transport bounded without imposing the live RPC record cap
+        // on otherwise inspectable histories (including private thinking).
+        let output_limit = if include_history {
+            64 * 1024 * 1024
+        } else {
+            LIMIT
+        };
         while written < request.len() {
             if cancelled.load(Ordering::Acquire) || checks.is_closed() || Instant::now() >= deadline
             {
@@ -134,7 +147,7 @@ impl PiLaunch {
                 Ok(0) => break,
                 Ok(count) => {
                     output.extend_from_slice(&buffer[..count]);
-                    if output.len() > LIMIT {
+                    if output.len() > output_limit {
                         return Err(());
                     }
                 }
@@ -201,6 +214,10 @@ impl PiLaunch {
                     },
                     explicit_model: match row.get("explicitModel").filter(|v| !v.is_null()) {
                         Some(value) => Some(PiModel::parse(value).ok_or(())?),
+                        None => None,
+                    },
+                    history: match row.get("history") {
+                        Some(value) => Some(value.as_array().ok_or(())?.clone()),
                         None => None,
                     },
                     saved_thinking: row

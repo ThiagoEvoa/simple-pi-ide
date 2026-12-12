@@ -30,6 +30,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--actual-pi', type=Path, required=True)
     parser.add_argument('--app-binary', type=Path)
+    parser.add_argument('--projected-history', action='store_true',
+                        help='Exercise SDK branch, saved replacement and custom-message projection')
     parser.add_argument('--evidence-dir', type=Path, required=True)
     args = parser.parse_args()
     repo = Path(__file__).resolve().parents[1]
@@ -145,6 +147,16 @@ def main():
                              'model': receipt['model'], 'thinking': receipt['thinking']})
         save()
         cli_file = next((root / 'agent/sessions').rglob('*.jsonl'))
+        if args.projected_history:
+            # Resolve the SDK belonging to the supplied executable, not another
+            # global installation. Only this disposable fixture is rewritten.
+            package = next(parent for parent in args.actual_pi.resolve().parents
+                           if (parent / 'package.json').is_file()
+                           and json.loads((parent / 'package.json').read_text()).get('name')
+                           == '@earendil-works/pi-coding-agent')
+            subprocess.run([str(root / 'bin/node'), str(repo / 'tests/support/spi032_projected_history.mjs'),
+                            str(package / 'dist/index.js'), str(cli_file),
+                            str(args.evidence_dir / 'sdk-expected-context.json')], check=True)
         cli_header = json.loads(cli_file.read_text().splitlines()[0])
         cli_bytes = cli_file.read_bytes()
         # Saved IDE association (SPI-029/030 ownership record) ties the
@@ -168,9 +180,17 @@ def main():
                 f'Working folder: {worktree} (missing)' in t
                 and 'The saved working folder no longer exists.' in t)
         action('click', 'CLI writer closed — Open session')
-        observe('deleted worktree history opens read-only', lambda t:
-                'SPI032 native SPI032seed' in t and 'SPI032 SPI032seed result:' in t
-                and f'Effective working path: {worktree}' in t and 'Missing working folder' in t)
+        expected = ['SPI032 revised saved question', 'SPI032 alternate branch chosen',
+                    'SPI032 visible extension notice'] if args.projected_history else [
+                    'SPI032 native SPI032seed', 'SPI032 SPI032seed result:']
+        tree = observe('deleted worktree history opens read-only', lambda t:
+                       all(text in t for text in expected)
+                       and f'Effective working path: {worktree}' in t and 'Missing working folder' in t)
+        if args.projected_history:
+            for absent in ['SPI032 native SPI032seed', 'SPI032 SPI032seed result:',
+                           'SPI032 hidden extension state']:
+                assert absent not in tree, f'Non-visible or abandoned history rendered: {absent}'
+            assert tree.index(expected[0]) < tree.index(expected[1]) < tree.index(expected[2])
         # A draft cannot reach Pi: guidance appears and Send changes nothing.
         type_draft('SPI032 draft that must not send')
         observe('missing-folder send guidance', lambda t: 'saved working folder is missing' in t)

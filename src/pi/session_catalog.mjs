@@ -29,7 +29,7 @@ try {
         input += chunk;
         if (input.length > 65536) throw new Error('request too large');
     }
-    const { project, stateDir, selected } = JSON.parse(input);
+    const { project, stateDir, selected, includeHistory } = JSON.parse(input);
     if (!absolute(project) || !absolute(stateDir)) throw new Error('invalid paths');
     const owner = await canonical(project);
     const associations = new Map();
@@ -83,11 +83,12 @@ try {
                 // Read again at handoff so settings/ownership cannot be a stale row.
                 const info = await stat(path);
                 if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error('history too large');
-                const content = await readFile(path, 'utf8');
+                const content = await readFile(path);
                 if (content.length > 32 * 1024 * 1024) throw new Error('history too large');
-                const entries = parseSessionEntries(content);
-                const header = entries.find(e => e.type === 'session');
-                if (header?.id !== session.id || await canonical(header.cwd) !== cwd) throw new Error('history changed');
+                const entries = parseSessionEntries(content.toString('utf8'));
+                const header = entries[0];
+                if (header?.type !== 'session' || entries.filter(e => e.type === 'session').length !== 1
+                    || header.id !== session.id || await canonical(header.cwd) !== cwd) throw new Error('history changed');
                 const memory = SessionManager.inMemory(cwd, undefined, entries);
                 const branch = memory.getBranch();
                 const context = memory.buildSessionContext();
@@ -100,6 +101,10 @@ try {
                     savedModel: model ? {provider: model.provider, id: model.modelId} : null,
                     explicitModel: change ? {provider: change.provider, id: change.modelId} : null,
                     savedThinking: branch.some(e => e.type === 'thinking_level_change') ? context.thinkingLevel : null,
+                    // The same SDK context used by live get_messages: active
+                    // ancestry, compaction, custom messages and saved edits.
+                    // No writable SessionManager or AgentSession is opened.
+                    ...(includeHistory ? { history: context.messages } : {}),
                 };
             }
             rows.set(path, {

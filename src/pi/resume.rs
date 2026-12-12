@@ -9,7 +9,8 @@ pub(crate) struct ResumedSession {
 
 /// SPI-032: a resumed history either keeps a live Pi session or stays
 /// inspectable as a read-only transcript when its saved working folder is
-/// gone. The history-only variant never spawns Pi and never writes. Both
+/// gone. The history-only variant uses only the in-memory SDK, never a Pi
+/// conversation, and never writes. Both
 /// payloads are boxed so neither variant dwarfs the other.
 pub(crate) enum ResumeOutcome {
     Session(Box<ResumedSession>),
@@ -33,7 +34,14 @@ impl PiLaunch {
         // Refresh association, file, cwd and saved settings after the explicit
         // handoff, rather than trusting a possibly stale discovery result.
         let mut saved = self
-            .catalog(project, state_dir, checks, cancelled, Some(&selected.path))?
+            .catalog(
+                project,
+                state_dir,
+                checks,
+                cancelled,
+                Some(&selected.path),
+                !selected.cwd.is_dir(),
+            )?
             .into_iter()
             .find(|row| {
                 row.id == selected.id && row.path == selected.path && row.cwd == selected.cwd
@@ -43,11 +51,11 @@ impl PiLaunch {
             return Err(());
         }
         // SPI-032: a saved working folder that no longer exists must not block
-        // inspection. Read the surviving history from its file instead of
+        // inspection. Use the refreshed SDK-projected history instead of
         // launching Pi there: never recreate the folder, never fall back to
         // the project root, and never open a child that could receive a prompt.
         if !saved.cwd.is_dir() {
-            let history = self.read_saved_history(&saved)?;
+            let history = transcript_history(saved.history.take().ok_or(())?)?;
             if cancelled.load(Ordering::Acquire) {
                 return Err(());
             }
@@ -101,62 +109,19 @@ impl PiLaunch {
             saved,
         })))
     }
-
-    /// SPI-032: read a saved session's surviving history when its working
-    /// folder is missing. A pure read of the history file — no Pi child, no
-    /// writes — so nothing can be sent to or through Pi.
-    fn read_saved_history(
-        &self,
-        saved: &SavedSession,
-    ) -> Result<Vec<(String, TranscriptEntry)>, ()> {
-        // Same bounded read as the discovery adapter's selected-history check.
-        const LIMIT: u64 = 32 * 1024 * 1024;
-        let metadata = std::fs::metadata(&saved.path).map_err(|_| ())?;
-        if !metadata.is_file() || metadata.len() > LIMIT {
-            return Err(());
-        }
-        let content = std::fs::read(&saved.path).map_err(|_| ())?;
-        if content.len() as u64 > LIMIT {
-            return Err(());
-        }
-        let text = std::str::from_utf8(&content).map_err(|_| ())?;
-        let mut messages = Vec::new();
-        let mut header = false;
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let entry: Value = serde_json::from_str(line).map_err(|_| ())?;
-            match entry.get("type").and_then(Value::as_str) {
-                Some("session") => {
-                    // The refreshed catalog row and the file must still
-                    // describe the same session before anything is shown.
-                    if header || entry.get("id").and_then(Value::as_str) != Some(saved.id.as_str())
-                    {
-                        return Err(());
-                    }
-                    header = true;
-                }
-                Some("message") => messages.push(entry.get("message").cloned().ok_or(())?),
-                // Other record types (selection changes, unknown metadata)
-                // do not contribute transcript text.
-                _ => {}
-            }
-        }
-        if !header {
-            return Err(());
-        }
-        transcript_history(messages)
-    }
 }
 
 /// Build the inspectable transcript from Pi message records. Shared by the
-/// live RPC resume and SPI-032's file-only read so both apply the same
+/// live RPC resume and SPI-032's read-only SDK projection so both apply the same
 /// policy (no images or private thinking/opaque metadata in the transcript).
 fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEntry)>, ()> {
     let mut history: Vec<(String, TranscriptEntry)> = Vec::new();
     for message in messages {
         let role = message["role"].as_str().ok_or(())?;
+        // Pi custom messages may participate in context without being visible.
+        if role == "custom" && message["display"] == false {
+            continue;
+        }
         if role == "toolResult" {
             let id = message["toolCallId"].as_str().ok_or(())?;
             if let Some((_, TranscriptEntry::Tool(tool))) = history
