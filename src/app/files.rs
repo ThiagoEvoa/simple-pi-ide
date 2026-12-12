@@ -1,5 +1,6 @@
 //! Explicit text paths (SPI-035) and confirmed Pi write/edit targets (SPI-036).
-//! HEAD-to-disk net changes (SPI-037). No prose inference, watching, editor, shell expansion, or
+//! HEAD-to-disk net changes (SPI-037), new files/content fallback (SPI-038).
+//! No prose inference, watching, editor, shell expansion, or
 //! writes. Filesystem work stays off UI.
 use super::*;
 use std::collections::BTreeMap;
@@ -44,6 +45,7 @@ struct FileSnapshot {
 
 struct WorkingChanges {
     head: String,
+    new_file: bool,
     rows: Vec<ChangeRow>,
     truncated: bool,
 }
@@ -55,7 +57,9 @@ struct ChangeRow {
 }
 
 impl WorkingChanges {
-    fn new(head: String, baseline: &str, disk: &str) -> Self {
+    fn new(head: String, baseline: Option<&str>, disk: &str) -> Self {
+        let new_file = baseline.is_none();
+        let baseline = baseline.unwrap_or_default();
         let diff = similar::TextDiff::configure()
             .timeout(Duration::from_millis(250))
             .diff_lines(baseline, disk);
@@ -113,6 +117,7 @@ impl WorkingChanges {
         }
         Self {
             head,
+            new_file,
             rows,
             truncated,
         }
@@ -120,11 +125,12 @@ impl WorkingChanges {
 
     fn render(&self) -> gpui::Div {
         div().flex().flex_col().min_w_0()
+            .when(self.new_file, |d| d.child(text!("New file (not in HEAD)")))
             .child(div().child(text!(format!("Baseline: HEAD {}", self.head))))
             .child(div().flex().w_full()
                 .child(div().flex_1().min_w(px(210.)).child(text!("HEAD")))
                 .child(div().flex_1().min_w(px(210.)).child(text!("On disk"))))
-            .when(self.rows.is_empty(), |d| d.child(text!("No net changes against HEAD.")))
+            .when(self.new_file && self.rows.is_empty(), |d| d.child(text!("(Empty file)")))
             .when(self.truncated, |d| d.child(text!("Diff display limited to 1000 rows and 2000 characters per line. Use an external viewer for the complete changes.")))
             .children(self.rows.iter().enumerate().map(|(index, row)| {
                 div().id(("working-change-row", index)).flex().w_full().items_stretch()
@@ -506,7 +512,19 @@ impl RootView {
             let changes =
                 crate::worktree::head_file(&resolved, &tools_base, &launch, MAX_FILE_BYTES).map(
                     |baseline| {
-                        baseline.map(|(head, baseline)| WorkingChanges::new(head, &baseline, &text))
+                        baseline.and_then(|baseline| {
+                            // Unchanged files use their complete current contents,
+                            // not an empty diff (even if the index still differs).
+                            if baseline.text.as_deref() == Some(text.as_str()) {
+                                None
+                            } else {
+                                Some(WorkingChanges::new(
+                                    baseline.head,
+                                    baseline.text.as_deref(),
+                                    &text,
+                                ))
+                            }
+                        })
                     },
                 );
             Ok::<_, String>((resolved, FileSnapshot { text, changes }))

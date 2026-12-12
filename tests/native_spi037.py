@@ -163,7 +163,8 @@ def main():
         close_pane()
         target_a.write_text(baseline)
         open_relative()
-        tree = observe('staged edit reversed on disk has no net diff', lambda t: 'No net changes against HEAD.' in t)
+        tree = observe('staged edit reversed on disk shows current contents without a diff',
+                       lambda t: baseline in t and 'Working tree changes' not in t)
         assert 'STAGED' not in tree and 'UNSTAGED' not in tree
         assert git_at(cwd_a, 'show', ':relative.txt') == index_a
         close_pane()

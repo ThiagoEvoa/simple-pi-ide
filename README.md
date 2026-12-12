@@ -15,6 +15,39 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## New files and content fallback (SPI-038)
+
+Open an untracked file through an **Open file: …** link. When its own checkout
+has an applicable HEAD commit, the read-only pane shows **New file (not in
+HEAD)** and its current lines as additions against an absent baseline. Empty
+new files are explicitly labeled. As with tracked changes, the comparison is
+against HEAD, not the index: a staged addition is also new relative to HEAD.
+
+Unchanged files show their full current contents, without an empty diff. Files
+outside Git, files in unborn repositories, and files opened when Git or an
+applicable commit is unavailable also show current contents without a diff or
+new-file label. A failed baseline lookup can include a local diagnostic. An
+external path or nested checkout uses its own repository, never the chat's HEAD.
+This adds no editing, staging or automatic refresh controls.
+
+Acceptance (disposable projects/profile; actual macOS UI, Git and installed Pi
+with a controlled loopback text model, not a remote provider):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+for case in git non-git no-git unborn; do
+  python3 -B tests/native_spi038.py --actual-pi /opt/homebrew/bin/pi --case "$case" --evidence-dir "/tmp/spi038-native-$case"
+done
+cargo test --locked --test behavior spi038
+```
+
+Native checks open untracked/empty-new, unchanged, non-Git, missing-Git and
+unborn files through production transcript links. They also cover an external
+non-Git file and a nested unborn repository from a chat with a valid HEAD,
+check new-file column geometry, and assert unchanged file bytes/index/config
+and a surviving sentinel process. Scripted-Pi GPUI checks add a literal
+pathspec-like new filename in a new subdirectory. No VoiceOver claim is made.
+
 ## Tracked working tree changes (SPI-037)
 
 Open a tracked file through any **Open file: …** link. Its read-only pane shows
@@ -24,8 +57,8 @@ not staged and unstaged diffs stacked together. Changes are not attributed to
 the selected chat. The baseline SHA and resolved file path identify the snapshot.
 
 Staging one edit and leaving another unstaged shows both net edits once.
-Staging an edit then reversing it on disk shows **No net changes against HEAD**,
-even while the index still differs. Each file's resolved checkout supplies its
+Staging an edit then reversing it on disk shows the full current contents
+without a diff (SPI-038), even while the index still differs. Each file's resolved checkout supplies its
 own HEAD, including linked worktrees and absolute paths into other checkouts;
 no fallback to the parent project's HEAD or the IDE process cwd is used.
 
@@ -37,10 +70,9 @@ line alignment run off the UI thread, never invoking filters, external diffs,
 or a shell. The index and project files are not changed.
 
 This remains a **snapshot on activation**: reopen a link to read again. It adds
-no watcher, editor, staging control or new-file classification (SPI-038/039 are
-separate cards). The existing plain viewer remains for files absent from HEAD
-and non-Git paths; a baseline read failure is explained alongside current
-contents, never shown as a clean diff. Each input is limited to 4 MiB; the diff
+no watcher, editor or staging control. SPI-038 adds new-file classification
+and current-content fallback as described above; a baseline read failure is
+explained alongside current contents, never shown as a clean diff. Each input is limited to 4 MiB; the diff
 display is explicitly capped at 1000 rows and 2000 characters per line. Very
 expensive alignments may be coarser after a 250 ms alignment deadline, without
 omitting changes except the explicitly labeled display cap.

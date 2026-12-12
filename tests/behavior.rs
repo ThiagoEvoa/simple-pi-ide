@@ -7479,9 +7479,7 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     click_link("relative.txt", cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
-        texts
-            .iter()
-            .any(|t| t == "SPI035 isolated content\nsecond line"),
+        texts.iter().any(|t| t == "1 + SPI035 isolated content"),
         "{texts:?}"
     );
     assert!(
@@ -7490,6 +7488,8 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
             .any(|t| t == &format!("Resolved path: {}", cwd.join("relative.txt").display()))
     );
     assert!(texts.iter().any(|t| t == "Read-only file pane"));
+    assert!(texts.iter().any(|t| t == "New file (not in HEAD)"));
+    assert!(texts.iter().any(|t| t == "2 + second line ⟪no newline⟫"));
     vctx.simulate_input("MUST NOT EDIT");
     settle_for_a11y(cx, &mut vctx);
     assert_eq!(
@@ -7522,7 +7522,11 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     spi030_click(cx, &mut vctx, "close-file-pane");
     click_link("gone.txt", cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
-    assert!(texts.iter().any(|t| t == "disappearing content"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "1 + disappearing content ⟪no newline⟫")
+    );
     assert!(
         texts
             .iter()
@@ -7545,7 +7549,7 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
         assert!(
             !texts
                 .iter()
-                .any(|t| t == "SPI035 outside content" || t == "private content")
+                .any(|t| t == "SPI035 outside content" || t == "1 + private content ⟪no newline⟫")
         );
         spi030_click(cx, &mut vctx, "close-file-pane");
     }
@@ -7558,7 +7562,7 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
-            .any(|t| t == "private content")
+            .any(|t| t == "1 + private content ⟪no newline⟫")
     );
     assert_eq!(
         std::fs::read_to_string(&external).unwrap(),
@@ -7569,7 +7573,7 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     assert!(
         !texts
             .iter()
-            .any(|t| t == "Read-only file pane" || t == "private content")
+            .any(|t| t == "Read-only file pane" || t == "1 + private content ⟪no newline⟫")
     );
     let composer = vctx.debug_bounds("chat-composer").unwrap();
     vctx.simulate_click(composer.center(), gpui::Modifiers::none());
@@ -7577,7 +7581,11 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
     click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
     settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
-    assert!(texts.iter().any(|t| t == "private content"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "1 + private content ⟪no newline⟫")
+    );
     assert!(!texts.iter().any(|t| t == "Other chat independent draft"));
     spi030_click(cx, &mut vctx, "close-file-pane");
     click_sidebar_item(cx, &mut vctx, "unsent-chat-1");
@@ -7990,7 +7998,16 @@ async fn spi036_successful_reported_paths_open_live_contents_in_their_chat(
             1,
             "{opened:?}"
         );
-        assert!(opened.iter().any(|t| t == expected), "{opened:?}");
+        let visible = if path.starts_with(&cwd) {
+            assert!(
+                opened.iter().any(|t| t == "New file (not in HEAD)"),
+                "{opened:?}"
+            );
+            format!("1 + {expected} ⟪no newline⟫")
+        } else {
+            expected.to_owned()
+        };
+        assert!(opened.iter().any(|t| t == &visible), "{opened:?}");
         assert!(opened.iter().any(|t| t == &format!("Resolved path: {}", path.canonicalize().unwrap().display())), "{opened:?}");
         assert!(!opened.iter().any(|t| t == "WRONG parent content"));
         spi030_click(cx, &mut vctx, "close-file-pane");
@@ -8269,11 +8286,9 @@ async fn spi037_head_to_disk_net_changes_ignore_index_and_stay_with_each_worktre
     std::fs::write(&path_a, baseline).unwrap();
     spi030_click(cx, &mut vctx, "file-link-nested/compare.txt");
     let texts = read_a11y_texts(cx, *window);
-    assert!(
-        texts.iter().any(|t| t == "No net changes against HEAD."),
-        "{texts:?}"
-    );
+    assert!(texts.iter().any(|t| t == baseline), "{texts:?}");
     assert!(!texts.iter().any(|t| t.contains("STAGED")));
+    assert!(!texts.iter().any(|t| t == "Working tree changes"));
     assert_eq!(spi037_git(&cwd_a, &["show", ":nested/compare.txt"]), index);
     // Open the equivalent relative path through a second chat/worktree.
     std::fs::write(&path_a, "first WORKTREE A\nretained\nlast HEAD\n").unwrap();
@@ -8488,4 +8503,136 @@ async fn spi037_literal_paths_newlines_large_baselines_and_unavailable_baselines
     assert_eq!(spi037_git(&cwd, &["diff", "--cached", "--raw"]), index);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
+}
+
+// SPI-038 drives the production Send / Open file path with actual disposable
+// Git repositories. Only the external Pi text response is scripted.
+#[gpui::test]
+async fn spi038_untracked_is_new_and_inapplicable_diffs_show_current_contents(
+    cx: &mut TestAppContext,
+) {
+    for variant in [
+        "untracked",
+        "empty-new",
+        "unchanged",
+        "non-git",
+        "no-git",
+        "unborn",
+        "external-non-git",
+        "nested-unborn",
+    ] {
+        let fixture = DisposableFixture::create();
+        let has_head = !matches!(variant, "non-git" | "unborn");
+        let disk = if variant == "empty-new" {
+            ""
+        } else {
+            "SPI038 current contents\nsecond line\n"
+        };
+        if has_head {
+            dirty_git_fixture(&fixture);
+        } else if variant == "unborn" {
+            fixture_git(&fixture, &["init", "-b", "unborn-fixture"]);
+        }
+        if matches!(variant, "unchanged" | "no-git") {
+            std::fs::write(fixture.project_dir().join("visible.txt"), disk).unwrap();
+            fixture_git(&fixture, &["add", "visible.txt"]);
+            fixture_git(&fixture, &["commit", "-m", "Disposable SPI038 baseline"]);
+        }
+        install_inspecting_pi(&fixture, "print('Ready')");
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        if variant == "no-git" {
+            std::fs::remove_file(fixture.root().join("bin/git")).unwrap();
+        }
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        vctx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1100.)));
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        let cwd = std::path::PathBuf::from(
+            texts
+                .iter()
+                .find_map(|t| t.strip_prefix("Effective working path: "))
+                .unwrap(),
+        );
+        let path = match variant {
+            "external-non-git" => fixture.root().join("outside.txt"),
+            "nested-unborn" => {
+                let nested = cwd.join("nested-repository");
+                std::fs::create_dir(&nested).unwrap();
+                spi037_git(&nested, &["init", "-b", "unborn-fixture"]);
+                nested.join("visible.txt")
+            }
+            // Literal pathspec punctuation and a new subdirectory absent in HEAD.
+            "untracked" => {
+                std::fs::create_dir(cwd.join("new folder")).unwrap();
+                cwd.join("new folder/:(glob)*.txt")
+            }
+            _ => cwd.join("visible.txt"),
+        };
+        std::fs::write(&path, disk).unwrap();
+        let index = if has_head {
+            Some(spi037_git(&cwd, &["diff", "--cached", "--raw"]))
+        } else {
+            None
+        };
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+        vctx.simulate_keystrokes("cmd-a");
+        vctx.simulate_input(&format!("Open `{}`", path.display()));
+        spi030_click(cx, &mut vctx, "send-message");
+        let selector: &'static str =
+            Box::leak(format!("file-link-{}", path.display()).into_boxed_str());
+        spi030_click(cx, &mut vctx, selector);
+        let texts = read_a11y_texts(cx, *window);
+        let is_new = matches!(variant, "untracked" | "empty-new");
+        assert_eq!(
+            texts.iter().any(|t| t == "New file (not in HEAD)"),
+            is_new,
+            "{variant}: {texts:?}"
+        );
+        assert_eq!(
+            texts.iter().any(|t| t == "Working tree changes"),
+            is_new,
+            "{variant}: {texts:?}"
+        );
+        if is_new {
+            let head = spi037_git(&cwd, &["rev-parse", "HEAD"]);
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t == &format!("Baseline: HEAD {}", head.trim())),
+                "{variant}: {texts:?}"
+            );
+            if !disk.is_empty() {
+                assert!(
+                    texts.iter().any(|t| t == "1 + SPI038 current contents"),
+                    "{variant}: {texts:?}"
+                );
+            }
+            assert!(
+                !texts.iter().any(|t| t.contains("− SPI038")),
+                "{variant}: {texts:?}"
+            );
+        } else {
+            assert!(texts.iter().any(|t| t == disk), "{variant}: {texts:?}");
+            assert!(
+                texts.iter().any(|t| t == "Read-only file contents"),
+                "{variant}: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.starts_with("Baseline: HEAD") || t == "On disk"),
+                "{variant}: {texts:?}"
+            );
+        }
+        // Typing into the pane cannot edit the file or become a stage action.
+        vctx.simulate_input("MUST_NOT_EDIT_SPI038");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), disk);
+        if let Some(index) = index {
+            assert_eq!(spi037_git(&cwd, &["diff", "--cached", "--raw"]), index);
+        }
+        eprintln!("SPI038 {variant}: new={is_new}; current contents and index preserved");
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
 }
