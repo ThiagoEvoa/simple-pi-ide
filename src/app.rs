@@ -375,6 +375,9 @@ struct Chat {
     // SPI-045: the fork selector and its confirmation own the idle
     // conversation until their background answers return it.
     fork_pending: bool,
+    // Fork outcomes outlive the dismissible selector, especially when Pi may
+    // have created a session but identity/history/binding could not be verified.
+    fork_notice: Option<String>,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -481,6 +484,7 @@ impl Chat {
             session_info_pending: false,
             tree_pending: false,
             fork_pending: false,
+            fork_notice: None,
             pi_selections: None,
             pi_selection_error: None,
             next_model: None,
@@ -1712,6 +1716,7 @@ impl RootView {
         chat.checking_pi = true;
         chat.readiness = None;
         chat.run_error = None;
+        chat.fork_notice = None;
         chat.completed_pi = false;
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
@@ -2500,7 +2505,9 @@ impl RootView {
                                     })))))
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
-                            .child(text!(activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.")))),
+                            .child(text!(if chat.connection_lost && chat.fork_notice.is_some() {
+                                "Send unavailable: this connection was closed. See the fork outcome below for recovery."
+                            } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.") }))),
                 )
                 .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
@@ -2523,6 +2530,12 @@ impl RootView {
                         .id("pi-run-complete").role(gpui::Role::Status)
                         .child(text!("Pi response complete."))
                         .debug_selector(|| "pi-run-complete".to_string()),
+                ))
+                .when_some(chat.fork_notice.as_ref(), |view, notice| view.child(
+                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .id("pi-fork-outcome").role(gpui::Role::Status)
+                        .child(text!(notice.clone()))
+                        .debug_selector(|| "pi-fork-outcome".to_string()),
                 ))
                 .when(run_error.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))

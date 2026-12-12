@@ -10101,6 +10101,31 @@ fn spi045_actual_pi_delayed_fork_quit_waits_for_binding_or_recovery() {
     }
 }
 
+#[test]
+#[ignore = "requires macOS GUI/Accessibility, actual Pi, and a built production binary"]
+fn spi045_actual_pi_dismissed_pending_fork_retains_recovery_with_and_without_quit() {
+    for quit in [false, true] {
+        let evidence = std::env::temp_dir().join(format!(
+            "spi045-native-dismissed-quit-{quit}-{}",
+            std::process::id()
+        ));
+        let mut command = std::process::Command::new("python3");
+        command
+            .args(["-B", "tests/native_spi045.py", "--actual-pi"])
+            .arg(std::env::var_os("SPI_ACTUAL_PI").unwrap_or_else(|| "/opt/homebrew/bin/pi".into()))
+            .args(["--dismiss-pending-fork", "--evidence-dir"])
+            .arg(&evidence);
+        if quit {
+            command.args(["--quit-during-fork", "unconfirmed"]);
+        }
+        assert!(
+            command.status().unwrap().success(),
+            "native evidence: {}",
+            evidence.display()
+        );
+    }
+}
+
 #[gpui::test]
 async fn spi045_failed_fork_read_keeps_source_and_can_retry(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
@@ -10180,6 +10205,13 @@ async fn spi045_partially_completed_fork_closes_connection_without_retrying_or_s
         // session, create another fork, or silently start a new conversation.
         vctx.simulate_keystrokes("enter");
         spi030_click(cx, &mut vctx, "close-fork");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(
+                |t| t.contains("Pi may have created a new session. This connection was closed")
+            ),
+            "{failure}: recovery lost on dismissal: {texts:?}"
+        );
         spi030_click(cx, &mut vctx, "chat-composer");
         vctx.simulate_input("SPI045 uncertain session must not send");
         spi030_click(cx, &mut vctx, "send-message");

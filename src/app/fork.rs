@@ -165,6 +165,7 @@ impl RootView {
             return;
         };
         chat.fork_pending = true;
+        chat.fork_notice = None;
         if let Some(dialog) = &mut self.fork_dialog {
             dialog.confirming = true;
             dialog.warning = None;
@@ -213,6 +214,14 @@ impl RootView {
                 };
                 chat.fork_pending = false;
                 chat.session = session;
+                // The chat owns the outcome even if Escape removed its selector
+                // or Quit/Stay Open changes which modal is visible.
+                chat.fork_notice = match &guard {
+                    ForkGuard::GuardFailed(error) => Some(error.message().to_owned()),
+                    ForkGuard::Cancelled => Some(FORK_CANCELED_NOTICE.to_owned()),
+                    ForkGuard::Failed(failure) => Some(failure.message().to_owned()),
+                    ForkGuard::NeedsApproval(_) | ForkGuard::Forked(_) => None,
+                };
                 // A confirmed fork is a one-shot operation: the chat now holds
                 // the distinct forked session, so the selector closes (the same
                 // shape the resume chooser uses on success).
@@ -241,24 +250,17 @@ impl RootView {
                 } else if matches!(&guard, ForkGuard::Failed(ForkFailure::Unconfirmed)) {
                     chat.history_key = None;
                     chat.connection_lost = true;
+                    chat.completed_pi = false;
+                    chat.run_stopped = false;
                 }
                 if let Some(dialog) = &mut this.fork_dialog
                     && dialog.project == project
                     && dialog.id == id
                 {
                     dialog.confirming = false;
-                    match guard {
-                        ForkGuard::NeedsApproval(cwd) => dialog.warning = Some(cwd),
-                        ForkGuard::GuardFailed(error) => {
-                            dialog.notice = Some(error.message().to_owned())
-                        }
-                        ForkGuard::Cancelled => {
-                            dialog.notice = Some(FORK_CANCELED_NOTICE.to_owned())
-                        }
-                        ForkGuard::Forked(_) => {}
-                        ForkGuard::Failed(failure) => {
-                            dialog.notice = Some(failure.message().to_owned())
-                        }
+                    dialog.notice = chat.fork_notice.clone();
+                    if let ForkGuard::NeedsApproval(cwd) = guard {
+                        dialog.warning = Some(cwd);
                     }
                 }
                 if close {
