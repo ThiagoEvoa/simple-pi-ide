@@ -9046,7 +9046,7 @@ async fn spi040_browsing_wraps_scrolls_and_dismissal_stays_with_its_chat(cx: &mu
         settle_for_a11y(cx, &mut vctx);
         let last = matches!(key, "end" | "up");
         let label = if last {
-            "/quit · Quit — not wired yet · selected"
+            "/quit · Quit · selected"
         } else {
             "/model · Model picker · selected"
         };
@@ -10831,4 +10831,45 @@ async fn spi048_copy_click_writes_response_without_sending_or_changing_history(
     );
     assert_eq!(std::fs::read(&history).unwrap(), original);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// SPI-049: /quit is a built-in command that routes through the same
+// application quit action as the menu. From an idle chat the guard settles
+// immediately, the command draft is consumed, the chooser resets, and nothing
+// is ever delivered to Pi. The busy-run acceptance (run A active + idle chat
+// B -> /quit -> Stay Open / Stop Runs and Quit) lives in tests/native_spi049.py:
+// the backend scheduler runs the owned Pi child to completion, so it cannot
+// hold a run busy across the guard the way a native window can.
+#[gpui::test]
+async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    // Replace the seeded draft with the /quit command draft.
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/quit");
+    settle_for_a11y(cx, &mut vctx);
+    // Activation is the same user-facing path as the menu quit.
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    // The command draft is consumed and the chooser resets.
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert!(
+        vctx.debug_bounds("slash-chooser").is_none(),
+        "the chooser must reset after activating /quit"
+    );
+    // Nothing was delivered to Pi: the command draft was never sent.
+    assert!(
+        !fixture.root().join("inbox.json").exists(),
+        "the /quit draft must never reach the Pi boundary"
+    );
+    // The idle quit settled inside the harness (the platform quit is a no-op
+    // here) and the production window remains intact and usable.
+    assert!(
+        vctx.debug_bounds("chat-composer").is_some(),
+        "the app must remain usable after an idle /quit"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
 }
