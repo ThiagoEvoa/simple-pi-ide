@@ -1,14 +1,19 @@
 //! Bounded, read-only session discovery through the installed Pi SDK.
 use super::*;
 
+#[derive(Clone)]
 pub(crate) struct SavedSession {
     pub id: String,
     pub path: PathBuf,
+    pub launch_path: PathBuf,
     pub cwd: PathBuf,
     pub title: String,
     pub modified: String,
     pub messages: u64,
     pub associated: bool,
+    pub saved_model: Option<PiModel>,
+    pub explicit_model: Option<PiModel>,
+    pub saved_thinking: Option<String>,
 }
 
 // Match Pi 1.9 assertValidSessionId, not the UUID-only identity used when
@@ -32,6 +37,17 @@ impl PiLaunch {
         state_dir: &Path,
         checks: &PiChecks,
         cancelled: &AtomicBool,
+    ) -> Result<Vec<SavedSession>, ()> {
+        self.catalog(project, state_dir, checks, cancelled, None)
+    }
+
+    pub(super) fn catalog(
+        &self,
+        project: &Path,
+        state_dir: &Path,
+        checks: &PiChecks,
+        cancelled: &AtomicBool,
+        selected: Option<&Path>,
     ) -> Result<Vec<SavedSession>, ()> {
         if !project.is_absolute() || !project.is_dir() || cancelled.load(Ordering::Acquire) {
             return Err(());
@@ -58,8 +74,10 @@ impl PiLaunch {
             return Err(());
         }
         let node = self.find_executable("node").ok_or(())?;
-        let request = serde_json::to_vec(&json!({"project": project, "stateDir": state_dir}))
-            .map_err(|_| ())?;
+        let request = serde_json::to_vec(
+            &json!({"project": project, "stateDir": state_dir, "selected": selected}),
+        )
+        .map_err(|_| ())?;
         let mut command = Command::new(node);
         command
             .current_dir(project)
@@ -160,6 +178,10 @@ impl PiLaunch {
                 if !valid_pi_session_id(&id) || !path.is_absolute() || path.file_name().is_none() {
                     return Err(());
                 }
+                let launch_path = PathBuf::from(string("launchPath")?);
+                if !launch_path.is_absolute() {
+                    return Err(());
+                }
                 let cwd = PathBuf::from(string("cwd")?);
                 if !cwd.is_absolute() {
                     return Err(());
@@ -167,11 +189,24 @@ impl PiLaunch {
                 Ok(SavedSession {
                     id,
                     path,
+                    launch_path,
                     cwd,
                     title: string("title")?,
                     modified: string("modified")?,
                     messages: row["messages"].as_u64().ok_or(())?,
                     associated: row["associated"].as_bool().ok_or(())?,
+                    saved_model: match row.get("savedModel").filter(|v| !v.is_null()) {
+                        Some(value) => Some(PiModel::parse(value).ok_or(())?),
+                        None => None,
+                    },
+                    explicit_model: match row.get("explicitModel").filter(|v| !v.is_null()) {
+                        Some(value) => Some(PiModel::parse(value).ok_or(())?),
+                        None => None,
+                    },
+                    saved_thinking: row
+                        .get("savedThinking")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
                 })
             })
             .collect()

@@ -1,7 +1,7 @@
 // Read-only Pi 1.9 SDK adapter. No AgentSession, extensions, prompts or history
 // writes. The SDK's listAll(dir) silently skips I/O/parse failures, so verify
 // discovery completeness before treating a result as an empty project.
-import { readdir, readFile, realpath, access } from 'node:fs/promises';
+import { readdir, readFile, realpath, access, stat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -29,7 +29,7 @@ try {
         input += chunk;
         if (input.length > 65536) throw new Error('request too large');
     }
-    const { project, stateDir } = JSON.parse(input);
+    const { project, stateDir, selected } = JSON.parse(input);
     if (!absolute(project) || !absolute(stateDir)) throw new Error('invalid paths');
     const owner = await canonical(project);
     const associations = new Map();
@@ -43,7 +43,7 @@ try {
         }
         associations.set(record.session_id, record);
     }
-    const { SessionManager, SettingsManager, getAgentDir } = await import(pathToFileURL(process.argv[1]).href);
+    const { SessionManager, SettingsManager, getAgentDir, parseSessionEntries } = await import(pathToFileURL(process.argv[1]).href);
     // Match Pi CLI's startup session-dir precedence; no credentials/resources
     // are loaded and no trust is granted by this read-only settings lookup.
     const settings = SettingsManager.create(owner);
@@ -76,12 +76,41 @@ try {
                     || await canonical(binding.effective_cwd) !== cwd) throw new Error('association mismatch');
             } else if (cwd !== owner || resolve(dir) !== resolve(projectDir)) continue;
             const path = await canonical(session.path);
+            if (selected && path !== await canonical(selected)) continue;
+            let saved = {};
+            if (selected) {
+                // SDK projection, not an IDE history parser or writable manager.
+                // Read again at handoff so settings/ownership cannot be a stale row.
+                const info = await stat(path);
+                if (!info.isFile() || info.size > 32 * 1024 * 1024) throw new Error('history too large');
+                const content = await readFile(path, 'utf8');
+                if (content.length > 32 * 1024 * 1024) throw new Error('history too large');
+                const entries = parseSessionEntries(content);
+                const header = entries.find(e => e.type === 'session');
+                if (header?.id !== session.id || await canonical(header.cwd) !== cwd) throw new Error('history changed');
+                const memory = SessionManager.inMemory(cwd, undefined, entries);
+                const branch = memory.getBranch();
+                const context = memory.buildSessionContext();
+                // Physical responses can supersede an older selection (CLI
+                // fallback). A registered virtual model is the exception;
+                // resolve that classification through Pi's catalog at handoff.
+                const change = branch.findLast(e => e.type === 'model_change');
+                const model = context.model;
+                saved = {
+                    savedModel: model ? {provider: model.provider, id: model.modelId} : null,
+                    explicitModel: change ? {provider: change.provider, id: change.modelId} : null,
+                    savedThinking: branch.some(e => e.type === 'thinking_level_change') ? context.thinkingLevel : null,
+                };
+            }
             rows.set(path, {
                 id: session.id, path, cwd,
+                // Keep the original spelling for immutable SPI-029 bindings;
+                // canonical path remains the discovery/dedup identity.
+                launchPath: binding?.session_file ?? path,
                 title: display(session.name) || display(session.firstMessage) || 'Untitled Pi session',
                 modified: new Date(session.modified).toISOString(),
                 messages: session.messageCount,
-                associated: !!binding,
+                associated: !!binding, ...saved,
             });
         }
     }

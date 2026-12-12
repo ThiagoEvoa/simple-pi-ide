@@ -19,6 +19,7 @@ use serde_json::{Value, json};
 use crate::session_association::SessionIdentity;
 
 mod catalog;
+mod resume;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
 
 /// How the Pi child inherits its environment. Normal app launches inherit all
@@ -158,7 +159,17 @@ impl PiLaunch {
         checks: &PiChecks,
         persistent: bool,
     ) -> Result<PiSession, Readiness> {
-        // Only prepare(run) may launch a conversation that can submit prompts.
+        self.open_inner(cwd, checks, persistent, None)
+    }
+
+    fn open_inner(
+        &self,
+        cwd: &Path,
+        checks: &PiChecks,
+        persistent: bool,
+        saved: Option<&SavedSession>,
+    ) -> Result<PiSession, Readiness> {
+        // A restored history uses its original cwd; New Chat prepares isolation.
         // A restored relative path must never resolve against the app's cwd.
         if !cwd.is_absolute() || !cwd.is_dir() {
             return Err(Readiness::WorkingFolderUnavailable);
@@ -179,6 +190,17 @@ impl PiLaunch {
             .stderr(Stdio::null());
         if !persistent {
             command.arg("--no-session");
+        }
+        if let Some(saved) = saved {
+            command.arg("--session").arg(&saved.launch_path);
+            // Explicit saved intent prevents Pi's automatic unavailable-model
+            // fallback from silently changing the next resumed turn.
+            if let Some(model) = &saved.saved_model {
+                command.args(["--provider", &model.provider, "--model", &model.id]);
+            }
+            if let Some(level) = &saved.saved_thinking {
+                command.args(["--thinking", level]);
+            }
         }
         self.configure_command(&mut command);
         // Spawn and register under the same lock as shutdown. Once closing
@@ -204,6 +226,8 @@ impl PiLaunch {
             directory,
             selections: None,
             identity: None,
+            history_key: None,
+            resumed: false,
             process: PiProcess {
                 checks: checks.clone(),
                 id,
@@ -259,6 +283,18 @@ impl Readiness {
     }
 }
 
+/// Pi may allocate a history lazily beneath a symlinked custom store. Resolve
+/// the existing ancestor even before the file/parent exists, off the UI thread,
+/// so discovery's canonical path and an active chat share the same writer key.
+fn history_file_key(path: &Path) -> PathBuf {
+    for ancestor in path.ancestors() {
+        if let Ok(canonical) = ancestor.canonicalize() {
+            return canonical.join(path.strip_prefix(ancestor).unwrap_or(path));
+        }
+    }
+    path.to_path_buf()
+}
+
 /// The pipe fields drop before the process guard, requesting EOF before reap.
 /// Kept in the chat between sends; all RPC I/O runs on the background executor.
 pub(crate) struct PiSession {
@@ -270,6 +306,8 @@ pub(crate) struct PiSession {
     directory: std::fs::Metadata,
     process: PiProcess,
     identity: Option<SessionIdentity>,
+    pub(crate) history_key: Option<(String, PathBuf)>,
+    resumed: bool,
     selections: Option<PiSelections>,
 }
 
@@ -280,6 +318,11 @@ impl PiSession {
     /// A failed save keeps the conversation idle for retry, never sends first
     /// and attempts to repair ownership afterward.
     pub(crate) fn bind(&self, state_dir: &Path, project: &Path) -> Result<(), Readiness> {
+        // Custom CLI IDs have no UUID-only IDE binding. Their cwd ownership
+        // was revalidated by discovery; the open chat still retains its key.
+        if self.resumed && self.identity.is_none() {
+            return Ok(());
+        }
         self.identity
             .as_ref()
             .ok_or(Readiness::AssociationUnavailable)?
@@ -494,6 +537,7 @@ impl PiSession {
         }
         let mut state = None;
         let mut models = None;
+        let mut virtual_models = Vec::new();
         let mut levels = None;
         loop {
             let record = self.read(deadline).map_err(readiness_error)?;
@@ -523,6 +567,15 @@ impl PiSession {
                     );
                 }
                 Some("ide-models") => {
+                    virtual_models = record
+                        .pointer("/data/models")
+                        .and_then(Value::as_array)
+                        .ok_or(Readiness::CheckFailed)?
+                        .iter()
+                        .filter(|model| model["api"] == "pi-virtual")
+                        .map(PiModel::parse)
+                        .collect::<Option<Vec<_>>>()
+                        .ok_or(Readiness::CheckFailed)?;
                     models = Some(
                         record
                             .pointer("/data/models")
@@ -549,10 +602,24 @@ impl PiSession {
                 _ => unreachable!(),
             }
             if let (Some(state), Some(models), Some(levels)) = (&state, &models, &levels) {
+                let key = state
+                    .get("sessionId")
+                    .and_then(Value::as_str)
+                    .zip(state.get("sessionFile").and_then(Value::as_str))
+                    .filter(|(_, path)| Path::new(path).is_absolute())
+                    .map(|(id, path)| (id.to_owned(), history_file_key(Path::new(path))));
+                if self.resumed && self.history_key.is_some() && self.history_key != key {
+                    return Err(Readiness::AssociationUnavailable);
+                }
                 let identity = SessionIdentity::from_state(state);
                 if self.identity.is_some() && self.identity != identity {
                     return Err(Readiness::AssociationUnavailable);
                 }
+                self.history_key = if identity.is_some() || self.resumed {
+                    key
+                } else {
+                    None
+                };
                 self.identity = identity;
                 let model = match state.get("model").filter(|v| !v.is_null()) {
                     Some(value) => Some(PiModel::parse(value).ok_or(Readiness::CheckFailed)?),
@@ -567,6 +634,7 @@ impl PiSession {
                     model,
                     thinking,
                     models: models.clone(),
+                    virtual_models,
                     levels: levels.clone(),
                 });
             }
@@ -1170,6 +1238,7 @@ pub(crate) struct PiSelections {
     pub(crate) model: Option<PiModel>,
     pub(crate) thinking: Option<String>,
     pub(crate) models: Vec<PiModel>,
+    pub(crate) virtual_models: Vec<PiModel>,
     pub(crate) levels: Vec<String>,
 }
 
