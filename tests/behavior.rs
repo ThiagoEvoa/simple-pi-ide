@@ -10601,3 +10601,123 @@ fn spi046_actual_pi_native_clone_cancellation_and_shared_folder_warning() {
         .unwrap();
     assert!(status.success(), "native evidence: {}", evidence.display());
 }
+
+// SPI-047: production slash/dialog boundary, scripted external Pi only.
+#[gpui::test]
+async fn spi047_compact_collects_optional_input_and_reports_only_validated_outcomes(
+    cx: &mut TestAppContext,
+) {
+    for mode in [
+        "success",
+        "compact-fail",
+        "compact-malformed",
+        "compact-disconnect",
+    ] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi045_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        spi045_slash(cx, &mut vctx, "/compact");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(texts.iter().any(|t| t == "Compact Pi session"), "{texts:?}");
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        if mode != "success" {
+            std::fs::write(fixture.root().join(mode), "").unwrap();
+        }
+        spi045_slash(cx, &mut vctx, "/compact");
+        vctx.simulate_input("Keep the SPI047 marker");
+        spi030_click(cx, &mut vctx, "confirm-compact");
+        let texts = read_a11y_texts(cx, *window);
+        let completed = texts
+            .iter()
+            .any(|t| t.starts_with("Pi completed compaction."));
+        assert_eq!(completed, mode == "success", "{mode}: {texts:?}");
+        if mode == "success" {
+            let saved = std::fs::read_to_string(&history).unwrap();
+            assert!(saved.contains("Keep the SPI047 marker"), "{saved}");
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("SPI047 actual boundary summary")),
+                "{texts:?}"
+            );
+        } else {
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("could not confirm compaction")
+                        || t.contains("Pi could not compact")),
+                "{texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.contains("synthetic-private-diagnostic"))
+            );
+        }
+        spi030_click(cx, &mut vctx, "close-compact");
+        if matches!(mode, "compact-malformed" | "compact-disconnect") {
+            spi030_click(cx, &mut vctx, "chat-composer");
+            vctx.simulate_input("SPI047 must not send through uncertain connection");
+            spi030_click(cx, &mut vctx, "send-message");
+            assert_eq!(std::fs::read(&history).unwrap(), original);
+            let texts = read_a11y_texts(cx, *window);
+            assert!(
+                texts.iter().any(|t| t.contains("connection was closed")),
+                "{texts:?}"
+            );
+        } else if mode == "compact-fail" {
+            std::fs::remove_file(fixture.root().join(mode)).unwrap();
+            spi045_slash(cx, &mut vctx, "/compact");
+            // Blank instructions use Pi's default, not a synthetic prompt.
+            spi030_click(cx, &mut vctx, "confirm-compact");
+            assert!(
+                read_a11y_texts(cx, *window)
+                    .iter()
+                    .any(|t| t.starts_with("Pi completed compaction."))
+            );
+            let saved = std::fs::read_to_string(&history).unwrap();
+            assert!(!saved.contains("/compact"));
+            assert!(saved.contains("SPI047 actual boundary summary: "));
+        }
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi047_compact_without_session_preserves_unsent_command(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi045_history(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi045_slash(cx, &mut vctx, "/compact");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("/compact is unavailable: this chat has no open Pi session")),
+        "{texts:?}"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "/compact", 8);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[test]
+#[ignore = "requires native macOS accessibility and a supported actual Pi 1.9 executable"]
+fn spi047_actual_pi_native_compaction_error_and_cli_reopen() {
+    let evidence = std::env::temp_dir().join(format!("spi047-native-{}", std::process::id()));
+    let status = std::process::Command::new("python3")
+        .args(["-B", "tests/native_spi047.py", "--actual-pi"])
+        .arg(std::env::var_os("SPI_ACTUAL_PI").expect("set SPI_ACTUAL_PI to supported Pi 1.9"))
+        .arg("--evidence-dir")
+        .arg(&evidence)
+        .status()
+        .unwrap();
+    assert!(status.success(), "native evidence: {}", evidence.display());
+}

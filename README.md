@@ -15,6 +15,37 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Compact a session (SPI-047)
+
+In an idle open Pi session, enter `/compact`, optionally enter summary
+instructions in the graphical field, then confirm **Compact session now**.
+Blank input uses Pi's default. Escape/Close cancels before confirmation.
+The existing shared-folder run guard requires explicit Continue if another IDE
+run is active there. While compaction runs, Send/session actions and dismissal
+are blocked; Quit waits for the actual result. The RPC has a five-minute deadline.
+
+Completion displays only Pi's validated summary and reported tokens-before,
+not invented savings or a replacement transcript. Pi errors (including an empty
+or already compacted session) never become success. If the result is uncertain,
+the connection closes: reopen the saved session in Pi before retrying. Outcomes
+remain visible after closing the dialog. Pi alone writes compaction history.
+
+Acceptance (native macOS UI, actual **Pi 1.9.x**, disposable loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+cargo test --locked --test behavior spi047
+python3 -B tests/native_spi047.py --actual-pi /path/to/pi-1.9 --evidence-dir /tmp/spi047-native
+```
+
+Native assertions cover optional input delivered to the real model adapter,
+forced provider failure without success, shared-folder cancel/explicit approval,
+progress/Escape/Quit/Stay Open, an actual saved compaction, and CLI export plus
+`--print --session` reopening with the saved summary in model context. Scripted
+production-action tests additionally cover blank input, unavailable sessions,
+malformed/lost replies, closed uncertain connections, and retry after rejection.
+No remote-provider, VoiceOver or Pi 1.10 catalog compatibility claim.
+
 ## Clone a session (SPI-046)
 
 In an idle populated Pi session, enter `/clone`, then confirm **Clone session
@@ -100,8 +131,8 @@ Enter/Space or clicking an option confirms. Only confirmation changes settings
 and consumes the originating slash draft. Esc cancels, preserving settings and
 the exact draft, and returns focus to the composer; Ctrl-Space reopens the slash
 chooser. A newer draft edited while the picker is open is never consumed.
-`/resume`, `/name`, `/session`, `/tree`, `/fork` and `/clone` open their dedicated
-graphical flows (SPI-042–046). `/compact`, `/copy` and `/quit` still
+`/resume`, `/name`, `/session`, `/tree`, `/fork`, `/clone` and `/compact` open their dedicated
+graphical flows (SPI-042–047). `/copy` and `/quit` still
 say **not wired yet**. There is no terminal emulator or arbitrary
 extension-command execution.
 

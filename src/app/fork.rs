@@ -67,8 +67,8 @@ impl RootView {
         };
         // The read-only RPC keeps its idle conversation exclusive until the
         // background answer returns it; sending stays unavailable meanwhile.
-        chat.fork_pending = true;
-        chat.copy_operation = "fork";
+        chat.session_operation_pending = true;
+        chat.session_operation = "fork";
         self.fork_dialog = Some(ForkDialog {
             project: project.clone(),
             id,
@@ -96,7 +96,7 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.fork_pending = false;
+                chat.session_operation_pending = false;
                 chat.session = session;
                 if let Some(dialog) = &mut this.fork_dialog
                     && dialog.project == project
@@ -203,9 +203,9 @@ impl RootView {
         let Some(mut session) = chat.session.take() else {
             return;
         };
-        chat.fork_pending = true;
-        chat.copy_operation = if cloning { "clone" } else { "fork" };
-        chat.fork_notice = None;
+        chat.session_operation_pending = true;
+        chat.session_operation = if cloning { "clone" } else { "fork" };
+        chat.session_notice = None;
         if let Some(dialog) = &mut self.fork_dialog {
             dialog.confirming = true;
             dialog.warning = None;
@@ -257,11 +257,11 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.fork_pending = false;
+                chat.session_operation_pending = false;
                 chat.session = session;
                 // The chat owns the outcome even if Escape removed its selector
                 // or Quit/Stay Open changes which modal is visible.
-                chat.fork_notice = match &guard {
+                chat.session_notice = match &guard {
                     ForkGuard::GuardFailed(error) => Some(error.message().to_owned()),
                     ForkGuard::Cancelled => Some(if cloning { "You canceled the clone at Pi's confirmation. No new session was created; the source session is unchanged.".to_owned() } else { FORK_CANCELED_NOTICE.to_owned() }),
                     ForkGuard::Failed(failure) => Some(if cloning { failure.message().replace("fork", "clone") } else { failure.message().to_owned() }),
@@ -303,7 +303,7 @@ impl RootView {
                     && dialog.id == id
                 {
                     dialog.confirming = false;
-                    dialog.notice = chat.fork_notice.clone();
+                    dialog.notice = chat.session_notice.clone();
                     if let ForkGuard::NeedsApproval(cwd) = guard {
                         dialog.warning = Some(cwd);
                     }
