@@ -293,7 +293,7 @@ impl RootView {
                         format!(
                             "{} · {} entries · current position: {}",
                             if branching { "branching history" } else { "single branch" },
-                            tree.nodes.len(),
+                            tree.rows().len(),
                             if leaf_id.is_empty() { "unknown".to_owned() } else { leaf_id }
                         )
                     )))
