@@ -10,7 +10,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/resume", "Resume session"),
     ("/name", "Rename session"),
     ("/session", "Session information"),
-    ("/tree", "History tree — not wired yet"),
+    ("/tree", "History tree"),
     ("/fork", "Fork session — not wired yet"),
     ("/clone", "Clone session — not wired yet"),
     ("/compact", "Compact session — not wired yet"),
@@ -201,6 +201,28 @@ impl RootView {
                     ),
                     _ => unreachable!("guarded above"),
                 });
+                cx.notify();
+            }
+            return;
+        }
+        if command == "/tree" {
+            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            if session_ready {
+                // Same draft consumption as /resume: the graphical history-tree
+                // selector owns the flow, and activating never sends the
+                // command text. Confirming uses Pi's supported navigation
+                // operation; canceling never changes the history position.
+                chat.message.clear();
+                chat.slash = Chooser::default();
+                self.show_tree(cx);
+            } else {
+                // The unavailable explanation follows the existing
+                // unwired-command pattern: the command draft and chooser stay
+                // visible with the notice, and a command draft can never be
+                // sent.
+                chat.slash.notice = Some(format!(
+                    "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
+                ));
                 cx.notify();
             }
             return;
