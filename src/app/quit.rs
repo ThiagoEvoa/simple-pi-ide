@@ -38,7 +38,7 @@ impl RootView {
         self.quit_dialog = None;
         // A retained Resume chooser restores its own focus when rendered.
         // Never focus a composer that is absent behind that modal.
-        if self.resume_chooser.is_none() {
+        if self.resume_chooser.is_none() && self.rename_dialog.is_none() {
             self.composer_focus.focus(window, cx);
         }
         cx.notify();
@@ -66,6 +66,16 @@ impl RootView {
                     .filter(|chat| chat.is_busy())
                     .map(|chat| (path.clone(), chat.id))
             })
+            .collect();
+        let rename_targets: Vec<_> = targets
+            .iter()
+            .filter(|(path, id)| {
+                self.chats
+                    .get(path)
+                    .and_then(|chats| chats.iter().find(|c| c.id == *id))
+                    .is_some_and(|chat| chat.renaming)
+            })
+            .cloned()
             .collect();
         for (path, id) in &targets {
             if let Some(chat) = self
@@ -96,7 +106,7 @@ impl RootView {
                                 failures.push(format!("Chat {} ({})", id + 1, path.display()));
                                 continue;
                             };
-                            if chat.checking_pi {
+                            if chat.checking_pi || chat.renaming {
                                 pending.push(label.clone());
                                 continue;
                             }
@@ -112,7 +122,10 @@ impl RootView {
                                 {
                                     failures.push(label.clone());
                                 }
-                            } else if !chat.run_stopped && !chat.completed_pi {
+                            } else if !chat.run_stopped
+                                && !chat.completed_pi
+                                && !rename_targets.contains(&(path.clone(), *id))
+                            {
                                 // EOF/protocol failure is not cancellation confirmation.
                                 failures.push(label.clone());
                             }
@@ -159,7 +172,10 @@ impl RootView {
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let dialog = self.quit_dialog.as_ref().unwrap();
         let can_retry = !dialog.stopping || !dialog.failures.is_empty();
-        let status = if !dialog.failures.is_empty() {
+        let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
+        let status = if renaming && dialog.failures.is_empty() {
+            "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()
+        } else if !dialog.failures.is_empty() {
             format!(
                 "Could not confirm stop — keep the app open. Affected chats:\n{}\nRetry Stop Runs and Quit, or Stay Open.",
                 dialog.failures.join("\n")

@@ -7050,3 +7050,196 @@ async fn spi032_deleted_worktree_history_stays_inspectable_and_cannot_send(
     );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+/// The visible rename action owns its draft; cancelling or a Pi rejection must
+/// leave both the sidebar's confirmed title and history unchanged.
+#[gpui::test]
+async fn spi033_rename_confirm_cancel_and_failure_retain_confirmed_name(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi033_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "rename-chat");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Resume fixture")
+    );
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("  SPI033 renamed 🦀  ");
+    spi030_click(cx, &mut vctx, "confirm-rename");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "SPI033 renamed 🦀"), "{texts:?}");
+    let confirmed = std::fs::read(&history).unwrap();
+    assert!(String::from_utf8_lossy(&confirmed).contains("SPI033 renamed 🦀"));
+    spi030_click(cx, &mut vctx, "rename-chat");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("Cancelled replacement");
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), confirmed);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI033 renamed 🦀")
+    );
+    spi030_click(cx, &mut vctx, "rename-chat");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("   ");
+    spi030_click(cx, &mut vctx, "confirm-rename");
+    assert_eq!(std::fs::read(&history).unwrap(), confirmed);
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input(&"x".repeat(1025));
+    spi030_click(cx, &mut vctx, "confirm-rename");
+    assert_eq!(std::fs::read(&history).unwrap(), confirmed);
+    let save = vctx.debug_bounds("confirm-rename").unwrap();
+    assert!(save.origin.y >= gpui::px(0.) && save.bottom() <= gpui::px(640.));
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("Failed replacement");
+    std::fs::write(fixture.root().join("rename-fail"), "").unwrap();
+    spi030_click(cx, &mut vctx, "confirm-rename");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Pi could not save the name"))
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), confirmed);
+    spi030_click(cx, &mut vctx, "cancel-rename");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI033 renamed 🦀")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi033_unconfirmed_or_changed_identity_requires_reopen_without_optimistic_title(
+    cx: &mut TestAppContext,
+) {
+    for failure in ["rename-disconnect", "rename-wrong-name", "resume-wrong-id"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        std::fs::write(
+            fixture.root().join("bin/pi"),
+            include_str!("support/spi033_rpc.py"),
+        )
+        .unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        spi030_click(cx, &mut vctx, "rename-chat");
+        vctx.simulate_keystrokes("cmd-a");
+        vctx.simulate_input("SPI033 possibly saved");
+        std::fs::write(fixture.root().join(failure), "").unwrap();
+        vctx.simulate_keystrokes("enter");
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Could not confirm the rename")),
+            "{failure}: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("synthetic-private-diagnostic"))
+        );
+        // The write may have committed; explicitly distinguish this from a
+        // rejected write, and never retry or advertise it without confirmation.
+        assert!(
+            std::fs::read_to_string(&history)
+                .unwrap()
+                .contains("SPI033 possibly saved")
+        );
+        spi030_click(cx, &mut vctx, "cancel-rename");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Resume fixture in Disposable project" || t == "Resume fixture"),
+            "{texts:?}"
+        );
+        assert!(!texts.iter().any(|t| t.contains("SPI033 possibly saved")));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Pi's conversation is no longer verified"))
+        );
+        let before = std::fs::read(&history).unwrap();
+        spi030_click(cx, &mut vctx, "chat-composer");
+        vctx.simulate_input("Do not send on an uncertain stream");
+        spi030_click(cx, &mut vctx, "send-message");
+        assert_eq!(std::fs::read(&history).unwrap(), before);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "Do not send on an uncertain stream")
+        );
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi033_keyboard_cancel_and_rejected_save_retry_preserve_confirmed_title(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi033_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    let original = std::fs::read(&history).unwrap();
+    spi030_click(cx, &mut vctx, "rename-chat");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("SPI033 cancelled by keyboard");
+    // Input -> Save -> Cancel; Enter on Cancel must not bubble into Save.
+    vctx.simulate_keystrokes("tab tab enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Rename Pi session")
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    spi030_click(cx, &mut vctx, "rename-chat");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("SPI033 retry name");
+    std::fs::write(fixture.root().join("rename-fail"), "").unwrap();
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    std::fs::remove_file(fixture.root().join("rename-fail")).unwrap();
+    // Error recovery returns focus to the same intact rename draft.
+    vctx.simulate_keystrokes("tab space");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI033 retry name")
+    );
+    assert!(
+        std::fs::read_to_string(&history)
+            .unwrap()
+            .contains("SPI033 retry name")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
