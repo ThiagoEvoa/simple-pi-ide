@@ -10,6 +10,9 @@ pub(super) struct QuitDialog {
     stopping: bool,
     failures: Vec<String>,
     pending: Vec<String>,
+    // Retain forks present when Quit was requested, including those that
+    // settle while the user is deciding whether to stop and close.
+    fork_targets: Vec<(PathBuf, u64)>,
 }
 
 impl RootView {
@@ -18,7 +21,20 @@ impl RootView {
             return;
         }
         if self.chats.values().flatten().any(Chat::is_busy) {
-            self.quit_dialog = Some(QuitDialog::default());
+            let fork_targets = self
+                .chats
+                .iter()
+                .flat_map(|(path, chats)| {
+                    chats
+                        .iter()
+                        .filter(|chat| chat.fork_pending)
+                        .map(|chat| (path.clone(), chat.id))
+                })
+                .collect();
+            self.quit_dialog = Some(QuitDialog {
+                fork_targets,
+                ..QuitDialog::default()
+            });
             cx.notify();
         } else {
             self.finish_quit(cx);
@@ -56,11 +72,14 @@ impl RootView {
         }
         dialog.stopping = true;
         dialog.failures.clear();
+        // Unlike model-run flags, these targets describe the operation that
+        // opened this guard, even if it just finished behind the dialog.
+        let fork_targets = dialog.fork_targets.clone();
         self.quit_generation += 1;
         let generation = self.quit_generation;
         // Capture every busy chat, not just the selected project. Readiness is
         // included: when it dispatches a run below, that run is stopped too.
-        let targets: Vec<_> = self
+        let mut targets: Vec<_> = self
             .chats
             .iter()
             .flat_map(|(path, chats)| {
@@ -70,6 +89,11 @@ impl RootView {
                     .map(|chat| (path.clone(), chat.id))
             })
             .collect();
+        for target in &fork_targets {
+            if !targets.contains(target) {
+                targets.push(target.clone());
+            }
+        }
         let operation_targets: Vec<_> = targets
             .iter()
             .filter(|(path, id)| {
@@ -113,8 +137,24 @@ impl RootView {
                                 failures.push(format!("Chat {} ({})", id + 1, path.display()));
                                 continue;
                             };
-                            if chat.checking_pi || chat.renaming || chat.deleting {
+                            if chat.checking_pi
+                                || chat.renaming
+                                || chat.deleting
+                                || chat.fork_pending
+                            {
                                 pending.push(label.clone());
+                                continue;
+                            }
+                            if fork_targets.contains(&(path.clone(), *id)) {
+                                // fork_pending clears only after identity/history
+                                // refresh and binding (or an honest failure) have
+                                // returned to the UI. Uncertain forks close their
+                                // connection; keep the recovery notice reachable.
+                                if chat.connection_lost {
+                                    failures.push(format!(
+                                        "{label} — Could not confirm the fork. Stay Open to see recovery details."
+                                    ));
+                                }
                                 continue;
                             }
                             if chat.run_state == RunState::Running {
@@ -181,10 +221,13 @@ impl RootView {
         let can_retry = !dialog.stopping || !dialog.failures.is_empty();
         let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
         let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
+        let forking = self.chats.values().flatten().any(|chat| chat.fork_pending);
         let status = if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {
             "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()
+        } else if forking && dialog.failures.is_empty() {
+            "Still waiting for Pi to finish the fork and verify its session, history and project binding. Stay Open, or Stop Runs and Quit to wait before closing. A confirmed fork cannot be cancelled.".to_string()
         } else if !dialog.failures.is_empty() {
             format!(
                 "Could not confirm stop — keep the app open. Affected chats:\n{}\nRetry Stop Runs and Quit, or Stay Open.",
@@ -195,6 +238,8 @@ impl RootView {
                 "Stopping runs — waiting for every chat to confirm. The app will stay open until all runs stop.\n{}",
                 dialog.pending.join("\n")
             )
+        } else if !dialog.fork_targets.is_empty() {
+            "Pi returned a fork result. Stay Open to inspect it, or Stop Runs and Quit to check whether the fork was verified before closing.".to_string()
         } else {
             "Runs are active. Stay Open to let them continue, or Stop Runs and Quit. Partial output and file writes are retained.".to_string()
         };

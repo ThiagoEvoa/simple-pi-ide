@@ -11,7 +11,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/name", "Rename session"),
     ("/session", "Session information"),
     ("/tree", "History tree"),
-    ("/fork", "Fork session — not wired yet"),
+    ("/fork", "Fork session"),
     ("/clone", "Clone session — not wired yet"),
     ("/compact", "Compact session — not wired yet"),
     ("/copy", "Copy response — not wired yet"),
@@ -215,6 +215,28 @@ impl RootView {
                 chat.message.clear();
                 chat.slash = Chooser::default();
                 self.show_tree(cx);
+            } else {
+                // The unavailable explanation follows the existing
+                // unwired-command pattern: the command draft and chooser stay
+                // visible with the notice, and a command draft can never be
+                // sent.
+                chat.slash.notice = Some(format!(
+                    "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
+                ));
+                cx.notify();
+            }
+            return;
+        }
+        if command == "/fork" {
+            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            if session_ready {
+                // Same draft consumption as /resume: the graphical fork
+                // selector owns the flow, and activating never sends the
+                // command text. Confirming uses Pi's supported fork operation;
+                // canceling never creates a session or changes the source.
+                chat.message.clear();
+                chat.slash = Chooser::default();
+                self.show_fork(cx);
             } else {
                 // The unavailable explanation follows the existing
                 // unwired-command pattern: the command draft and chooser stay

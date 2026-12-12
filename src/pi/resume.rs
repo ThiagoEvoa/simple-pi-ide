@@ -192,7 +192,10 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
 }
 
 impl PiSession {
-    fn resume_messages(&mut self, deadline: Instant) -> Result<Vec<(String, TranscriptEntry)>, ()> {
+    pub(super) fn resume_messages(
+        &mut self,
+        deadline: Instant,
+    ) -> Result<Vec<(String, TranscriptEntry)>, ()> {
         self.write(
             json!({"id":"ide-resume-messages", "type":"get_messages"}),
             deadline,

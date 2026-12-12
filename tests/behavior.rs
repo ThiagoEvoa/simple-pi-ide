@@ -9822,3 +9822,520 @@ async fn spi044_tree_command_without_open_session_is_an_honest_notice(cx: &mut T
     assert_composer_text_and_caret(cx, &mut vctx, &window, "/tree", 5);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+// SPI-045: drive the production slash/selector/send controls. Only Pi's external
+// executable/SDK boundary is scripted; filesystem, guard, session ownership and
+// all UI behavior are real. Native actual-Pi evidence is recorded separately.
+fn install_spi045_history(fixture: &DisposableFixture) -> std::path::PathBuf {
+    let history = install_spi031_history(fixture);
+    let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    entries.push(serde_json::json!({"type":"message", "message":{
+        "role":"user", "content":"SPI045 selected second question"
+    }}));
+    // Explicit entry IDs and parents make the fixture's fork-before contract
+    // independent of how production happens to render the selected row.
+    for (index, entry) in entries.iter_mut().enumerate().skip(1) {
+        entry["id"] = serde_json::json!(format!("turn-{index}"));
+        entry["parentId"] = if index == 1 {
+            serde_json::Value::Null
+        } else {
+            serde_json::json!(format!("turn-{}", index - 1))
+        };
+    }
+    std::fs::write(
+        &history,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi045_rpc.py"),
+    )
+    .unwrap();
+    history
+}
+
+fn spi045_slash(cx: &mut TestAppContext, vctx: &mut VisualTestContext, command: &str) {
+    spi030_click(cx, vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input(command);
+    settle_for_a11y(cx, vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, vctx);
+}
+
+fn spi045_session_files(history: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let mut files: Vec<_> = std::fs::read_dir(history.parent().unwrap())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+        .collect();
+    files.sort();
+    files
+}
+
+#[gpui::test]
+async fn spi045_cancel_selector_and_pi_cancellation_create_no_session(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi045_slash(cx, &mut vctx, "/fork");
+    let texts = read_a11y_texts(cx, *window);
+    for expected in [
+        "Fork session",
+        "Row 1: fork point. SPI031 saved question",
+        "Row 2: fork point. SPI045 selected second question",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    vctx.simulate_keystrokes("down escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("fork-row-0").is_none());
+    assert_eq!(spi045_session_files(&history), vec![history.clone()]);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    // A real Pi extension can also veto session_before_fork. Surface that
+    // answer honestly and preserve the source, then allow an ordinary retry.
+    std::fs::write(fixture.root().join("fork-cancel"), "").unwrap();
+    spi045_slash(cx, &mut vctx, "/fork");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("No new session was created; the source session is unchanged.")),
+        "{texts:?}"
+    );
+    assert_eq!(spi045_session_files(&history), vec![history.clone()]);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    spi030_click(cx, &mut vctx, "close-fork");
+    std::fs::remove_file(fixture.root().join("fork-cancel")).unwrap();
+    spi045_slash(cx, &mut vctx, "/session");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Session ID: 00000000-0000-4000-8000-000000000031")
+    );
+    assert!(!fixture.root().join("state/worktrees").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi045_confirm_creates_distinct_session_preserving_source_project_cwd_and_no_worktree(
+    cx: &mut TestAppContext,
+) {
+    spi045_assert_second_row_fork(cx, None).await;
+}
+
+#[gpui::test]
+async fn spi045_tab_to_second_row_enter_retains_transcript_and_files(cx: &mut TestAppContext) {
+    spi045_assert_second_row_fork(cx, Some("tab tab enter")).await;
+}
+
+#[gpui::test]
+async fn spi045_tab_to_second_row_space_retains_transcript_and_files(cx: &mut TestAppContext) {
+    spi045_assert_second_row_fork(cx, Some("tab tab space")).await;
+}
+
+#[gpui::test]
+async fn spi045_tab_then_arrows_confirm_the_visible_selection(cx: &mut TestAppContext) {
+    // Navigate from the focused row, not cursor 0; Enter must not reactivate
+    // the row left behind by arrow navigation.
+    for keys in [
+        "tab down enter",
+        "tab tab up down enter",
+        "tab home end enter",
+    ] {
+        spi045_assert_second_row_fork(cx, Some(keys)).await;
+    }
+}
+
+// Pointer selection and focused-row activation must produce the same retained
+// transcript, persisted session and continuation through production UI actions.
+async fn spi045_assert_second_row_fork(cx: &mut TestAppContext, keys: Option<&str>) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi045_slash(cx, &mut vctx, "/fork");
+    if let Some(keys) = keys {
+        vctx.simulate_keystrokes(keys);
+    } else {
+        spi030_click(cx, &mut vctx, "fork-row-1");
+        vctx.simulate_keystrokes("enter");
+    }
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("fork-row-0").is_none());
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    let fork_texts = read_a11y_texts(cx, *window);
+    for retained in ["SPI031 saved question", "SPI031 saved answer"] {
+        assert!(
+            fork_texts.iter().any(|t| t == retained),
+            "missing {retained}: {fork_texts:?}"
+        );
+    }
+    assert!(
+        !fork_texts
+            .iter()
+            .any(|t| t == "SPI045 selected second question"),
+        "fork must display its own history, not the source's later turn: {fork_texts:?}"
+    );
+    let files = spi045_session_files(&history);
+    assert_eq!(files.len(), 2);
+    let fork = files.iter().find(|p| **p != history).unwrap();
+    let fork_before_send = std::fs::read(fork).unwrap();
+    let fork_text = String::from_utf8(fork_before_send.clone()).unwrap();
+    let header: serde_json::Value =
+        serde_json::from_str(fork_text.lines().next().unwrap()).unwrap();
+    assert_ne!(header["id"], "00000000-0000-4000-8000-000000000031");
+    assert_eq!(
+        header["cwd"],
+        fixture
+            .project_dir()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    assert_eq!(
+        header["parentSession"],
+        history.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(fork_text.contains("SPI031 saved question"));
+    assert!(fork_text.contains("SPI031 saved answer"));
+    assert!(!fork_text.contains("SPI045 selected second question"));
+    spi045_slash(cx, &mut vctx, "/session");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| *t == format!("Session ID: {}", header["id"].as_str().unwrap())),
+        "{texts:?}"
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| *t
+            == format!(
+                "Effective working path: {}",
+                fixture.project_dir().canonicalize().unwrap().display()
+            )),
+        "{texts:?}"
+    );
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("SPI045 fork-only continuation");
+    spi030_click(cx, &mut vctx, "send-message");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t.starts_with("SPI045 completed in ")),
+        "{texts:?}"
+    );
+    assert!(
+        std::fs::read_to_string(fork)
+            .unwrap()
+            .contains("SPI045 fork-only continuation")
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    let binding = fixture
+        .root()
+        .join("state/session-associations")
+        .join(format!("{}.json", header["id"].as_str().unwrap()));
+    let binding: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(binding).unwrap()).unwrap();
+    assert_eq!(binding["project_path"], header["cwd"]);
+    assert_eq!(binding["effective_cwd"], header["cwd"]);
+    assert_eq!(
+        binding["session_file"],
+        fork.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(!fixture.root().join("state/worktrees").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// A held subprocess blocks GPUI's deterministic backend executor; native
+// macOS runs exercise the live warning while an actual Pi response is held.
+#[test]
+#[ignore = "requires macOS GUI/Accessibility, actual Pi, and a built production binary"]
+fn spi045_actual_pi_native_fork_and_running_source_warning() {
+    let evidence = std::env::temp_dir().join(format!("spi045-native-{}", std::process::id()));
+    let status = std::process::Command::new("python3")
+        .args(["-B", "tests/native_spi045.py", "--actual-pi"])
+        .arg(std::env::var_os("SPI_ACTUAL_PI").unwrap_or_else(|| "/opt/homebrew/bin/pi".into()))
+        .arg("--evidence-dir")
+        .arg(&evidence)
+        .status()
+        .unwrap();
+    assert!(status.success(), "native evidence: {}", evidence.display());
+}
+
+#[test]
+#[ignore = "requires macOS GUI/Accessibility, actual Pi, and a built production binary"]
+fn spi045_actual_pi_delayed_fork_quit_waits_for_binding_or_recovery() {
+    for outcome in ["verified", "unconfirmed", "unconfirmed-before-stop"] {
+        let evidence = std::env::temp_dir().join(format!(
+            "spi045-native-quit-{outcome}-{}",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("python3")
+            .args(["-B", "tests/native_spi045.py", "--actual-pi"])
+            .arg(std::env::var_os("SPI_ACTUAL_PI").unwrap_or_else(|| "/opt/homebrew/bin/pi".into()))
+            .args(["--quit-during-fork", outcome, "--evidence-dir"])
+            .arg(&evidence)
+            .status()
+            .unwrap();
+        assert!(status.success(), "native evidence: {}", evidence.display());
+    }
+}
+
+#[test]
+#[ignore = "requires macOS GUI/Accessibility, actual Pi, and a built production binary"]
+fn spi045_actual_pi_dismissed_pending_fork_retains_recovery_with_and_without_quit() {
+    for quit in [false, true] {
+        let evidence = std::env::temp_dir().join(format!(
+            "spi045-native-dismissed-quit-{quit}-{}",
+            std::process::id()
+        ));
+        let mut command = std::process::Command::new("python3");
+        command
+            .args(["-B", "tests/native_spi045.py", "--actual-pi"])
+            .arg(std::env::var_os("SPI_ACTUAL_PI").unwrap_or_else(|| "/opt/homebrew/bin/pi".into()))
+            .args(["--dismiss-pending-fork", "--evidence-dir"])
+            .arg(&evidence);
+        if quit {
+            command.args(["--quit-during-fork", "unconfirmed"]);
+        }
+        assert!(
+            command.status().unwrap().success(),
+            "native evidence: {}",
+            evidence.display()
+        );
+    }
+}
+
+#[gpui::test]
+async fn spi045_failed_fork_read_keeps_source_and_can_retry(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    std::fs::write(fixture.root().join("fork-fail"), "").unwrap();
+    spi045_slash(cx, &mut vctx, "/fork");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Pi could not answer the fork request.")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("synthetic-private-diagnostic"))
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert_eq!(spi045_session_files(&history), vec![history.clone()]);
+    spi030_click(cx, &mut vctx, "close-fork");
+    std::fs::remove_file(fixture.root().join("fork-fail")).unwrap();
+    spi045_slash(cx, &mut vctx, "/fork");
+    assert!(vctx.debug_bounds("fork-row-1").is_some());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi045_partially_completed_fork_closes_connection_without_retrying_or_sending(
+    cx: &mut TestAppContext,
+) {
+    for failure in [
+        "fork-state-fail",
+        "fork-history-fail",
+        "fork-disconnect",
+        "fork-error-after-effect",
+        "association",
+    ] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi045_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        if failure == "association" {
+            // Real app-local persistence failure, not an owned-service mock.
+            let bindings = fixture.root().join("state/session-associations");
+            std::fs::remove_dir_all(&bindings).unwrap();
+            std::fs::write(bindings, "external file blocks the association directory").unwrap();
+        } else {
+            std::fs::write(fixture.root().join(failure), "").unwrap();
+        }
+        spi045_slash(cx, &mut vctx, "/fork");
+        vctx.simulate_keystrokes("down enter");
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(
+                |t| t.contains("Pi may have created a new session. This connection was closed")
+            ),
+            "{failure}: {texts:?}"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        let files = spi045_session_files(&history);
+        assert_eq!(files.len(), 2);
+        let fork = files.iter().find(|p| **p != history).unwrap();
+        let fork_original = std::fs::read(fork).unwrap();
+        // Reconfirming and Send after dismissal cannot mutate an uncertain
+        // session, create another fork, or silently start a new conversation.
+        vctx.simulate_keystrokes("enter");
+        spi030_click(cx, &mut vctx, "close-fork");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(
+                |t| t.contains("Pi may have created a new session. This connection was closed")
+            ),
+            "{failure}: recovery lost on dismissal: {texts:?}"
+        );
+        spi030_click(cx, &mut vctx, "chat-composer");
+        vctx.simulate_input("SPI045 uncertain session must not send");
+        spi030_click(cx, &mut vctx, "send-message");
+        assert_eq!(spi045_session_files(&history), files);
+        assert_eq!(std::fs::read(fork).unwrap(), fork_original);
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        assert!(!fixture.root().join("state/worktrees").exists());
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi045_fork_keeps_existing_effective_cwd_different_from_project(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let cwd = fixture.root().join("existing-working-folder");
+    std::fs::create_dir(&cwd).unwrap();
+    let cwd = cwd.canonicalize().unwrap();
+    let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    entries[0]["cwd"] = serde_json::json!(cwd);
+    std::fs::write(
+        &history,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let id = entries[0]["id"].as_str().unwrap();
+    let bindings = fixture.root().join("state/session-associations");
+    std::fs::create_dir_all(&bindings).unwrap();
+    std::fs::write(
+        bindings.join(format!("{id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "version": 1, "session_id": id, "session_file": history.canonicalize().unwrap(),
+            "project_path": fixture.project_dir().canonicalize().unwrap(), "effective_cwd": cwd
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi045_slash(cx, &mut vctx, "/fork");
+    vctx.simulate_keystrokes("down enter");
+    settle_for_a11y(cx, &mut vctx);
+    let fork = spi045_session_files(&history)
+        .into_iter()
+        .find(|p| *p != history)
+        .unwrap();
+    let fork_text = std::fs::read_to_string(&fork).unwrap();
+    let header: serde_json::Value =
+        serde_json::from_str(fork_text.lines().next().unwrap()).unwrap();
+    let binding: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(bindings.join(format!("{}.json", header["id"].as_str().unwrap()))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(binding["effective_cwd"], cwd.to_str().unwrap());
+    assert_eq!(
+        binding["project_path"],
+        fixture
+            .project_dir()
+            .canonicalize()
+            .unwrap()
+            .to_str()
+            .unwrap()
+    );
+    assert_ne!(binding["effective_cwd"], binding["project_path"]);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| *t == format!("Effective working path: {}", cwd.display()))
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(!fixture.root().join("state/worktrees").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi045_long_fork_selector_keeps_keyboard_selection_and_cancel_visible(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let mut extra = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&history)
+        .unwrap();
+    use std::io::Write;
+    for index in 2..80 {
+        writeln!(
+            extra,
+            "{}",
+            serde_json::json!({"type":"message", "id":format!("extra-{index}"),
+            "message":{"role":"user", "content":format!("SPI045 long history question {index}")}})
+        )
+        .unwrap();
+    }
+    drop(extra);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi045_slash(cx, &mut vctx, "/fork");
+    vctx.simulate_keystrokes("end");
+    settle_for_a11y(cx, &mut vctx);
+    let last = vctx.debug_bounds("fork-row-79").unwrap();
+    let close = vctx.debug_bounds("close-fork").unwrap();
+    assert!(
+        last.origin.y >= gpui::px(0.) && last.bottom() <= gpui::px(640.),
+        "selected row must be visible: {last:?}"
+    );
+    assert!(
+        close.origin.y >= gpui::px(0.) && close.bottom() <= gpui::px(640.),
+        "cancel must remain reachable: {close:?}"
+    );
+    spi030_click(cx, &mut vctx, "close-fork");
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert_eq!(spi045_session_files(&history), vec![history]);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}

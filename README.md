@@ -15,6 +15,40 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Fork a session (SPI-045)
+
+In an idle open Pi session, enter `/fork`, select a user turn with Up/Down,
+Home/End or a click, then press Enter to confirm. Escape/Close cancels without
+creating a session. Pi forks **before** the selected turn into a distinct
+session; the current chat adopts that session's identity, retained transcript,
+model/thinking and saved project association. The source history remains
+unchanged. No prompt is sent automatically and no worktree is created: the
+fork keeps the source's effective cwd, even when it differs from the project.
+
+An active IDE run in that folder requires explicit Continue before another
+fork or Send; Cancel preserves the fork/draft without sending. Pi can also veto
+a fork. If a fork may have happened but its result, history or project binding
+cannot be verified, the connection closes with recovery guidance instead of
+retrying or labeling an uncertain session as the source.
+
+Acceptance (disposable native macOS UI, actual **Pi 1.9.x** and loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+cargo test --locked --test behavior spi045
+SPI_ACTUAL_PI=/path/to/pi-1.9 cargo test --locked --test behavior spi045_actual -- --ignored --nocapture
+# Or run directly with a persistent evidence destination:
+python3 -B tests/native_spi045.py --actual-pi /path/to/pi-1.9 --evidence-dir /tmp/spi045-native
+```
+
+The native scenario cancels and confirms through the production selector,
+asserts actual source/fork files and UI identity/transcript/cwd, holds a real Pi
+source run to assert both concurrency warnings, cancels and then continues the
+fork after settlement. GPUI coverage additionally checks Pi veto/rejection,
+partial failures, a blocked real association directory, distinct project/cwd,
+and an 80-turn selector. The existing session catalog supports Pi 1.9.x only;
+Pi 1.10 compatibility is not added here. No remote-provider or VoiceOver claim.
+
 ## Composer slash chooser (SPI-040/SPI-041)
 
 Start a draft with `/` to open the built-in selector. Type a prefix to filter;
@@ -32,8 +66,10 @@ Enter/Space or clicking an option confirms. Only confirmation changes settings
 and consumes the originating slash draft. Esc cancels, preserving settings and
 the exact draft, and returns focus to the composer; Ctrl-Space reopens the slash
 chooser. A newer draft edited while the picker is open is never consumed.
-The other entries explicitly say **not wired yet**; their dedicated flows remain
-SPI-042 onward. There is no terminal emulator or extension-command execution.
+`/resume`, `/name`, `/session`, `/tree` and `/fork` open their dedicated
+graphical flows (SPI-042–045). `/clone`, `/compact`, `/copy` and `/quit` still
+say **not wired yet**. There is no terminal emulator or arbitrary
+extension-command execution.
 
 Leading-slash drafts, including unknown commands and dismissed selectors, are
 never sent to Pi. Remove the initial slash or begin with ordinary prose to send
