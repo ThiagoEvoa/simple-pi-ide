@@ -2163,6 +2163,7 @@ impl RootView {
                                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
                                         .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
                                             .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
+                                        .children(self.tool_file_links(chat, tool, index, cx))
                                         .when_some(details, |row, details| row.child(
                                             div().id(format!("tool-details-{index}"))
                                                 .debug_selector(move || format!("tool-details-{index}"))

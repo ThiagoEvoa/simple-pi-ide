@@ -1,5 +1,6 @@
-//! Explicit text paths only (SPI-035). No tool-result inference, Git diff,
-//! watching, editor, shell expansion, or writes. Filesystem work stays off UI.
+//! Explicit text paths (SPI-035) and confirmed Pi write/edit targets (SPI-036).
+//! No prose change inference, Git diff, watching, editor, shell expansion, or
+//! writes. Filesystem work stays off UI.
 use super::*;
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -296,20 +297,58 @@ impl RootView {
     ) -> Vec<gpui::AnyElement> {
         let mut covered_until = 0;
         let mut displayed = std::collections::BTreeSet::new();
-        explicit_paths(text).into_iter().filter_map(|candidate| {
-            let path = chat.files.links.get(&candidate.value)?.clone();
-            if candidate.span.end <= covered_until {
-                return None;
-            }
-            covered_until = candidate.span.end;
-            let candidate = candidate.value;
-            if !displayed.insert(candidate.clone()) {
-                return None;
-            }
-            let keyboard_path = path.clone();
-            let selector = format!("file-link-{candidate}");
-            let label = format!("Open file: {candidate}");
-            Some(div().id(format!("file-link-{message}-{candidate}"))
+        explicit_paths(text)
+            .into_iter()
+            .filter_map(|candidate| {
+                let path = chat.files.links.get(&candidate.value)?.clone();
+                if candidate.span.end <= covered_until {
+                    return None;
+                }
+                covered_until = candidate.span.end;
+                let candidate = candidate.value;
+                if !displayed.insert(candidate.clone()) {
+                    return None;
+                }
+                Some(self.file_link(candidate, path, message, cx))
+            })
+            .collect()
+    }
+
+    pub(super) fn tool_file_links(
+        &self,
+        chat: &Chat,
+        tool: &crate::pi::ToolAction,
+        message: usize,
+        cx: &Context<Self>,
+    ) -> Vec<gpui::AnyElement> {
+        let Some(candidate) = tool.reported_file_path() else {
+            return Vec::new();
+        };
+        let Some(cwd) = chat.working_context.as_ref().and_then(|c| c.as_ref().ok()) else {
+            return Vec::new();
+        };
+        let path = Path::new(candidate);
+        let path = if path.is_absolute() {
+            path.to_owned()
+        } else {
+            cwd.path.join(path)
+        };
+        // An explicitly reported target remains actionable even if removed
+        // before rendering; the existing pane explains errors on activation.
+        vec![self.file_link(candidate.to_owned(), path, message, cx)]
+    }
+
+    fn file_link(
+        &self,
+        candidate: String,
+        path: PathBuf,
+        message: usize,
+        cx: &Context<Self>,
+    ) -> gpui::AnyElement {
+        let keyboard_path = path.clone();
+        let selector = format!("file-link-{candidate}");
+        let label = format!("Open file: {candidate}");
+        div().id(format!("file-link-{message}-{candidate}"))
                 .role(gpui::Role::Link).aria_label(label.clone())
                 .aria_description("Open current contents in the read-only side pane. Enter or Space opens; Escape in the pane returns to the composer.")
                 .tab_index(0).tab_stop(true).cursor_pointer().text_color(rgb(0x9fc5ff))
@@ -322,8 +361,7 @@ impl RootView {
                         this.open_file(keyboard_path.clone(), window, cx);
                         cx.stop_propagation();
                     }
-                })).into_any_element())
-        }).collect()
+                })).into_any_element()
     }
 
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {

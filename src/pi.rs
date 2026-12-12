@@ -1014,11 +1014,50 @@ pub(crate) struct ToolAction {
     pub id: String,
     pub name: String,
     pub args: String,
+    // Project once at the RPC/history boundary, not by reparsing potentially
+    // multi-MiB write arguments on every UI frame. Hidden until success.
+    file_target: Option<String>,
     pub status: ToolStatus,
     // Preserve each distinct exposed update: arbitrary tools may emit deltas OR
     // snapshots. Do not concatenate them or invent a summary from private details.
     pub progress: Vec<Vec<String>>,
     pub output: Option<Vec<String>>,
+}
+
+impl ToolAction {
+    /// Pi's built-in write/edit report an explicit target in execution args.
+    /// Only a successful final result confirms the operation, never a model
+    /// tool-call delta, progress, shell output, or opaque extension details.
+    /// "write" may overwrite, so this is not a claim that the file is new.
+    pub(crate) fn reported_file_path(&self) -> Option<&str> {
+        (self.status == ToolStatus::Completed)
+            .then_some(self.file_target.as_deref())
+            .flatten()
+    }
+
+    fn file_target(name: &str, args: &Value) -> Option<String> {
+        if !matches!(name, "write" | "edit") {
+            return None;
+        }
+        let path = args.get("path")?.as_str()?;
+        // Literal paths only. Do not silently misresolve Pi's @/~, URL or
+        // Unicode-space normalization syntax as a different local filename.
+        if path.is_empty()
+            || path.len() > 4096
+            || path.starts_with(['~', '@'])
+            || path.contains("://")
+            || path.chars().any(|c| {
+                c.is_control()
+                    || matches!(
+                        c,
+                        '\u{00a0}' | '\u{2000}'..='\u{200a}' | '\u{202f}' | '\u{205f}' | '\u{3000}'
+                    )
+            })
+        {
+            return None;
+        }
+        Some(path.to_owned())
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1048,6 +1087,7 @@ impl TranscriptEntry {
                 tool.id.len()
                     + tool.name.len()
                     + tool.args.len()
+                    + tool.file_target.as_ref().map_or(0, String::len)
                     + tool
                         .progress
                         .iter()
@@ -1154,6 +1194,7 @@ impl TurnResult {
                     id: id.to_owned(),
                     name: name.to_owned(),
                     args: serde_json::to_string_pretty(args).map_err(|_| TurnError::Failed)?,
+                    file_target: ToolAction::file_target(name, args),
                     status: ToolStatus::Running,
                     progress: Vec::new(),
                     output: None,
