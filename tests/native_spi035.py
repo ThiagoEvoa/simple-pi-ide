@@ -137,20 +137,47 @@ def main():
         private = cwd / 'private.txt'
         private.write_text('SPI035 restricted contents')
         before = {p: p.read_bytes() for p in [relative, external, private, project / 'relative.txt']}
-        # Regression SPI035-R1-001: ordinary parentheses contain prose, not
-        # one combined filename. Both links must open through the real UI.
-        (root / 'response.txt').write_text('Open (relative.txt and gone.txt), `private.txt`, and `' + str(external) + '`; not `missing.txt`.')
+        # Each context owns distinct paths so another occurrence cannot hide
+        # an extraction gap. Keep both review regressions in the native UI.
+        contexts = {
+            'prose.txt': 'SPI035 prose contents',
+            'parenthetical.txt': 'SPI035 parenthetical contents',
+            'list.txt': 'SPI035 list contents',
+            'inline.txt': 'SPI035 inline contents',
+            'space name.txt': 'SPI035 spaced contents',
+            'mixed.txt': 'SPI035 mixed contents',
+        }
+        for name, content in contexts.items():
+            (cwd / name).write_text(content)
+            before[cwd / name] = (cwd / name).read_bytes()
+        (root / 'response.txt').write_text(
+            'Read prose.txt. Open (please read parenthetical.txt before continuing).\n'
+            '- list.txt\nInline `inline.txt` and "space name.txt". Mixed (read `mixed.txt`).\n'
+            'Open these explicit files:\n```text\nrelative.txt\ngone.txt\n```\n'
+            'Also `private.txt`, and `' + str(external) + '`; not `missing.txt`.')
         action('click', 'Message composer')
         text('Show the explicit fixture paths')
         action('click', 'Send')
         tree = observe('paths linked during actual Pi streaming', lambda t: all(s in t for s in [
-            'Open file: relative.txt', 'Open file: gone.txt', 'Open file: private.txt', 'Open file: ' + str(external), 'Running']))
+            'Open file: relative.txt', 'Open file: gone.txt', 'Open file: private.txt', 'Open file: ' + str(external),
+            *('Open file: ' + name for name in contexts), 'Running']))
         assert 'Open file: missing.txt' not in tree
         assert not (root / 'finish').exists()
+        click_visible('Open file: relative.txt')
+        observe('fenced relative path opens while streaming', lambda t:
+                'SPI035 ISOLATED relative contents' in t and 'Resolved path: ' + str(relative) in t and 'Running' in t)
+        assert not (root / 'finish').exists()
+        close_pane()
         (root / 'finish').touch()
-        observe('Pi turn settled', lambda t: 'Pi response complete.' in t)
+        observe('Pi turn settled with fenced and context links retained', lambda t: 'Pi response complete.' in t and all(
+            'Open file: ' + name in t for name in ['relative.txt', 'gone.txt', *contexts]))
+        for name, content in contexts.items():
+            click_visible('Open file: ' + name)
+            observe('context opens after completion: ' + name, lambda t:
+                    content in t and 'Resolved path: ' + str(cwd / name) in t)
+            close_pane()
         click_visible('Open file: gone.txt')
-        observe('second parenthetical file opens before removal', lambda t:
+        observe('second fenced file opens after completion before removal', lambda t:
                 'SPI035 vanished content -- must not render' in t and 'Resolved path: ' + str(cwd / 'gone.txt') in t)
         close_pane()
         # Mutate only after the links were exposed; link activation must re-read.

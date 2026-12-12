@@ -7751,3 +7751,129 @@ async fn spi035_text_formats_keyboard_and_replaced_or_unsupported_targets(cx: &m
         cx.run_until_parked();
     }
 }
+
+// SPI-035 extraction must not depend on surrounding text syntax. Drive both
+// sent text and assistant text through production Send/render/open controls.
+#[gpui::test]
+async fn spi035_explicit_links_survive_all_text_contexts(cx: &mut TestAppContext) {
+    let contexts = [
+        ("prose", "Please open a.txt and b.txt."),
+        ("parenthetical", "Open (please read a.txt and b.txt first)."),
+        ("fenced", "Open these:\n```text\na.txt\nb.txt\n```"),
+        ("fenced-unclosed", "Open these:\n```text\na.txt\nb.txt"),
+        ("fenced-tilde", "~~~text\na.txt\nb.txt\n~~~"),
+        ("list", "- a.txt\n* b.txt"),
+        ("ordered-list", "1. a.txt\n2. b.txt"),
+        ("inline-code", "Read `a.txt` and ``b.txt``."),
+        ("quotes", "Read \"a.txt\" and 'b.txt'."),
+        ("quoted-prose", "Read \"please open a.txt and b.txt\"."),
+        ("quoted-multiline", "\"Read\na.txt\nb.txt\""),
+        ("angle-prose", "<please open a.txt and b.txt>"),
+        ("markdown", "[first](a.txt) and [second](b.txt)"),
+        ("markdown-prose", "[files](please open a.txt and b.txt)"),
+        ("adjacent", "a.txt,b.txt"),
+        ("mixed", "Files (a.txt):\n- `b.txt`\n```text\na.txt\n```"),
+        ("spaced-inline", "Read `space name.txt` and b.txt."),
+        ("spaced-quotes", "Read \"space name.txt\" and b.txt."),
+        ("spaced-single-quotes", "Read 'space name.txt' and b.txt."),
+        ("spaced-markdown", "[source](space name.txt) and b.txt."),
+        (
+            "spaced-markdown-angle",
+            "[source](<space name.txt>) and b.txt.",
+        ),
+        ("spaced-fenced", "```text\n`space name.txt`\nb.txt\n```"),
+        ("spaced-parenthetical", "(read `space name.txt` and b.txt)"),
+        ("literal-punctuation", "Read `trailing.txt.` and b.txt."),
+        ("emphasis", "Read **a.txt** and _b.txt_."),
+        ("blockquote", "> a.txt\n> b.txt"),
+        ("checklist", "- [ ] a.txt\n- [x] b.txt"),
+        (
+            "spaced-emphasis",
+            "Read **`space name.txt`** and **b.txt**.",
+        ),
+        ("nested-markdown", "[source](probe(1).txt) and b.txt."),
+    ];
+    for (context, reference) in contexts {
+        for sent in [false, true] {
+            let fixture = DisposableFixture::create();
+            for name in [
+                "a.txt",
+                "b.txt",
+                "space name.txt",
+                "space",
+                "name.txt",
+                "trailing.txt.",
+                "probe(1).txt",
+            ] {
+                std::fs::write(
+                    fixture.project_dir().join(name),
+                    format!("Contents of {name}"),
+                )
+                .unwrap();
+            }
+            let response = if sent {
+                "No paths in this answer."
+            } else {
+                reference
+            };
+            install_inspecting_pi(&fixture, &format!("print({response:?})"));
+            let launch =
+                isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+            let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+            vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
+            settle_for_a11y(cx, &mut vctx);
+            if sent {
+                let composer = vctx.debug_bounds("chat-composer").unwrap();
+                vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+                vctx.simulate_keystrokes("cmd-a");
+                vctx.simulate_input(reference);
+            }
+            spi030_click(cx, &mut vctx, "send-message");
+            let texts = read_a11y_texts(cx, *window);
+            let first = if context.starts_with("spaced-") {
+                "space name.txt"
+            } else if context == "literal-punctuation" {
+                "trailing.txt."
+            } else if context == "nested-markdown" {
+                "probe(1).txt"
+            } else {
+                "a.txt"
+            };
+            for name in [first, "b.txt"] {
+                assert!(
+                    texts.iter().any(|t| t == &format!("Open file: {name}")),
+                    "{context} sent={sent}: missing {name}: {texts:?}"
+                );
+                let selector = Box::leak(format!("file-link-{name}").into_boxed_str());
+                spi030_click(cx, &mut vctx, selector);
+                let opened = read_a11y_texts(cx, *window);
+                assert!(
+                    opened.iter().any(|t| t == &format!("Contents of {name}")),
+                    "{context} sent={sent}: {opened:?}"
+                );
+                assert!(
+                    opened.iter().any(|t| t
+                        == &format!(
+                            "Resolved path: {}",
+                            fixture
+                                .project_dir()
+                                .join(name)
+                                .canonicalize()
+                                .unwrap()
+                                .display()
+                        )),
+                    "{context} sent={sent}: {opened:?}"
+                );
+                spi030_click(cx, &mut vctx, "close-file-pane");
+            }
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t == "Open file: space" || t == "Open file: name.txt"),
+                "{context}: quoted filename must not link fragments: {texts:?}"
+            );
+            window.update(cx, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+}

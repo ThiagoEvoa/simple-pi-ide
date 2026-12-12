@@ -34,56 +34,124 @@ struct FilePane {
     scroll: gpui::ScrollHandle,
 }
 
-/// Exact existing filenames and paths, never inferred edits or URL navigation.
-/// Quotes/backticks support spaces/punctuation without also linking fragments.
-/// Only Markdown destination parentheses group a path; ordinary parentheses
-/// leave their prose available for tokenization, including quoted paths.
-fn explicit_paths(text: &str) -> Vec<String> {
-    let mut candidates = std::collections::BTreeSet::new();
-    let mut add = |value: &str| {
+/// A candidate's source span lets rendering prefer an existing quoted filename
+/// over its fragments, without discarding fallback paths in quoted prose.
+struct ExplicitPath {
+    value: String,
+    span: std::ops::Range<usize>,
+}
+
+/// Syntax is transparent: always retain plain tokens, then add single-line
+/// quoted/inline-code/Markdown destinations as whole-filename alternatives.
+/// Never consume delimited bodies: they may be prose, fences, or incomplete
+/// streamed text. Discovery and rendering use exactly the same candidates.
+fn explicit_paths(text: &str) -> Vec<ExplicitPath> {
+    let mut candidates = BTreeMap::new();
+    let mut add = |span: std::ops::Range<usize>| {
+        let value = &text[span.clone()];
         if !value.is_empty()
             && value.len() <= 4096
             && !value.chars().any(char::is_control)
             && !value.contains("://")
             && !value.starts_with(['~', '$'])
         {
-            candidates.insert(value.to_owned());
+            candidates.insert((span.start, span.end), value.to_owned());
         }
     };
-    let mut plain = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some((start, open)) = rest.char_indices().find(|(index, c)| {
-        "`\"'(<".contains(*c)
-            // A prose group like (read a.txt and b.txt) is not one path.
-            // Retain grouping for [label](a path.txt) Markdown destinations.
-            && (*c != '(' || rest[..*index].ends_with(']'))
-            && (*index == 0
-                || rest[..*index].chars().next_back().is_some_and(|previous| {
-                    previous.is_whitespace() || "[(:=<>]".contains(previous)
-                }))
-    }) {
-        plain.push_str(&rest[..start]);
-        rest = &rest[start + open.len_utf8()..];
-        let close = match open {
-            '(' => ')',
-            '<' => '>',
-            _ => open,
-        };
-        if let Some(end) = rest.find(close) {
-            add(&rest[..end]);
-            plain.push(' ');
-            rest = &rest[end + close.len_utf8()..];
-        } else {
-            plain.push(open);
+    // Preserve exact punctuation-bearing filenames as well as prose-trimmed
+    // alternatives. Split syntax inside each token too (a.txt,b.txt, lists,
+    // adjacent inline code), but never turn URL components into local links.
+    let mut start = 0;
+    for (end, ch) in text
+        .char_indices()
+        .chain(std::iter::once((text.len(), ' ')))
+    {
+        if !ch.is_whitespace() {
+            continue;
         }
+        let token = &text[start..end];
+        if !token.contains("://") {
+            add(start..end);
+            let mut part = start;
+            for (offset, delimiter) in token
+                .char_indices()
+                .chain(std::iter::once((token.len(), ' ')))
+            {
+                if delimiter.is_whitespace() || "`\"'()[]<>,;:!?*_".contains(delimiter) {
+                    let stop = start + offset;
+                    add(part..stop);
+                    let trimmed = text[part..stop].trim_end_matches('.');
+                    add(part..part + trimmed.len());
+                    part = stop + delimiter.len_utf8();
+                }
+            }
+        }
+        start = end + ch.len_utf8();
     }
-    plain.push_str(rest);
-    for token in plain.split_whitespace() {
-        add(token
-            .trim_matches(|c: char| "`\"'()[]<>,;:!?".contains(c))
-            .trim_end_matches('.'));
+    let mut line_start = 0;
+    for line in text.split_inclusive('\n') {
+        for (start, open) in line.char_indices() {
+            let prefix = &line[..start];
+            let markdown = open == '(' && prefix.ends_with(']');
+            if !markdown
+                && (!("`\"'<".contains(open))
+                    || !prefix
+                        .chars()
+                        .next_back()
+                        .is_none_or(|c| c.is_whitespace() || "[(:=<>]*_".contains(c)))
+            {
+                continue;
+            }
+            let tail = &line[start..];
+            let width = if open == '`' {
+                tail.chars().take_while(|c| *c == '`').count()
+            } else {
+                open.len_utf8()
+            };
+            let close = match open {
+                '(' => ")",
+                '<' => ">",
+                _ => &tail[..width],
+            };
+            let body_start = start + width;
+            // Bound lookahead as well as accepted values. A long line of
+            // unmatched delimiters must not repeatedly scan the entire tail.
+            let body = &line[body_start..];
+            let mut limit = body.len().min(4096 + close.len());
+            while !body.is_char_boundary(limit) {
+                limit -= 1;
+            }
+            let body = &body[..limit];
+            let end = if markdown {
+                let mut depth = 1;
+                body.char_indices().find_map(|(i, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => (),
+                    }
+                    (depth == 0).then_some(i)
+                })
+            } else {
+                body.find(close)
+            };
+            if let Some(end) = end {
+                add(line_start + body_start..line_start + body_start + end);
+            }
+        }
+        line_start += line.len();
     }
-    candidates.into_iter().collect()
+    let mut paths: Vec<_> = candidates
+        .into_iter()
+        .map(|((start, end), value)| ExplicitPath {
+            value,
+            span: start..end,
+        })
+        .collect();
+    // Enclosing candidates come first; rendering can suppress only fragments
+    // whose enclosing candidate actually exists (including retained links).
+    paths.sort_by_key(|p| (p.span.start, std::cmp::Reverse(p.span.end)));
+    paths
 }
 
 fn read_file(path: &Path) -> Result<(PathBuf, String), String> {
@@ -182,9 +250,11 @@ impl RootView {
         chat.files.scanning = true;
         let scan = cx.background_spawn(async move {
             let mut links = known;
+            let mut considered = std::collections::BTreeSet::new();
             for text in messages {
                 for candidate in explicit_paths(&text) {
-                    if links.contains_key(&candidate) {
+                    let candidate = candidate.value;
+                    if links.contains_key(&candidate) || !considered.insert(candidate.clone()) {
                         continue;
                     }
                     let path = Path::new(&candidate);
@@ -224,8 +294,18 @@ impl RootView {
         message: usize,
         cx: &Context<Self>,
     ) -> Vec<gpui::AnyElement> {
+        let mut covered_until = 0;
+        let mut displayed = std::collections::BTreeSet::new();
         explicit_paths(text).into_iter().filter_map(|candidate| {
-            let path = chat.files.links.get(&candidate)?.clone();
+            let path = chat.files.links.get(&candidate.value)?.clone();
+            if candidate.span.end <= covered_until {
+                return None;
+            }
+            covered_until = candidate.span.end;
+            let candidate = candidate.value;
+            if !displayed.insert(candidate.clone()) {
+                return None;
+            }
             let keyboard_path = path.clone();
             let selector = format!("file-link-{candidate}");
             let label = format!("Open file: {candidate}");
