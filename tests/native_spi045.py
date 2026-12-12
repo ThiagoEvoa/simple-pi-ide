@@ -3,6 +3,8 @@
 
 cargo build --locked --bin simple-pi-ide
 python3 -B tests/native_spi045.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi045-native
+# Delayed successful fork / uncertain binding outcome during Quit:
+# add --quit-during-fork verified (or unconfirmed) with a separate evidence dir.
 
 Physical slash/selector/send actions, native accessibility, actual session files
 and provider-delivered effects. Only owned processes/temporary state; no remote
@@ -28,6 +30,8 @@ def main():
     parser.add_argument('--app-binary', type=Path)
     parser.add_argument('--fork-input', choices=['arrows', 'tab-enter', 'tab-space'], default='tab-enter',
                         help='how to select and confirm Row 2 (default: Tab twice, Enter)')
+    parser.add_argument('--quit-during-fork', choices=['verified', 'unconfirmed', 'unconfirmed-before-stop'],
+                        help='hold a post-effect fork, then request Quit; optionally obstruct binding')
     parser.add_argument('--evidence-dir', type=Path, required=True)
     args = parser.parse_args()
     actual_version = subprocess.check_output([str(args.actual_pi), '--version'], text=True).strip()
@@ -79,6 +83,18 @@ def main():
         assert seed.returncode == 0, seed.stderr.decode(errors='replace')
         original = source.read_bytes()
         source_header = json.loads(original.splitlines()[0])
+        if args.quit_during_fork:
+            # Actual Pi persists the distinct fork before its session_start
+            # extension returns. This controls the external boundary, never
+            # session-history bytes or the IDE's production completion path.
+            extensions = root / 'agent/extensions'
+            extensions.mkdir()
+            (extensions / 'slow-fork.js').write_text(
+                "import fs from 'node:fs'; export default function(pi) { pi.on('session_start', async e => { "
+                "if (e.reason !== 'fork') return; " +
+                f"fs.writeFileSync({json.dumps(str(root / 'fork-pending'))}, 'pending'); " +
+                f"while (!fs.existsSync({json.dumps(str(root / 'release-fork'))})) " +
+                "await new Promise(r=>setTimeout(r,50)); }); }")
         driver = root / 'driver'
         subprocess.run(['xcrun', 'swiftc', str(repo / 'tests/support/native_spi014.swift'), '-o', str(driver)], check=True)
         sentinel = subprocess.Popen(['/bin/sleep', '1200'])
@@ -144,6 +160,79 @@ def main():
         observe('source handoff', lambda t: 'CLI writer closed — Open session' in t)
         action('click', 'CLI writer closed — Open session')
         observe('source history ready', lambda t: 'SPI045 second answer' in t and 'Next prompt model:' in t)
+        if args.quit_during_fork:
+            # A completed run leaves completed_pi=true: it must not stand in
+            # for the pending fork's own reconciliation result.
+            draft('SPI045 completed turn before delayed fork')
+            action('click', 'Send')
+            observe('source run completed before fork', lambda t: 'Pi response complete.' in t)
+            before_fork = source.read_bytes()
+            if args.quit_during_fork.startswith('unconfirmed'):
+                # Obstruct real IDE persistence, not a mock of binding.
+                (state / 'session-associations').rename(state / 'source-associations')
+                (state / 'session-associations').write_text('external obstruction')
+            slash('/fork')
+            observe('fork selector ready', lambda t: 'Row 2: fork point.' in t)
+            key(48)
+            key(48)
+            key(36)
+            wait_for(lambda: (root / 'fork-pending').exists(), 'extension holds post-effect fork')
+            assert len(sessions()) == 2
+            fork = next(p for p in sessions() if p != source)
+            fork_before = fork.read_bytes()
+            header = json.loads(fork_before.splitlines()[0])
+            association = state / 'session-associations' / (header['id'] + '.json')
+            assert not association.exists()
+            observe('fork visibly pending', lambda t: 'Forking through Pi' in t)
+            action('close')
+            observe('quit guard appears', lambda t: 'Quit Simple Pi IDE?' in t)
+            settled_before_stop = args.quit_during_fork == 'unconfirmed-before-stop'
+            if settled_before_stop:
+                (root / 'release-fork').touch()
+                observe('fork settles behind quit guard', lambda t: 'Pi returned a fork result.' in t)
+            action('click', 'Stop Runs and Quit')
+            if not settled_before_stop:
+                # A bounded negative outcome assertion: shutdown must not happen
+                # while actual Pi's successful fork acknowledgement is held.
+                try:
+                    app.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                else:
+                    raise AssertionError('Quit bypassed pending fork verification/binding')
+                observe('quit waits for fork reconciliation', lambda t: 'waiting for Pi to finish the fork' in t)
+                assert source.read_bytes() == before_fork
+                assert not association.exists()
+                (root / 'release-fork').touch()
+            if args.quit_during_fork == 'verified':
+                app.wait(timeout=30)
+                assert app.returncode == 0
+                binding = json.loads(association.read_text())
+                assert binding['session_id'] == header['id'] != source_header['id']
+                assert binding['session_file'] == str(fork)
+                assert binding['project_path'] == binding['effective_cwd'] == header['cwd'] == str(project)
+                (args.evidence_dir / 'fork-association.json').write_text(json.dumps(binding, indent=2))
+                assert b'SPI045 first answer' in fork_before
+                assert b'SPI045 second question' not in fork_before
+            else:
+                observe('unconfirmed fork blocks quit', lambda t: 'Could not confirm the fork' in t)
+                assert app.poll() is None
+                action('click', 'Stay Open')
+                observe('uncertain-result recovery notice retained', lambda t:
+                        'Pi may have created a new session. This connection was closed' in t)
+                assert not association.exists()
+            assert source.read_bytes() == before_fork
+            assert fork.read_bytes() == fork_before
+            invariant()
+            observations.append({'stage': 'PASS delayed fork quit: ' + args.quit_during_fork,
+                                 'source_unchanged': True, 'fork_unchanged': True,
+                                 'binding_verified_before_exit': args.quit_during_fork == 'verified',
+                                 'uncertain_result_kept_open': args.quit_during_fork.startswith('unconfirmed')})
+            save()
+            (args.evidence_dir / 'source-before-fork.jsonl').write_bytes(before_fork)
+            (args.evidence_dir / 'fork-after.jsonl').write_bytes(fork_before)
+            print('PASS SPI-045 delayed fork quit: ' + args.quit_during_fork)
+            return
         slash('/fork')
         observe('actual Pi fork points', lambda t: 'Row 1: fork point. SPI045 first question' in t and
                 'Row 2: fork point. SPI045 second question' in t)

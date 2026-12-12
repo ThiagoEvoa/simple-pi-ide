@@ -10082,6 +10082,25 @@ fn spi045_actual_pi_native_fork_and_running_source_warning() {
     assert!(status.success(), "native evidence: {}", evidence.display());
 }
 
+#[test]
+#[ignore = "requires macOS GUI/Accessibility, actual Pi, and a built production binary"]
+fn spi045_actual_pi_delayed_fork_quit_waits_for_binding_or_recovery() {
+    for outcome in ["verified", "unconfirmed", "unconfirmed-before-stop"] {
+        let evidence = std::env::temp_dir().join(format!(
+            "spi045-native-quit-{outcome}-{}",
+            std::process::id()
+        ));
+        let status = std::process::Command::new("python3")
+            .args(["-B", "tests/native_spi045.py", "--actual-pi"])
+            .arg(std::env::var_os("SPI_ACTUAL_PI").unwrap_or_else(|| "/opt/homebrew/bin/pi".into()))
+            .args(["--quit-during-fork", outcome, "--evidence-dir"])
+            .arg(&evidence)
+            .status()
+            .unwrap();
+        assert!(status.success(), "native evidence: {}", evidence.display());
+    }
+}
+
 #[gpui::test]
 async fn spi045_failed_fork_read_keeps_source_and_can_retry(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
