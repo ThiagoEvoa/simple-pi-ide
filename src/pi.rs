@@ -19,9 +19,11 @@ use serde_json::{Value, json};
 use crate::session_association::SessionIdentity;
 
 mod catalog;
+mod fork;
 mod resume;
 mod tree;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
+pub(crate) use fork::{ForkFailure, ForkMessage, ForkResult};
 pub(crate) use resume::ResumeOutcome;
 pub(crate) use tree::{SessionTree, TreeFailure};
 
@@ -606,6 +608,77 @@ impl PiSession {
             return match response.get("success").and_then(Value::as_bool) {
                 Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
                 _ => Err(TreeFailure::Unavailable),
+            };
+        }
+    }
+
+    /// SPI-045: read the user turns Pi offers as fork points. This RPC is
+    /// read-only; a failed or malformed answer never changes the session.
+    pub(crate) fn fork_messages(&mut self) -> Result<Vec<ForkMessage>, ForkFailure> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let data = self.fork_command("get_fork_messages", json!({}), deadline)?;
+        fork::parse_fork_messages(&data)
+    }
+
+    /// SPI-045: confirm a fork point through Pi's supported `fork` operation.
+    ///
+    /// Pi forks "before" the selected user message and reports whether the
+    /// user canceled at the `session_before_fork` prompt. A canceled fork
+    /// changes nothing; a confirmed fork creates a distinct session that keeps
+    /// this effective cwd while leaving the source session file untouched. The
+    /// IDE never edits session history files to emulate a fork.
+    pub(crate) fn fork(&mut self, entry_id: &str) -> Result<ForkResult, ForkFailure> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let data = self.fork_command("fork", json!({"entryId": entry_id}), deadline)?;
+        fork::parse_fork_result(&data)
+    }
+
+    /// SPI-045: adopt the forked session's identity after a confirmed fork.
+    ///
+    /// The fork replaced the session inside Pi, so the cached identity is
+    /// stale. Re-reading Pi's own state keeps the IDE honest about which
+    /// session it holds; the fork itself has already succeeded either way.
+    pub(crate) fn refresh_forked_identity(&mut self) -> Result<(), ForkFailure> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let state = self.fork_command("get_state", json!({}), deadline)?;
+        self.history_key = state
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .zip(state.get("sessionFile").and_then(Value::as_str))
+            .filter(|(_, path)| Path::new(path).is_absolute())
+            .map(|(id, path)| (id.to_owned(), history_file_key(Path::new(path))));
+        self.identity = SessionIdentity::from_state(&state);
+        self.session_name = state
+            .get("sessionName")
+            .and_then(Value::as_str)
+            .filter(|name| !name.trim().is_empty())
+            .map(str::to_owned);
+        Ok(())
+    }
+
+    fn fork_command(
+        &mut self,
+        command: &str,
+        mut payload: Value,
+        deadline: Instant,
+    ) -> Result<Value, ForkFailure> {
+        let id = format!("ide-fork-{}", self.next_request);
+        self.next_request += 1;
+        payload["id"] = json!(id);
+        payload["type"] = json!(command);
+        self.write(payload, deadline)
+            .map_err(|_| ForkFailure::Unavailable)?;
+        loop {
+            let response = self.read(deadline).map_err(|_| ForkFailure::Unavailable)?;
+            if response.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if response["type"] != "response" || response["command"] != command {
+                return Err(ForkFailure::Unavailable);
+            }
+            return match response.get("success").and_then(Value::as_bool) {
+                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
+                _ => Err(ForkFailure::Unavailable),
             };
         }
     }
