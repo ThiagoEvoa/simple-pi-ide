@@ -1,10 +1,10 @@
 //! Composer-only built-in selector. Never forwards command text to Pi.
-//! Command-specific flows other than the existing New Chat action are later slices.
+//! Reuses the existing New Chat and next-prompt settings controls.
 use super::*;
 
 const COMMANDS: [(&str, &str); 12] = [
-    ("/model", "Model picker — not wired yet"),
-    ("/thinking", "Thinking picker — not wired yet"),
+    ("/model", "Model picker"),
+    ("/thinking", "Thinking picker"),
     ("/new", "New Chat"),
     ("/resume", "Resume session — not wired yet"),
     ("/name", "Rename — not wired yet"),
@@ -23,6 +23,7 @@ pub(super) struct Chooser {
     cursor: usize,
     scroll: gpui::ScrollHandle,
     notice: Option<String>,
+    pub(super) picker_draft: Option<String>,
 }
 
 pub(super) fn is_command_draft(message: &str) -> bool {
@@ -52,6 +53,7 @@ impl RootView {
                 .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
         {
             chat.slash.dismissed = false;
+            chat.slash.picker_draft = None;
             chat.slash.cursor = 0;
             chat.slash.notice = None;
             chat.slash.scroll.set_offset(gpui::point(px(0.), px(0.)));
@@ -130,6 +132,34 @@ impl RootView {
         let Some(&(command, _)) = COMMANDS.get(index) else {
             return;
         };
+        if matches!(command, "/model" | "/thinking") {
+            // Reuse the graphical controls, including current-value cursor and
+            // scroll initialization. Opening is not a settings confirmation.
+            if command == "/model" {
+                chat.model_picker_expanded = false;
+                self.toggle_model_picker(cx);
+            } else {
+                chat.thinking_picker_expanded = false;
+                self.toggle_thinking_picker(window, cx);
+            }
+            let Some(chat) = self
+                .chats
+                .get_mut(&path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+            else {
+                return;
+            };
+            chat.slash.picker_draft = Some(chat.message.clone());
+            chat.slash.dismissed = true;
+            chat.slash.notice = None;
+            if command == "/model" {
+                chat.model_focus.focus(window, cx);
+            } else {
+                chat.thinking_focus.focus(window, cx);
+            }
+            cx.notify();
+            return;
+        }
         if command != "/new" {
             chat.slash.notice = Some(format!(
                 "{command} is not wired yet. Use an existing graphical control where available; nothing was sent."
@@ -143,6 +173,40 @@ impl RootView {
         self.new_chat(cx);
         window.focus(&self.composer_focus, cx);
         window.notify_text_input_changed(&self.composer_focus);
+    }
+
+    /// Only picker confirmation consumes its unchanged originating command.
+    /// Cancel/browse never changes settings or the draft (including its caret).
+    pub(super) fn finish_settings_picker(
+        &mut self,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(path)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        else {
+            return;
+        };
+        chat.model_picker_expanded = false;
+        chat.thinking_picker_expanded = false;
+        if let Some(draft) = chat.slash.picker_draft.take()
+            && confirmed
+            && chat.message == draft
+        {
+            chat.message.clear();
+            chat.slash = Chooser::default();
+            self.reset_composer_selection();
+            window.notify_text_input_changed(&self.composer_focus);
+        }
+        window.focus(&self.composer_focus, cx);
+        cx.stop_propagation();
+        cx.notify();
     }
 
     pub(super) fn render_slash(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {

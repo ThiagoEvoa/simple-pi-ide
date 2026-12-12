@@ -133,7 +133,7 @@ def main():
         offered = {line.split(' · ')[0] for line in tree.splitlines() if line.startswith('/') and ' · ' in line}
         assert offered == set(COMMANDS), offered
         key(125)
-        observe('Down selects thinking', lambda t: '/thinking · Thinking picker — not wired yet · selected' in t)
+        observe('Down selects thinking', lambda t: '/thinking · Thinking picker · selected' in t)
         key(53)
         observe('Esc dismisses with slash intact', lambda t: 'Built-in commands' not in t and '\n/\n' in t)
         key(125)
@@ -149,10 +149,10 @@ def main():
         assert not users(), users()
         assert not list((root / 'agent/sessions').rglob('*.jsonl')), 'command must not create sent history'
         # Unwired and unsupported input cannot fall through as Pi prompts.
-        draft('/model')
-        observe('prefix filters built-ins', lambda t: '/model ·' in t and '/thinking ·' not in t)
+        draft('/resume')
+        observe('prefix filters built-ins', lambda t: '/resume ·' in t and '/thinking ·' not in t)
         key(36)
-        observe('unwired command is honest and has no effect', lambda t: '/model is not wired yet' in t)
+        observe('unwired command is honest and has no effect', lambda t: '/resume is not wired yet' in t)
         draft('/unsupported')
         observe('unknown command has no built-in', lambda t: 'No matching built-in' in t)
         key(36)

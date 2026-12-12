@@ -15,7 +15,7 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
-## Composer slash chooser (SPI-040)
+## Composer slash chooser (SPI-040/SPI-041)
 
 Start a draft with `/` to open the built-in selector. Type a prefix to filter;
 Up/Down wrap through matches, Home/End reach the first/last match, and Enter
@@ -24,11 +24,16 @@ Down/Up or Ctrl-Space reopens it. Focus stays in the composer, and the selected
 row scrolls into view. Dismissal and draft state belong to each chat.
 
 The fixed list is `/model`, `/thinking`, `/new`, `/resume`, `/name`, `/session`,
-`/tree`, `/fork`, `/clone`, `/compact`, `/copy`, `/quit`. This slice connects only
-`/new` to the **same New Chat action** as the sidebar, opening one unsent chat
-in the selected project. The other entries explicitly say **not wired yet**;
-their dedicated flows remain SPI-041 onward. There is no terminal emulator or
-extension-command execution.
+`/tree`, `/fork`, `/clone`, `/compact`, `/copy`, `/quit`. `/new` uses the
+**same New Chat action** as the sidebar, opening one unsent chat in the selected
+project. `/model` and `/thinking` open the **existing graphical next-prompt
+pickers**, focused with the current value selected. Up/Down and Home/End browse;
+Enter/Space or clicking an option confirms. Only confirmation changes settings
+and consumes the originating slash draft. Esc cancels, preserving settings and
+the exact draft, and returns focus to the composer; Ctrl-Space reopens the slash
+chooser. A newer draft edited while the picker is open is never consumed.
+The other entries explicitly say **not wired yet**; their dedicated flows remain
+SPI-042 onward. There is no terminal emulator or extension-command execution.
 
 Leading-slash drafts, including unknown commands and dismissed selectors, are
 never sent to Pi. Remove the initial slash or begin with ordinary prose to send
@@ -43,7 +48,9 @@ a controlled loopback model, not a remote provider):
 ```sh
 cargo build --locked --bin simple-pi-ide
 python3 -B tests/native_spi040.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi040-native
+python3 -B tests/native_spi041.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi041-native
 cargo test --locked --test behavior spi040
+cargo test --locked --test behavior spi041
 ```
 
 Native assertions cover the twelve entries, keyboard navigation/dismiss/reopen,
@@ -52,7 +59,12 @@ Enter and slash activation during a held real Pi run, and unchanged config and
 project files. They inspect Pi's saved user messages and native accessibility
 text, not private command helpers. Scripted-Pi GPUI action tests additionally
 cover pointer activation, Home/End/wrap scroll geometry, Ctrl-Space and per-chat
-chooser isolation. No VoiceOver claim is made.
+chooser isolation. SPI-041 additionally confirms model/thinking through keyboard
+slash commands, browses and cancels second selections, reopens with the current
+values selected, and checks the next prompt's delivered model and reasoning
+effort at the loopback provider plus Pi's saved user message. Scripted action
+coverage adds pointer selection, per-chat picker ownership, and newer-draft
+preservation. No VoiceOver or remote-provider claim is made.
 
 ## Open-file refresh (SPI-039)
 
