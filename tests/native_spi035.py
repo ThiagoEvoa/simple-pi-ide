@@ -36,13 +36,16 @@ def main():
         for name in ['home', 'agent', 'bin', 'project', 'external']:
             (root / name).mkdir()
         project = root / 'project'
-        (project / 'relative.txt').write_text('SPI035 ORIGINAL parent content -- must not open')
+        (project / 'relative.txt').write_text('SPI035 HEAD baseline')
         def git(*args):
             return subprocess.check_output(['/usr/bin/git', '-C', str(project), *args], text=True).strip()
         git('init', '-b', 'fixture')
         git('add', '.')
         git('-c', 'user.name=SPI035 fixture', '-c', 'user.email=fixture@example.invalid',
             '-c', 'commit.gpgsign=false', 'commit', '-m', 'Disposable baseline')
+        # SPI-037 legitimately renders HEAD. Keep the wrong parent-worktree
+        # sentinel out of the committed baseline so it still detects misrouting.
+        (project / 'relative.txt').write_text('SPI035 ORIGINAL parent content -- must not open')
         state = root / 'home/Library/Application Support/simple-pi-ide'
         state.mkdir(parents=True)
         projects = json.dumps([{'name': 'SPI035 project', 'path': str(project)}]).encode()
@@ -188,6 +191,8 @@ def main():
             tree = observe('relative file from effective cwd, not project root', lambda t:
                            'SPI035 ISOLATED relative contents' in t and 'Resolved path: ' + str(relative) in t)
             assert 'SPI035 ORIGINAL parent content' not in tree
+            assert 'Working tree changes' in tree
+            assert '1 − SPI035 HEAD baseline' in tree and '1 + SPI035 ISOLATED relative contents' in tree
             # Open focuses the read-only region. Typing cannot edit it or the
             # underlying file; Escape returns to the composer without stopping.
             text('MUST_NOT_EDIT_SPI035')

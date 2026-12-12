@@ -65,6 +65,8 @@ gpui_platform = { version = "0.3", features = ["font-kit", "runtime_shaders"] }
 serde_json = "1"
 # Composer navigation/deletion must follow grapheme, not byte, boundaries.
 unicode-segmentation = "1"
+# Bounded-time line alignment for read-only HEAD-to-disk working tree changes.
+similar = "3.2.1"
 # Nonblocking child stdout keeps Pi readiness deadlines bounded, including
 # inherited pipes held open by a trusted extension subprocess.
 libc = "0.2"

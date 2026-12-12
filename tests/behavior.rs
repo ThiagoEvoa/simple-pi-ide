@@ -8194,3 +8194,298 @@ async fn spi036_saved_unverified_results_do_not_confirm_file_changes(cx: &mut Te
         window.update(cx, |_, w, _| w.remove_window()).unwrap();
     }
 }
+
+// SPI-037: real Git/index/worktrees, production transcript Open file action;
+// only the Pi response is scripted. Assert rendered contents, not diff helpers.
+fn spi037_git(path: &std::path::Path, args: &[&str]) -> String {
+    let output = std::process::Command::new("/usr/bin/git")
+        .arg("-C")
+        .arg(path)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{args:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+#[gpui::test]
+async fn spi037_head_to_disk_net_changes_ignore_index_and_stay_with_each_worktree(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    let relative = "nested/compare.txt";
+    std::fs::create_dir(fixture.project_dir().join("nested")).unwrap();
+    let baseline = "first HEAD\nretained\nlast HEAD\n";
+    std::fs::write(fixture.project_dir().join(relative), baseline).unwrap();
+    fixture_git(&fixture, &["add", relative]);
+    fixture_git(&fixture, &["commit", "-m", "Disposable SPI037 baseline"]);
+    install_inspecting_pi(&fixture, "print('Open nested/compare.txt')");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1100.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd_a = effective_path(cx, &window);
+    let path_a = cwd_a.join(relative);
+    std::fs::write(&path_a, "first STAGED\nretained\nlast HEAD\n").unwrap();
+    spi037_git(&cwd_a, &["add", relative]);
+    std::fs::write(&path_a, "first STAGED\nretained\nlast UNSTAGED\n").unwrap();
+    let index = spi037_git(&cwd_a, &["show", ":nested/compare.txt"]);
+    let head = spi037_git(&cwd_a, &["rev-parse", "HEAD"]);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Open nested/compare.txt");
+    spi030_click(cx, &mut vctx, "send-message");
+    spi030_click(cx, &mut vctx, "file-link-nested/compare.txt");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "Working tree changes"),
+        "{texts:?}"
+    );
+    for value in [
+        "1 − first HEAD",
+        "1 + first STAGED",
+        "3 − last HEAD",
+        "3 + last UNSTAGED",
+        "HEAD",
+        "On disk",
+    ] {
+        assert!(
+            texts.iter().any(|t| t == value),
+            "missing {value}: {texts:?}"
+        );
+    }
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Baseline: HEAD {}", head.trim()))
+    );
+    // Reversing the staged edit on disk yields no net changes (index still dirty).
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    std::fs::write(&path_a, baseline).unwrap();
+    spi030_click(cx, &mut vctx, "file-link-nested/compare.txt");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "No net changes against HEAD."),
+        "{texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t.contains("STAGED")));
+    assert_eq!(spi037_git(&cwd_a, &["show", ":nested/compare.txt"]), index);
+    // Open the equivalent relative path through a second chat/worktree.
+    std::fs::write(&path_a, "first WORKTREE A\nretained\nlast HEAD\n").unwrap();
+    spi030_click(cx, &mut vctx, "file-link-nested/compare.txt");
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    let cwd_b = effective_path(cx, &window);
+    assert_ne!(cwd_a, cwd_b);
+    std::fs::write(
+        cwd_b.join(relative),
+        "first WORKTREE B\nretained\nlast HEAD\n",
+    )
+    .unwrap();
+    // B's baseline is different too, not the parent's or A's HEAD.
+    spi037_git(&cwd_b, &["add", relative]);
+    spi037_git(
+        &cwd_b,
+        &[
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-m",
+            "Disposable B baseline",
+        ],
+    );
+    std::fs::write(cwd_b.join(relative), "first B DISK\nretained\nlast HEAD\n").unwrap();
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Open nested/compare.txt");
+    spi030_click(cx, &mut vctx, "send-message");
+    spi030_click(cx, &mut vctx, "file-link-nested/compare.txt");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 − first WORKTREE B"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t == "1 + first B DISK"), "{texts:?}");
+    assert!(!texts.iter().any(|t| t.contains("WORKTREE A")));
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "1 + first WORKTREE A"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("WORKTREE B") || t.contains("B DISK"))
+    );
+    assert_eq!(spi037_git(&cwd_a, &["show", ":nested/compare.txt"]), index);
+    assert_eq!(
+        std::fs::read_to_string(fixture.project_dir().join(relative)).unwrap(),
+        baseline
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi037_literal_paths_newlines_large_baselines_and_unavailable_baselines(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    let large_prefix = (0..6000)
+        .map(|i| format!("retained line {i}\n"))
+        .collect::<String>();
+    let cases: Vec<(&str, Vec<u8>, String, &str, bool)> = vec![
+        (
+            "newline.txt",
+            b"same\n".to_vec(),
+            "same".into(),
+            "1 + same ⟪no newline⟫",
+            true,
+        ),
+        (
+            "crlf.txt",
+            b"same\r\n".to_vec(),
+            "same\n".into(),
+            "1 − same␍",
+            true,
+        ),
+        (
+            "odd [*].txt",
+            b"literal HEAD\n".to_vec(),
+            "literal disk\n".into(),
+            "1 − literal HEAD",
+            true,
+        ),
+        (
+            "large.txt",
+            format!("{large_prefix}large HEAD tail\n").into_bytes(),
+            format!("{large_prefix}large disk tail\n"),
+            "6001 − large HEAD tail",
+            true,
+        ),
+        (
+            "removed-index.txt",
+            b"HEAD present\n".to_vec(),
+            "index absent\n".into(),
+            "1 − HEAD present",
+            true,
+        ),
+        (
+            "empty.txt",
+            b"delete this\n".to_vec(),
+            String::new(),
+            "1 − delete this",
+            true,
+        ),
+        (
+            "insert.txt",
+            Vec::new(),
+            "insert this\n".into(),
+            "1 + insert this",
+            true,
+        ),
+        (
+            "binary.txt",
+            b"binary\0HEAD".to_vec(),
+            "safe disk text".into(),
+            "Working tree changes unavailable: The HEAD baseline contains binary data.",
+            false,
+        ),
+        (
+            "oversize.txt",
+            vec![b'x'; 4 * 1024 * 1024 + 1],
+            "small disk text".into(),
+            "Working tree changes unavailable: The HEAD baseline exceeds the read-only pane's 4 MiB limit.",
+            false,
+        ),
+        (
+            "invalid.txt",
+            vec![0xff],
+            "UTF-8 disk text".into(),
+            "Working tree changes unavailable:",
+            false,
+        ),
+        (
+            "many.txt",
+            "old\n".repeat(1100).into_bytes(),
+            "new\n".repeat(1100),
+            "Diff display limited to 1000 rows and 2000 characters per line.",
+            true,
+        ),
+        (
+            "long.txt",
+            format!("{}\n", "a".repeat(2100)).into_bytes(),
+            format!("{}\n", "b".repeat(2100)),
+            "… [line clipped]",
+            true,
+        ),
+    ];
+    for (name, baseline, _, _, _) in &cases {
+        std::fs::write(fixture.project_dir().join(name), baseline).unwrap();
+        fixture_git(&fixture, &["add", "--", name]);
+    }
+    fixture_git(
+        &fixture,
+        &["commit", "-m", "Disposable SPI037 edge baselines"],
+    );
+    install_inspecting_pi(&fixture, "print('Ready')");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1600.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd = effective_path(cx, &window);
+    for (name, _, disk, _, _) in &cases {
+        std::fs::write(cwd.join(name), disk).unwrap();
+    }
+    spi037_git(&cwd, &["rm", "--cached", "--", "removed-index.txt"]);
+    let index = spi037_git(&cwd, &["diff", "--cached", "--raw"]);
+    // One user text links all targets, including an exact pathspec-like name.
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input(
+        &cases
+            .iter()
+            .map(|(n, ..)| format!("`{n}`"))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    spi030_click(cx, &mut vctx, "send-message");
+    for (name, _, disk, expected, has_diff) in &cases {
+        // Activate the rendered production transcript link.
+        let selector: &'static str = Box::leak(format!("file-link-{name}").into_boxed_str());
+        spi030_click(cx, &mut vctx, selector);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|t| t.contains(expected)),
+            "missing {expected} for {name}"
+        );
+        assert_eq!(
+            texts.iter().any(|t| t == "Working tree changes"),
+            *has_diff,
+            "{name}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.contains("[Git output truncated]")),
+            "{name}"
+        );
+        if !has_diff {
+            assert!(
+                texts.iter().any(|t| t == disk),
+                "disk fallback missing for {name}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(cwd.join(name)).unwrap(), *disk);
+        spi030_click(cx, &mut vctx, "close-file-pane");
+    }
+    assert_eq!(spi037_git(&cwd, &["diff", "--cached", "--raw"]), index);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
