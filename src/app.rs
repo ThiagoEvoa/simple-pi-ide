@@ -80,6 +80,13 @@ gpui::actions!(
         SelectRight,
         SelectAll,
         HoldDraft,
+        SlashUp,
+        SlashDown,
+        SlashHome,
+        SlashEnd,
+        SlashActivate,
+        SlashDismiss,
+        SlashOpen,
         StopRun,
         FocusNext,
         FocusPrevious,
@@ -98,6 +105,7 @@ mod files;
 mod quit;
 mod rename;
 mod resume;
+mod slash;
 mod trash;
 use quit::{Quit, QuitDialog};
 
@@ -338,6 +346,7 @@ pub struct RootView {
 struct Chat {
     id: u64,
     message: String,
+    slash: slash::Chooser,
     readiness: Option<Readiness>,
     checking_pi: bool,
     run_state: RunState,
@@ -440,6 +449,7 @@ impl Chat {
         Chat {
             id,
             message: String::new(),
+            slash: slash::Chooser::default(),
             readiness: None,
             checking_pi: false,
             run_state: RunState::Idle,
@@ -1454,6 +1464,7 @@ impl RootView {
             return None;
         }
         message.replace_range(replace.clone(), replacement);
+        self.slash_edited();
         Some(replace.start..replace.start + replacement.len())
     }
 
@@ -1536,6 +1547,9 @@ impl RootView {
     /// One click captures one prompt. Readiness failures don't consume it;
     /// later edits never get submitted implicitly. RPC I/O stays off the UI.
     fn send(&mut self, cx: &mut Context<Self>) {
+        if self.active_message().is_some_and(slash::is_command_draft) {
+            return;
+        }
         self.submit_send(None, cx);
     }
 
@@ -2070,6 +2084,7 @@ impl RootView {
             };
             let message = chat.message.clone();
             let can_send = !message.trim().is_empty()
+                && !slash::is_command_draft(&message)
                 && !busy
                 && warning.is_none()
                 && !chat.connection_lost
@@ -2201,6 +2216,7 @@ impl RootView {
                         })),
                 )
                 .child(self.render_pi_selections(chat, cx))
+                .when(slash::is_command_draft(&chat.message), |view| view.child(self.render_slash(chat, cx)))
                 .child(
                     div()
                         .relative()
@@ -2214,7 +2230,21 @@ impl RootView {
                         .text_sm()
                         .text_color(rgb(TEXT_PRIMARY))
                         .track_focus(&focus)
-                        .key_context(if busy { "ChatComposer PiBusy" } else { "ChatComposer" })
+                        .key_context(match (busy, slash::is_command_draft(&chat.message), chat.slash.open(&chat.message)) {
+                            (true, true, true) => "ChatComposer PiBusy SlashDraft SlashOpen",
+                            (true, true, false) => "ChatComposer PiBusy SlashDraft",
+                            (false, true, true) => "ChatComposer SlashDraft SlashOpen",
+                            (false, true, false) => "ChatComposer SlashDraft",
+                            (true, false, _) => "ChatComposer PiBusy",
+                            _ => "ChatComposer",
+                        })
+                        .on_action(cx.listener(|this, _: &SlashUp, w, cx| this.slash_key("up", w, cx)))
+                        .on_action(cx.listener(|this, _: &SlashDown, w, cx| this.slash_key("down", w, cx)))
+                        .on_action(cx.listener(|this, _: &SlashHome, w, cx| this.slash_key("home", w, cx)))
+                        .on_action(cx.listener(|this, _: &SlashEnd, w, cx| this.slash_key("end", w, cx)))
+                        .on_action(cx.listener(|this, _: &SlashActivate, w, cx| this.slash_key("enter", w, cx)))
+                        .on_action(cx.listener(|this, _: &SlashDismiss, w, cx| this.slash_key("escape", w, cx)))
+                        .on_action(cx.listener(|this, _: &SlashOpen, w, cx| this.slash_key("open", w, cx)))
                         // Consume submission keys while busy without inserting a
                         // newline or touching the draft. Shift-Enter still edits.
                         .on_action(cx.listener(|_, _: &HoldDraft, _, _| {}))
@@ -3039,6 +3069,22 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("cmd-enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("ctrl-enter", HoldDraft, Some("ChatComposer && PiBusy")),
+            gpui::KeyBinding::new("up", SlashUp, Some("ChatComposer && SlashDraft")),
+            gpui::KeyBinding::new("down", SlashDown, Some("ChatComposer && SlashDraft")),
+            gpui::KeyBinding::new("home", SlashHome, Some("ChatComposer && SlashOpen")),
+            gpui::KeyBinding::new("end", SlashEnd, Some("ChatComposer && SlashOpen")),
+            gpui::KeyBinding::new("enter", SlashActivate, Some("ChatComposer && SlashDraft")),
+            gpui::KeyBinding::new(
+                "cmd-enter",
+                SlashActivate,
+                Some("ChatComposer && SlashDraft"),
+            ),
+            gpui::KeyBinding::new(
+                "ctrl-enter",
+                SlashActivate,
+                Some("ChatComposer && SlashDraft"),
+            ),
+            gpui::KeyBinding::new("ctrl-space", SlashOpen, Some("ChatComposer && SlashDraft")),
             gpui::KeyBinding::new("backspace", Backspace, Some("RenameInput")),
             gpui::KeyBinding::new("delete", Delete, Some("RenameInput")),
             gpui::KeyBinding::new("left", Left, Some("RenameInput")),
@@ -3050,6 +3096,7 @@ pub fn open_main_window_with_pi(
             // the scoped pane dismissal below takes precedence there.
             gpui::KeyBinding::new("escape", StopRun, None),
             gpui::KeyBinding::new("escape", CloseFilePane, Some("FilePane")),
+            gpui::KeyBinding::new("escape", SlashDismiss, Some("ChatComposer && SlashOpen")),
         ]);
         cx.set_menus([gpui::Menu {
             name: "Simple Pi IDE".into(),

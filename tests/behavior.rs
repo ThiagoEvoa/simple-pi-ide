@@ -8878,3 +8878,196 @@ async fn spi039_refresh_stays_with_chat_worktree_and_original_link_and_stops_on_
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
+
+// SPI-040: drive production composer input/keys, inspect visible chooser and
+// chat rows. No command handler or private chooser helper is invoked directly.
+#[gpui::test]
+async fn spi040_slash_keyboard_cancel_reopen_activate_once_without_prompt(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/");
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible.iter().any(|t| t == "Built-in commands"),
+        "{visible:?}"
+    );
+    for command in [
+        "/model",
+        "/thinking",
+        "/new",
+        "/resume",
+        "/name",
+        "/session",
+        "/tree",
+        "/fork",
+        "/clone",
+        "/compact",
+        "/copy",
+        "/quit",
+    ] {
+        assert!(
+            visible
+                .iter()
+                .any(|t| t.starts_with(&format!("{command} ·"))),
+            "missing {command}: {visible:?}"
+        );
+    }
+    vctx.simulate_keystrokes("down escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Built-in commands")
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "/", 1);
+    vctx.simulate_keystrokes("ctrl-space home down down");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "/new · New Chat · selected")
+    );
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    assert!(vctx.debug_bounds("unsent-chat-1").is_some());
+    assert!(
+        vctx.debug_bounds("unsent-chat-2").is_none(),
+        "one activation must create only one new chat"
+    );
+    assert!(
+        !fixture.root().join("inbox.json").exists(),
+        "selector must not deliver a prompt"
+    );
+    assert!(!read_a11y_texts(cx, *window).iter().any(|t| t == "You"));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi040_filter_unavailable_unsupported_and_dismissed_commands_never_send(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    for input in ["/model", "/new extra", "/unsupported", "/", "/new"] {
+        vctx.simulate_keystrokes("cmd-a");
+        vctx.simulate_input(input);
+        settle_for_a11y(cx, &mut vctx);
+        if input == "/model" {
+            let texts = read_a11y_texts(cx, *window);
+            assert!(texts.iter().any(|t| t.starts_with("/model ·")));
+            assert!(!texts.iter().any(|t| t.starts_with("/thinking ·")));
+            vctx.simulate_keystrokes("enter");
+            settle_for_a11y(cx, &mut vctx);
+            assert!(
+                read_a11y_texts(cx, *window)
+                    .iter()
+                    .any(|t| t.contains("/model is not wired yet"))
+            );
+        }
+        if input == "/new extra" || input == "/unsupported" {
+            assert!(
+                read_a11y_texts(cx, *window)
+                    .iter()
+                    .any(|t| t.contains("No matching built-in"))
+            );
+        }
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        for key in ["enter", "cmd-enter", "ctrl-enter"] {
+            vctx.simulate_keystrokes(key);
+            assert_composer_text_and_caret(cx, &mut vctx, &window, input, input.len());
+        }
+        spi030_click(cx, &mut vctx, "send-message");
+        assert!(!fixture.root().join("inbox.json").exists());
+        assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    }
+    // Pointer activation is the same command path; repeated Enter in the new
+    // plain composer must not create another chat or submit a prompt.
+    vctx.simulate_keystrokes("ctrl-space");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "slash-option-2");
+    assert!(vctx.debug_bounds("unsent-chat-1").is_some());
+    assert!(vctx.debug_bounds("unsent-chat-2").is_none());
+    assert!(!fixture.root().join("inbox.json").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi040_browsing_wraps_scrolls_and_dismissal_stays_with_its_chat(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/");
+    settle_for_a11y(cx, &mut vctx);
+    for key in ["end", "home", "up", "down"] {
+        vctx.simulate_keystrokes(key);
+        settle_for_a11y(cx, &mut vctx);
+        let last = matches!(key, "end" | "up");
+        let label = if last {
+            "/quit · Quit — not wired yet · selected"
+        } else {
+            "/model · Model picker — not wired yet · selected"
+        };
+        assert!(read_a11y_texts(cx, *window).iter().any(|t| t == label));
+        let chooser = vctx.debug_bounds("slash-chooser").unwrap();
+        let row = vctx
+            .debug_bounds(if last {
+                "slash-option-11"
+            } else {
+                "slash-option-0"
+            })
+            .unwrap();
+        assert!(
+            chooser.contains(&row.center()),
+            "selected row reachable: {row:?} in {chooser:?}"
+        );
+        assert!(chooser.origin.y >= gpui::px(0.) && chooser.bottom() <= gpui::px(640.));
+        let composer = vctx.debug_bounds("chat-composer").unwrap();
+        assert!(
+            composer.bottom() < gpui::px(640.),
+            "chooser must not push draft out of window"
+        );
+    }
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("/model");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Built-in commands")
+    );
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Built-in commands")
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "/", 1);
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("ctrl-space");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Built-in commands")
+    );
+    assert!(!fixture.root().join("inbox.json").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
