@@ -2058,7 +2058,16 @@ import os, uuid
 session_id = str(uuid.uuid4())
 identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 outcome = {outcome:?}
-if sys.argv[1:] not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    if not launch_args[-1].endswith('ide-tree-navigate.js'):
+        sys.exit(2)
+    launch_args = launch_args[:-2]
+if launch_args not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
     sys.exit(2)
 if not os.path.isfile('MARKER.txt'):
     sys.exit(3)
@@ -2515,7 +2524,16 @@ identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI
 with open({receipt:?}, 'w') as f:
     json.dump({{'pid': os.getpid(), 'cwd': os.getcwd()}}, f)
 outcome = {outcome:?}
-if sys.argv[1:] not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    if not launch_args[-1].endswith('ide-tree-navigate.js'):
+        sys.exit(2)
+    launch_args = launch_args[:-2]
+if launch_args not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
     sys.exit(2)
 selected = {{'provider': 'fixture', 'id': 'configured'}}
 def emit(record):
@@ -9626,5 +9644,181 @@ async fn spi043_failed_stats_read_is_honest_and_leaves_the_conversation_usable(
     vctx.simulate_keystrokes("escape");
     settle_for_a11y(cx, &mut vctx);
     assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// SPI-044: the graphical history-tree selector over Pi's validated tree data
+// distinguishes the current position from its branches. Cancelling never
+// changes the history position; confirming a different branch node moves the
+// active history through Pi's supported extension navigation operation — the
+// IDE verifies the move against Pi's own data and never edits history files.
+#[gpui::test]
+async fn spi044_tree_selector_distinguishes_position_and_branches_confirming_moves_history(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi044_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    settle_for_a11y(cx, &mut vctx);
+    let original = std::fs::read(&history).unwrap();
+    let answer_id = "00000000-0000-4000-8000-000000000042";
+    let branch_id = "00000000-0000-4000-8000-000000000043";
+    let leaf = fixture.root().join("tree-leaf");
+    assert_eq!(std::fs::read_to_string(&leaf).unwrap(), answer_id);
+    // Cancelling: the selector distinguishes the current position and the
+    // branches, and Escape dismisses it without changing the position.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "History tree"), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| *t == format!("branching history · 3 entries · current position: {answer_id}")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Row 1: branch point. user: SPI044 first question"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| *t == "Row 2: current position. assistant: SPI044 first answer"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Row 3: user: SPI044 branched question"),
+        "{texts:?}"
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(!texts.iter().any(|t| t == "History tree"), "{texts:?}");
+    // Canceling changed nothing: the position and the history are intact.
+    assert_eq!(std::fs::read_to_string(&leaf).unwrap(), answer_id);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    // Confirming: reopen, move the selection to the branch node, and confirm.
+    // The move goes through Pi's supported operation and is verified against
+    // Pi's own data; the history file is never edited.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("down down");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t
+            == "Moved the current position to the selected entry; the active history now follows that branch."),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| *t == format!("branching history · 3 entries · current position: {branch_id}")),
+        "{texts:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&leaf).unwrap(), branch_id);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// SPI-044: a failed read-only tree answer is an honest failure, and the idle
+// conversation survives it: the selector returns the chat and a retry reads
+// the tree again.
+#[gpui::test]
+async fn spi044_failed_tree_read_is_honest_and_leaves_the_conversation_usable(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi044_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    settle_for_a11y(cx, &mut vctx);
+    let original = std::fs::read(&history).unwrap();
+    std::fs::write(fixture.root().join("tree-fail"), "").unwrap();
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "Pi could not answer the read-only session-tree request. Nothing about the session was changed; close and retry, or inspect the session in Pi."),
+        "{texts:?}"
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    std::fs::remove_file(fixture.root().join("tree-fail")).unwrap();
+    // The failed read returned its idle conversation: a retry shows the tree.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "History tree"), "{texts:?}");
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+// SPI-044: with no open Pi session, /tree explains itself honestly instead of
+// opening the selector; the command draft stays visible and is never sent.
+#[gpui::test]
+async fn spi044_tree_command_without_open_session_is_an_honest_notice(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi031_history(&fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi044_rpc.py"),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "/tree is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."),
+        "{texts:?}"
+    );
+    // The unavailable explanation follows the existing unwired-command
+    // pattern: the command draft stays visible and can never be sent.
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "/tree", 5);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }

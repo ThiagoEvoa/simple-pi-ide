@@ -152,8 +152,8 @@ pub const CONTRACT: &[CommandContract] = &[
     },
     CommandContract {
         command: "/tree",
-        operation: "GAP: read-only RPC get_tree + get_entries exist, but tree navigation (moving the leaf) has no supported RPC operation — it is interactive-TUI only (session_before_tree fires for TUI navigation). Escalated, not dropped.",
-        supported: false,
+        operation: "RPC get_tree + get_entries (read-only validated tree and live leafId; the RPC surface has no tree-navigation command type). The documented supported navigation operation is the extension API ctx.navigateTree, dispatched through the prompt command as /ide-tree-navigate <entryId>; verified end-to-end for SPI-044 against live Pi 1.9.0. The IDE never edits session history files to emulate navigation.",
+        supported: true,
     },
     CommandContract {
         command: "/fork",
@@ -505,7 +505,7 @@ pub fn run_commands_scenario(
         .unwrap_or(0);
     let entries_leaf = data_str(&entries, "leafId");
     report.check(
-        "/tree: get_tree + get_entries read the session tree (navigation is a gap)",
+        "/tree: get_tree + get_entries read the session tree (navigation is the extension API operation, SPI-044)",
         tree.get("success") == Some(&Value::Bool(true))
             && tree_roots > 0
             && entries.get("success") == Some(&Value::Bool(true))

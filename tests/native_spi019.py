@@ -78,7 +78,15 @@ Path({str(root / 'starts')!r}, str(os.getpid()) + '.json').write_text(json.dumps
         else:
             inspection = (repo / 'tests/support/spi019_effect.py').read_text()
             script += f'''
-assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    assert launch_args[-1].endswith('ide-tree-navigate.js')
+    launch_args = launch_args[:-2]
+assert launch_args in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 selected = {{'provider':'fixture','id':'configured'}}
 def emit(record): print(json.dumps(record), flush=True)
 for line in sys.stdin:

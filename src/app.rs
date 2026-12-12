@@ -109,6 +109,7 @@ mod resume;
 mod session_info;
 mod slash;
 mod trash;
+mod tree;
 use quit::{Quit, QuitDialog};
 
 /// Install the macOS pre-termination veto before accepting user actions.
@@ -335,6 +336,8 @@ pub struct RootView {
     resume_pending: bool,
     rename_dialog: Option<rename::RenameDialog>,
     session_info_dialog: Option<session_info::SessionInfoDialog>,
+    // SPI-044: the graphical selector over Pi's validated session tree.
+    tree_dialog: Option<tree::TreeDialog>,
     delete_dialog: Option<trash::DeleteDialog>,
     quit_generation: u64,
     quit_focus: FocusHandle,
@@ -363,6 +366,9 @@ struct Chat {
     // SPI-043: a read-only statistics read owns the idle conversation until
     // its background answer returns it.
     session_info_pending: bool,
+    // SPI-044: the tree selector and its navigation confirmation own the idle
+    // conversation until their background answers return it.
+    tree_pending: bool,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -467,6 +473,7 @@ impl Chat {
             delete_failed: false,
             rename_unconfirmed: false,
             session_info_pending: false,
+            tree_pending: false,
             pi_selections: None,
             pi_selection_error: None,
             next_model: None,
@@ -507,6 +514,7 @@ impl Chat {
         self.deleting
             || self.renaming
             || self.session_info_pending
+            || self.tree_pending
             || self.checking_pi
             || self.run_state.is_active()
     }
@@ -1126,6 +1134,7 @@ impl RootView {
             resume_pending: false,
             rename_dialog: None,
             session_info_dialog: None,
+            tree_dialog: None,
             delete_dialog: None,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
@@ -2722,6 +2731,9 @@ impl Render for RootView {
         }
         if self.session_info_dialog.is_some() {
             return self.render_session_info(window, cx);
+        }
+        if self.tree_dialog.is_some() {
+            return self.render_tree(window, cx);
         }
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))

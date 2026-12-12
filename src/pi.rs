@@ -20,8 +20,31 @@ use crate::session_association::SessionIdentity;
 
 mod catalog;
 mod resume;
+mod tree;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
 pub(crate) use resume::ResumeOutcome;
+pub(crate) use tree::{SessionTree, TreeFailure};
+
+/// SPI-044: the IDE's internal navigation extension, bundled with the app.
+/// Pi's RPC surface has no tree-navigation command; the supported operation
+/// (`ctx.navigateTree`) exists only through the extension API, so the IDE
+/// ships this one command and loads it at every Pi launch. It never touches
+/// session history files.
+pub(crate) const TREE_EXTENSION: &str = include_str!("../extensions/ide-tree-navigate.js");
+
+/// The absolute path the bundled extension is loaded from. Written atomically
+/// so concurrent launches never observe a partial copy. Returns `None` when
+/// the file cannot be prepared; the tree selector then reports the missing
+/// supported operation honestly instead of emulating it.
+fn tree_extension_path() -> Option<PathBuf> {
+    let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join("ide-tree-navigate.js");
+    let temporary = directory.join(format!("ide-tree-navigate-{}.tmp", std::process::id()));
+    std::fs::write(&temporary, TREE_EXTENSION).ok()?;
+    std::fs::rename(&temporary, &path).ok()?;
+    Some(path)
+}
 
 /// How the Pi child inherits its environment. Normal app launches inherit all
 /// configuration unchanged. Isolated launches let integration tests supply a
@@ -202,6 +225,11 @@ impl PiLaunch {
             if let Some(level) = &saved.saved_thinking {
                 command.args(["--thinking", level]);
             }
+        }
+        // SPI-044: load the bundled internal extension so the documented
+        // supported tree-navigation operation is available to this launch.
+        if let Some(extension) = tree_extension_path() {
+            command.arg("--extension").arg(extension);
         }
         self.configure_command(&mut command);
         // Spawn and register under the same lock as shutdown. Once closing
@@ -501,6 +529,83 @@ impl PiSession {
             return match response.get("success").and_then(Value::as_bool) {
                 Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
                 _ => Err(SessionInfoFailure::Unavailable),
+            };
+        }
+    }
+
+    /// SPI-044: read the validated session tree and the live current
+    /// position. This RPC is read-only; a failed or malformed answer never
+    /// changes the session or its history.
+    pub(crate) fn tree(&mut self) -> Result<SessionTree, TreeFailure> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let data = self.tree_command("get_tree", json!({}), deadline)?;
+        tree::parse_tree(&data).map_err(|_| TreeFailure::Unavailable)
+    }
+
+    /// SPI-044: confirm a tree selection through Pi's supported operation.
+    ///
+    /// Pi's RPC surface has no tree-navigation command; the documented
+    /// supported route is the internal extension command dispatched through
+    /// `prompt` (`get_commands`: run a command by prefixing its name with
+    /// `/`), which calls Pi's `ctx.navigateTree`. The guard verifies the
+    /// command is registered before dispatching, so the command text can
+    /// never reach the model as an ordinary prompt. The move is verified
+    /// against Pi's own `get_entries` data; the IDE never edits session
+    /// history files to emulate navigation.
+    pub(crate) fn navigate_tree(&mut self, target: &str) -> Result<SessionTree, TreeFailure> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        let commands = self.tree_command("get_commands", json!({}), deadline)?;
+        let registered = commands
+            .get("commands")
+            .and_then(Value::as_array)
+            .is_some_and(|list| {
+                list.iter().any(|command| {
+                    command.get("name").and_then(Value::as_str) == Some("ide-tree-navigate")
+                        && command.get("source").and_then(Value::as_str) == Some("extension")
+                })
+            });
+        if !registered {
+            return Err(TreeFailure::Unsupported);
+        }
+        let response = self.tree_command(
+            "prompt",
+            json!({"message": format!("/ide-tree-navigate {target}")}),
+            deadline,
+        )?;
+        if response.get("disposition").and_then(Value::as_str) != Some("handled") {
+            // The command text was not executed as an extension command.
+            return Err(TreeFailure::Unsupported);
+        }
+        let entries = self.tree_command("get_entries", json!({}), deadline)?;
+        if entries.get("leafId").and_then(Value::as_str) != Some(target) {
+            return Err(TreeFailure::Rejected);
+        }
+        self.tree()
+    }
+
+    fn tree_command(
+        &mut self,
+        command: &str,
+        mut payload: Value,
+        deadline: Instant,
+    ) -> Result<Value, TreeFailure> {
+        let id = format!("ide-tree-{}", self.next_request);
+        self.next_request += 1;
+        payload["id"] = json!(id);
+        payload["type"] = json!(command);
+        self.write(payload, deadline)
+            .map_err(|_| TreeFailure::Unavailable)?;
+        loop {
+            let response = self.read(deadline).map_err(|_| TreeFailure::Unavailable)?;
+            if response.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if response["type"] != "response" || response["command"] != command {
+                return Err(TreeFailure::Unavailable);
+            }
+            return match response.get("success").and_then(Value::as_bool) {
+                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
+                _ => Err(TreeFailure::Unavailable),
             };
         }
     }
