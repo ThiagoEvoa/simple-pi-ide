@@ -2058,7 +2058,16 @@ import os, uuid
 session_id = str(uuid.uuid4())
 identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}}
 outcome = {outcome:?}
-if sys.argv[1:] not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    if not launch_args[-1].endswith('ide-tree-navigate.js'):
+        sys.exit(2)
+    launch_args = launch_args[:-2]
+if launch_args not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
     sys.exit(2)
 if not os.path.isfile('MARKER.txt'):
     sys.exit(3)
@@ -2515,7 +2524,16 @@ identity = {{'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI
 with open({receipt:?}, 'w') as f:
     json.dump({{'pid': os.getpid(), 'cwd': os.getcwd()}}, f)
 outcome = {outcome:?}
-if sys.argv[1:] not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    if not launch_args[-1].endswith('ide-tree-navigate.js'):
+        sys.exit(2)
+    launch_args = launch_args[:-2]
+if launch_args not in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]:
     sys.exit(2)
 selected = {{'provider': 'fixture', 'id': 'configured'}}
 def emit(record):

@@ -13,7 +13,15 @@ import threading
 import time
 
 root = Path(os.environ['SPI024_CONTROL_DIR'])
-assert sys.argv[1:] in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    assert launch_args[-1].endswith('ide-tree-navigate.js')
+    launch_args = launch_args[:-2]
+assert launch_args in [['--mode', 'rpc'], ['--mode', 'rpc', '--no-session']]
 owner = 'B' if Path.cwd().name == 'project-b' else 'A'
 model = {'provider': 'spi024-fixture', 'id': 'stop-confirmation'}
 lock = threading.Lock()

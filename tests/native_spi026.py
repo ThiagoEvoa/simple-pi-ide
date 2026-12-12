@@ -54,7 +54,15 @@ def main():
             (root / 'bin/pi').write_text('''#!/usr/bin/python3
 import json, os, sys
 from pathlib import Path
-assert sys.argv[1:] == ['--mode', 'rpc', '--no-session']
+launch_args = sys.argv[1:]
+# SPI-044: every launch additionally loads the bundled internal
+# tree-navigation extension. The boundary still pins the exact launch
+# contract: at most one trailing --extension argument naming the bundled
+# file, and nothing else may change.
+if len(launch_args) >= 2 and launch_args[-2] == '--extension':
+    assert launch_args[-1].endswith('ide-tree-navigate.js')
+    launch_args = launch_args[:-2]
+assert launch_args == ['--mode', 'rpc', '--no-session']
 agent = Path(os.environ['PI_CODING_AGENT_DIR'])
 settings = json.loads((agent / 'settings.json').read_text())
 selected = {'provider': settings['defaultProvider'], 'id': settings['defaultModel']}
