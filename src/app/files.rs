@@ -1,9 +1,10 @@
 //! Explicit text paths (SPI-035) and confirmed Pi write/edit targets (SPI-036).
-//! No prose change inference, Git diff, watching, editor, shell expansion, or
+//! HEAD-to-disk net changes (SPI-037). No prose inference, watching, editor, shell expansion, or
 //! writes. Filesystem work stays off UI.
 use super::*;
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::time::Duration;
 
 const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -30,9 +31,111 @@ impl Files {
 struct FilePane {
     generation: u64,
     path: PathBuf,
-    content: Option<Result<String, String>>,
+    content: Option<Result<FileSnapshot, String>>,
     focus: FocusHandle,
     scroll: gpui::ScrollHandle,
+}
+
+/// Kept only in this chat's in-memory pane. Both snapshots are read off UI.
+struct FileSnapshot {
+    text: String,
+    changes: Result<Option<WorkingChanges>, String>,
+}
+
+struct WorkingChanges {
+    head: String,
+    rows: Vec<ChangeRow>,
+    truncated: bool,
+}
+
+struct ChangeRow {
+    left: String,
+    right: String,
+    changed: bool,
+}
+
+impl WorkingChanges {
+    fn new(head: String, baseline: &str, disk: &str) -> Self {
+        let diff = similar::TextDiff::configure()
+            .timeout(Duration::from_millis(250))
+            .diff_lines(baseline, disk);
+        let old: Vec<_> = baseline.split_inclusive('\n').collect();
+        let new: Vec<_> = disk.split_inclusive('\n').collect();
+        let mut rows = Vec::new();
+        let mut truncated = false;
+        'groups: for (group_index, group) in diff.grouped_ops(3).iter().enumerate() {
+            if group_index > 0 {
+                rows.push(ChangeRow {
+                    left: "…".into(),
+                    right: "…".into(),
+                    changed: false,
+                });
+            }
+            for op in group {
+                let left = op.old_range();
+                let right = op.new_range();
+                let changed = op.tag() != similar::DiffTag::Equal;
+                for offset in 0..left.len().max(right.len()) {
+                    if rows.len() >= 1000 {
+                        truncated = true;
+                        break 'groups;
+                    }
+                    let mut cell = |lines: &[&str], range: &std::ops::Range<usize>, sign: &str| {
+                        if offset >= range.len() {
+                            return String::new();
+                        }
+                        let index = range.start + offset;
+                        let raw = lines[index];
+                        let line = raw.strip_suffix('\n').unwrap_or(raw);
+                        let mut visible: String = line
+                            .chars()
+                            .take(2000)
+                            .map(|c| if c == '\r' { '␍' } else { c })
+                            .collect();
+                        if line.chars().count() > 2000 {
+                            visible.push_str("… [line clipped]");
+                            truncated = true;
+                        }
+                        if !raw.ends_with('\n') {
+                            visible.push_str(" ⟪no newline⟫");
+                        }
+                        format!("{} {sign} {visible}", index + 1)
+                    };
+                    let left = cell(&old, &left, if changed { "−" } else { " " });
+                    let right = cell(&new, &right, if changed { "+" } else { " " });
+                    rows.push(ChangeRow {
+                        left,
+                        right,
+                        changed,
+                    });
+                }
+            }
+        }
+        Self {
+            head,
+            rows,
+            truncated,
+        }
+    }
+
+    fn render(&self) -> gpui::Div {
+        div().flex().flex_col().min_w_0()
+            .child(div().child(text!(format!("Baseline: HEAD {}", self.head))))
+            .child(div().flex().w_full()
+                .child(div().flex_1().min_w(px(210.)).child(text!("HEAD")))
+                .child(div().flex_1().min_w(px(210.)).child(text!("On disk"))))
+            .when(self.rows.is_empty(), |d| d.child(text!("No net changes against HEAD.")))
+            .when(self.truncated, |d| d.child(text!("Diff display limited to 1000 rows and 2000 characters per line. Use an external viewer for the complete changes.")))
+            .children(self.rows.iter().enumerate().map(|(index, row)| {
+                div().id(("working-change-row", index)).flex().w_full().items_stretch()
+                    .child(div().id("head-cell").flex_1().min_w(px(210.)).pr_2()
+                        .bg(rgb(if row.changed && !row.left.is_empty() { 0x482c32 } else { 0x202127 }))
+                        .child(text!(row.left.clone())))
+                    .child(div().id("disk-cell").flex_1().min_w(px(210.)).pl_2().border_l_1().border_color(rgb(0x44464d))
+                        .bg(rgb(if row.changed && !row.right.is_empty() { 0x244237 } else { 0x202127 }))
+                        .child(text!(row.right.clone())))
+            }))
+    }
 }
 
 /// A candidate's source span lets rendering prefer an existing quoted filename
@@ -396,7 +499,18 @@ impl RootView {
             focus,
             scroll: gpui::ScrollHandle::new(),
         });
-        let read = cx.background_spawn(async move { read_file(&path) });
+        let launch = self.pi_launch.clone();
+        let tools_base = owner.clone();
+        let read = cx.background_spawn(async move {
+            let (resolved, text) = read_file(&path)?;
+            let changes =
+                crate::worktree::head_file(&resolved, &tools_base, &launch, MAX_FILE_BYTES).map(
+                    |baseline| {
+                        baseline.map(|(head, baseline)| WorkingChanges::new(head, &baseline, &text))
+                    },
+                );
+            Ok::<_, String>((resolved, FileSnapshot { text, changes }))
+        });
         cx.spawn(async move |this, cx| {
             let result = read.await;
             let _ = this.update(cx, |this, cx| {
@@ -470,15 +584,30 @@ impl RootView {
             .files
             .pane
             .as_ref()?;
+        let changes = pane
+            .content
+            .as_ref()
+            .and_then(|c| c.as_ref().ok())
+            .and_then(|s| s.changes.as_ref().ok())
+            .and_then(|c| c.as_ref());
         let content = match &pane.content {
             None => "Loading current file contents…".to_owned(),
-            Some(Ok(text)) if text.is_empty() => "(Empty file)".to_owned(),
-            Some(Ok(text)) => text.clone(),
+            Some(Ok(_)) if changes.is_some() => String::new(),
+            Some(Ok(snapshot)) if snapshot.text.is_empty() => "(Empty file)".to_owned(),
+            Some(Ok(snapshot)) => snapshot.text.clone(),
             Some(Err(error)) => error.clone(),
         };
-        Some(div().w(px(340.)).flex_shrink_0().h_full().min_h_0().flex().flex_col().gap_2().p_3()
+        let git_error = pane
+            .content
+            .as_ref()
+            .and_then(|c| c.as_ref().ok())
+            .and_then(|s| s.changes.as_ref().err());
+        Some(div().w(px(if changes.is_some() { 480. } else { 340. })).flex_shrink_0().h_full().min_h_0().flex().flex_col().gap_2().p_3()
             .border_l_1().border_color(rgb(0x44464d)).text_color(rgb(TEXT_PRIMARY)).text_sm()
             .child(div().child(text!("Read-only file pane")))
+            .when(changes.is_some(), |d| d.child(text!("Working tree changes")))
+            .children(git_error.map(|e| div().id("file-pane-git-error").max_h(px(100.)).overflow_y_scroll().flex_none()
+                .child(text!(format!("Working tree changes unavailable: {e}")))))
             .child(div().id("file-pane-path").max_h(px(100.)).overflow_y_scroll().flex_none()
                 .child(text!(format!("Resolved path: {}", pane.path.display()))))
             .child(div().id("close-file-pane").debug_selector(|| "close-file-pane".to_owned())
@@ -490,7 +619,7 @@ impl RootView {
                     if matches!(e.keystroke.key.as_str(), "enter" | "space" | "escape") { this.close_file(w, cx); cx.stop_propagation(); }
                 })))
             .child(div().id("file-pane-content").debug_selector(|| "file-pane-content".to_owned())
-                .role(gpui::Role::Group).aria_label("Read-only file contents")
+                .role(gpui::Role::Group).aria_label(if changes.is_some() { "Working tree changes: HEAD and on-disk contents" } else { "Read-only file contents" })
                 .aria_description("Current UTF-8 contents, not an editor. Arrow keys, Page Up/Down, Home/End scroll. Escape closes and returns to the composer; Tab reaches other controls.")
                 .tab_index(0).tab_stop(true).track_focus(&pane.focus).key_context("FilePane")
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
@@ -504,6 +633,10 @@ impl RootView {
                 .on_action(cx.listener(|this, _: &ToolPageDown, _, cx| this.scroll_file("pagedown", cx)))
                 .on_action(cx.listener(|this, _: &ToolHome, _, cx| this.scroll_file("home", cx)))
                 .on_action(cx.listener(|this, _: &ToolEnd, _, cx| this.scroll_file("end", cx)))
-                .child(div().flex_none().debug_selector(|| "file-pane-text".to_owned()).child(text!(content)))))
+                .child(div().flex_none().debug_selector(|| "file-pane-text".to_owned())
+                    .child(match changes {
+                        Some(changes) => changes.render(),
+                        None => div().child(text!(content)),
+                    }))))
     }
 }

@@ -5,7 +5,7 @@ cargo build --locked --bin simple-pi-ide
 python3 -B tests/native_spi036.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi036-native
 
 Disposable HOME/profile/Git fixture; real Pi tools, controlled loopback model.
-No remote-model, VoiceOver, diff, file watching or custom-tool-schema claim.
+No remote-model, VoiceOver, file watching or custom-tool-schema claim.
 """
 import argparse
 import contextlib
@@ -162,8 +162,14 @@ def main():
                                ('edited.txt', 'SPI036 PI EDITED contents\nRetained line')]:
             assert (cwd / name).read_text() == expected
             click_visible('Open file: ' + paths[name])
+            # SPI-037 renders tracked contents as aligned diff/context rows,
+            # not one multiline text node; untracked files retain plain text.
             tree = observe('live Pi tool file opens: ' + name, lambda t:
-                           expected in t and 'Resolved path: ' + str(cwd / name) in t)
+                           all(line in t for line in expected.splitlines()) and
+                           'Resolved path: ' + str(cwd / name) in t)
+            if name == 'edited.txt':
+                assert 'Working tree changes' in tree
+                assert '1 − SPI036 before' in tree and '1 + SPI036 PI EDITED contents' in tree
             assert tree.count('Read-only file pane') == 1
             assert 'SPI036 WRONG parent content' not in tree
             assert 'SPI036 WRONG SYMLINK TARGET' not in tree

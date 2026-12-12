@@ -15,6 +15,54 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Tracked working tree changes (SPI-037)
+
+Open a tracked file through any **Open file: …** link. Its read-only pane shows
+**Working tree changes**, with **HEAD** on the left and **On disk** on the right.
+This is the net difference between the pinned HEAD blob and the current file,
+not staged and unstaged diffs stacked together. Changes are not attributed to
+the selected chat. The baseline SHA and resolved file path identify the snapshot.
+
+Staging one edit and leaving another unstaged shows both net edits once.
+Staging an edit then reversing it on disk shows **No net changes against HEAD**,
+even while the index still differs. Each file's resolved checkout supplies its
+own HEAD, including linked worktrees and absolute paths into other checkouts;
+no fallback to the parent project's HEAD or the IDE process cwd is used.
+
+Red/minus rows are baseline lines; green/plus rows are on-disk lines, aligned
+with three context lines around each changed region. Line numbers belong to
+each side. `␍` exposes carriage returns, and `⟪no newline⟫` marks a missing final
+newline. Both sides scroll together with the existing pane controls. Reads and
+line alignment run off the UI thread, never invoking filters, external diffs,
+or a shell. The index and project files are not changed.
+
+This remains a **snapshot on activation**: reopen a link to read again. It adds
+no watcher, editor, staging control or new-file classification (SPI-038/039 are
+separate cards). The existing plain viewer remains for files absent from HEAD
+and non-Git paths; a baseline read failure is explained alongside current
+contents, never shown as a clean diff. Each input is limited to 4 MiB; the diff
+display is explicitly capped at 1000 rows and 2000 characters per line. Very
+expensive alignments may be coarser after a 250 ms alignment deadline, without
+omitting changes except the explicitly labeled display cap.
+
+Acceptance (disposable projects/profile; actual macOS UI, Git and installed Pi
+with the existing controlled loopback text model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 -B tests/native_spi037.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi037-native
+cargo test --locked --test behavior spi037
+```
+
+The native check asserts net staged+unstaged changes, staged edits reversed on
+disk, and equivalent paths in two worktrees with distinct HEADs and contents.
+It checks native side-by-side geometry, read-only behavior, per-chat pane/draft
+retention, unchanged indexes/project/config and a surviving sentinel process.
+Scripted-Pi GPUI checks use real Git and add literal pathspec-like filenames,
+insert/delete/empty files, newline/CRLF changes, baselines beyond 64 KiB,
+binary/non-UTF-8/oversize baseline errors and explicit display limits. No remote
+model, VoiceOver or automatic-refresh claim is made.
+
 ## Open files reported by Pi tools (SPI-036)
 
 Successful built-in Pi **write** and **edit** actions show **Open file: …**
@@ -40,8 +88,8 @@ metadata do not establish changed files. There is no generic changed-file
 schema or arbitrary-prose inference. This slice supports literal relative and
 absolute target paths up to 4096 UTF-8 bytes, not Pi's `@`/`~`/file-URL or
 Unicode-space normalization syntax; unsupported targets remain inspectable in
-tool details without a potentially misresolved link. There is no Git diff,
-automatic refresh, second viewer, editor or write-back.
+tool details without a potentially misresolved link. Tracked files also use the HEAD-to-disk view above. There is no automatic
+refresh, second viewer, editor or write-back.
 
 Acceptance (disposable projects/profile; actual installed Pi executes real
 write/edit tools, controlled loopback model):
@@ -90,7 +138,8 @@ it again to retry. Directories/special files, non-UTF-8/binary data, and files
 over 4 MiB show an explanatory error instead of being silently truncated.
 Metadata discovery and reads run off the UI thread; file contents are read only
 on activation, never sent to Pi or persisted in IDE state. This is a snapshot
-on open: automatic refresh and Git diff are later cards.
+on open: tracked files now use the HEAD-to-disk view above; automatic refresh
+remains a later card.
 
 Acceptance (disposable files/profile, production native UI, actual installed
 Pi with a controlled loopback text model rather than a remote provider):

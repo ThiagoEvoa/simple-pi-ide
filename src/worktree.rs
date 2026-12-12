@@ -281,6 +281,15 @@ impl<'a> Git<'a> {
     /// Argument-vector process API, no shell interpolation. Drain both pipes
     /// while polling: verbose failures cannot deadlock. Diagnostics stay local.
     fn run(&self, project: &Path, args: &[&str]) -> Result<String, GitError> {
+        self.run_with_limit(project, args, 64 * 1024)
+    }
+
+    fn run_with_limit(
+        &self,
+        project: &Path,
+        args: &[&str],
+        output_limit: usize,
+    ) -> Result<String, GitError> {
         let mut command = Command::new("git");
         self.launch.configure_command(&mut command);
         if let Some(path) = &self.path {
@@ -331,13 +340,13 @@ impl<'a> Git<'a> {
                 .and_then(|()| set_nonblocking(&stderr))
                 .map_err(|e| GitError::Other(e.to_string()))?;
             loop {
-                drain(&mut stdout, &mut out)
-                    .and_then(|()| drain(&mut stderr, &mut err))
+                drain(&mut stdout, &mut out, output_limit)
+                    .and_then(|()| drain(&mut stderr, &mut err, 64 * 1024))
                     .map_err(|e| GitError::Other(e.to_string()))?;
                 match child.try_wait() {
                     Ok(Some(status)) => {
-                        drain(&mut stdout, &mut out)
-                            .and_then(|()| drain(&mut stderr, &mut err))
+                        drain(&mut stdout, &mut out, output_limit)
+                            .and_then(|()| drain(&mut stderr, &mut err, 64 * 1024))
                             .map_err(|e| GitError::Other(e.to_string()))?;
                         if !status.success() {
                             return Err(GitError::Exit {
@@ -366,15 +375,14 @@ impl<'a> Git<'a> {
     }
 }
 
-fn drain(pipe: &mut impl Read, output: &mut Vec<u8>) -> std::io::Result<()> {
-    const LIMIT: usize = 64 * 1024;
+fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> std::io::Result<()> {
     let mut buffer = [0; 8192];
     // Bound each poll as well as storage, even if a subprocess floods output.
     for _ in 0..8 {
         match pipe.read(&mut buffer) {
             Ok(0) => break,
             Ok(n) => {
-                let remaining = LIMIT.saturating_sub(output.len());
+                let remaining = limit.saturating_sub(output.len());
                 output.extend_from_slice(&buffer[..n.min(remaining)]);
                 if n > remaining && !output.ends_with(b"\n[Git output truncated]") {
                     output.extend_from_slice(b"\n[Git output truncated]");
@@ -386,4 +394,80 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// Read an immutable HEAD blob from the resolved file's own checkout, not the
+/// app cwd, the parent project's HEAD, or either index diff. Files absent from
+/// HEAD keep the ordinary read-only viewer (SPI-038 is a separate slice).
+pub(crate) fn head_file(
+    path: &Path,
+    tools_base: &Path,
+    launch: &PiLaunch,
+    limit: u64,
+) -> Result<Option<(String, String)>, String> {
+    let directory = path.parent().ok_or("The file has no parent folder.")?;
+    let mut in_checkout = false;
+    for ancestor in directory.ancestors() {
+        match std::fs::symlink_metadata(ancestor.join(".git")) {
+            Ok(_) => {
+                in_checkout = true;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(e) => return Err(format!("Cannot inspect Git metadata: {e}")),
+        }
+    }
+    if !in_checkout {
+        return Ok(None);
+    }
+    // Tool discovery keeps the original selected project's PATH anchoring,
+    // while Git repository discovery uses the resolved file's own directory.
+    let git = Git::for_project(tools_base, launch).map_err(|e| e.to_string())?;
+    let head = git
+        .run(directory, &["rev-parse", "--verify", "HEAD"])
+        .map_err(|e| e.to_string())?;
+    let head = head.trim();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or("Git file name is not UTF-8.")?;
+    let entry = git
+        .run(
+            directory,
+            &["--literal-pathspecs", "ls-tree", "-z", head, "--", name],
+        )
+        .map_err(|e| e.to_string())?;
+    if entry.is_empty() {
+        return Ok(None);
+    }
+    let header = entry
+        .split_once('\t')
+        .ok_or("Cannot read HEAD tree entry.")?
+        .0;
+    let mut fields = header.split_whitespace();
+    let mode = fields.next();
+    if !matches!(mode, Some("100644" | "100755")) || fields.next() != Some("blob") {
+        return Err("The HEAD entry is not a regular text file.".into());
+    }
+    let blob = fields.next().ok_or("Missing HEAD blob.")?;
+    let size = git
+        .run(directory, &["cat-file", "-s", blob])
+        .map_err(|e| e.to_string())?;
+    let size: u64 = size
+        .trim()
+        .parse()
+        .map_err(|_| "Cannot read HEAD blob size.")?;
+    if size > limit {
+        return Err("The HEAD baseline exceeds the read-only pane's 4 MiB limit.".into());
+    }
+    let text = git
+        .run_with_limit(directory, &["cat-file", "blob", blob], limit as usize)
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 != size {
+        return Err("Cannot read the complete HEAD baseline.".into());
+    }
+    if text.contains('\0') {
+        return Err("The HEAD baseline contains binary data.".into());
+    }
+    Ok(Some((head.to_owned(), text)))
 }
