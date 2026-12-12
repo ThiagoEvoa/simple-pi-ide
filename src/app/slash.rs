@@ -15,7 +15,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/clone", "Clone session"),
     ("/compact", "Compact session"),
     ("/copy", "Copy response"),
-    ("/quit", "Quit — not wired yet"),
+    ("/quit", "Quit"),
 ];
 
 #[derive(Default)]
@@ -244,6 +244,16 @@ impl RootView {
             }
             return;
         }
+        if command == "/quit" {
+            // Same draft consumption as /resume: the application quit action
+            // owns the flow, and activating never sends the command text.
+            chat.message.clear();
+            chat.slash = Chooser::default();
+            // Exactly the same quit action as the application menu, including
+            // its active-run safeguards; an idle-only quit is the menu path too.
+            self.request_quit(cx);
+            return;
+        }
         if command == "/fork" || command == "/clone" {
             let session_ready = chat.session.is_some() && !chat.connection_lost;
             let populated = command != "/clone" || !chat.messages.is_empty();
@@ -337,7 +347,7 @@ impl RootView {
                 .when_some(chat.slash.notice.as_ref(), |view, notice| view.child(div().id("slash-notice").role(gpui::Role::Status).child(text!(notice.clone())))))
             .when(open, |view| view.child(
                 div().id("slash-chooser").role(gpui::Role::Group).aria_label("Built-in commands")
-                    .aria_description("Exactly twelve built-ins. Keyboard focus stays in the message composer. Not-yet-wired commands do not execute.")
+                    .aria_description("Exactly twelve built-ins. Keyboard focus stays in the message composer. Command drafts are never sent to Pi.")
                     .debug_selector(|| "slash-chooser".to_owned())
                     .track_scroll(&chat.slash.scroll).max_h(px(112.)).overflow_y_scroll()
                     .flex().flex_col().bg(rgb(0x24252a)).border_1().border_color(rgb(0x44464d))
