@@ -162,14 +162,17 @@ def main():
                                ('edited.txt', 'SPI036 PI EDITED contents\nRetained line')]:
             assert (cwd / name).read_text() == expected
             click_visible('Open file: ' + paths[name])
-            # SPI-037 renders tracked contents as aligned diff/context rows,
-            # not one multiline text node; untracked files retain plain text.
+            # SPI-037/038 render tracked/new contents as aligned rows, not
+            # one multiline text node; absent-HEAD files are explicitly new.
             tree = observe('live Pi tool file opens: ' + name, lambda t:
                            all(line in t for line in expected.splitlines()) and
                            'Resolved path: ' + str(cwd / name) in t)
             if name == 'edited.txt':
                 assert 'Working tree changes' in tree
                 assert '1 − SPI036 before' in tree and '1 + SPI036 PI EDITED contents' in tree
+            else:
+                assert 'New file (not in HEAD)' in tree
+                assert '1 + SPI036 PI CREATED contents' in tree
             assert tree.count('Read-only file pane') == 1
             assert 'SPI036 WRONG parent content' not in tree
             assert 'SPI036 WRONG SYMLINK TARGET' not in tree

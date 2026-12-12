@@ -396,15 +396,22 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> std::io::R
     Ok(())
 }
 
+/// A pinned, applicable commit and its optional file contents. An absent file
+/// is new relative to HEAD, including an untracked file or a staged addition.
+/// No commit/repository/tool availability must never imply a new file.
+pub(crate) struct HeadFile {
+    pub head: String,
+    pub text: Option<String>,
+}
+
 /// Read an immutable HEAD blob from the resolved file's own checkout, not the
-/// app cwd, the parent project's HEAD, or either index diff. Files absent from
-/// HEAD keep the ordinary read-only viewer (SPI-038 is a separate slice).
+/// app cwd, the parent project's HEAD, or either index diff.
 pub(crate) fn head_file(
     path: &Path,
     tools_base: &Path,
     launch: &PiLaunch,
     limit: u64,
-) -> Result<Option<(String, String)>, String> {
+) -> Result<Option<HeadFile>, String> {
     let directory = path.parent().ok_or("The file has no parent folder.")?;
     let mut in_checkout = false;
     for ancestor in directory.ancestors() {
@@ -424,7 +431,7 @@ pub(crate) fn head_file(
     // while Git repository discovery uses the resolved file's own directory.
     let git = Git::for_project(tools_base, launch).map_err(|e| e.to_string())?;
     let head = git
-        .run(directory, &["rev-parse", "--verify", "HEAD"])
+        .run(directory, &["rev-parse", "--verify", "HEAD^{commit}"])
         .map_err(|e| e.to_string())?;
     let head = head.trim();
     let name = path
@@ -438,7 +445,10 @@ pub(crate) fn head_file(
         )
         .map_err(|e| e.to_string())?;
     if entry.is_empty() {
-        return Ok(None);
+        return Ok(Some(HeadFile {
+            head: head.to_owned(),
+            text: None,
+        }));
     }
     let header = entry
         .split_once('\t')
@@ -469,5 +479,8 @@ pub(crate) fn head_file(
     if text.contains('\0') {
         return Err("The HEAD baseline contains binary data.".into());
     }
-    Ok(Some((head.to_owned(), text)))
+    Ok(Some(HeadFile {
+        head: head.to_owned(),
+        text: Some(text),
+    }))
 }
