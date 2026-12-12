@@ -90,9 +90,11 @@ gpui::actions!(
         ToolPageUp,
         ToolPageDown,
         ToolHome,
-        ToolEnd
+        ToolEnd,
+        CloseFilePane
     ]
 );
+mod files;
 mod quit;
 mod rename;
 mod resume;
@@ -374,6 +376,7 @@ struct Chat {
     choices_focus: FocusHandle,
     messages: Vec<ChatMessage>,
     tool_details: HashMap<usize, ToolDetails>,
+    files: files::Files,
     run_error: Option<TurnError>,
     completed_pi: bool,
     turn_serial: u64,
@@ -471,6 +474,7 @@ impl Chat {
             choices_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             messages: Vec::new(),
             tool_details: HashMap::new(),
+            files: files::Files::new(),
             run_error: None,
             completed_pi: false,
             turn_serial: 0,
@@ -576,6 +580,7 @@ impl Chat {
     }
 
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
+        self.files.dirty = true;
         self.messages.truncate(start);
         self.messages
             .extend(messages.into_iter().map(|entry| ChatMessage {
@@ -1783,6 +1788,7 @@ impl RootView {
                     chat.turn_serial += 1;
                     let turn_serial = chat.turn_serial;
                     let user_index = chat.messages.len();
+                    chat.files.dirty = true;
                     chat.messages.push(ChatMessage {
                         role: "You".to_owned(),
                         entry: TranscriptEntry::Text(prompt.clone()),
@@ -1965,6 +1971,7 @@ impl RootView {
     }
 
     fn workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        self.discover_file_links(cx);
         let Some(project) = self.selected_project() else {
             return div()
                 .flex_1()
@@ -2139,7 +2146,8 @@ impl RootView {
                             match &message.entry {
                                 TranscriptEntry::Text(value) => row
                                     .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role.clone())))
-                                    .child(text!(value.clone())),
+                                    .child(text!(value.clone()))
+                                    .children(self.text_file_links(chat, value, index, cx)),
                                 TranscriptEntry::Tool(tool) => {
                                     let details = chat.tool_details.get(&index).filter(|details| details.expanded);
                                     let expanded = details.is_some();
@@ -2748,6 +2756,7 @@ impl Render for RootView {
                     }),
             )
             .child(self.workspace(cx))
+            .children(self.render_file_pane(cx))
             .into_any_element()
     }
 }
@@ -3011,6 +3020,14 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("pagedown", ToolPageDown, Some("ToolDetails")),
             gpui::KeyBinding::new("home", ToolHome, Some("ToolDetails")),
             gpui::KeyBinding::new("end", ToolEnd, Some("ToolDetails")),
+            gpui::KeyBinding::new("up", ToolUp, Some("FilePane")),
+            gpui::KeyBinding::new("down", ToolDown, Some("FilePane")),
+            gpui::KeyBinding::new("left", ToolLeft, Some("FilePane")),
+            gpui::KeyBinding::new("right", ToolRight, Some("FilePane")),
+            gpui::KeyBinding::new("pageup", ToolPageUp, Some("FilePane")),
+            gpui::KeyBinding::new("pagedown", ToolPageDown, Some("FilePane")),
+            gpui::KeyBinding::new("home", ToolHome, Some("FilePane")),
+            gpui::KeyBinding::new("end", ToolEnd, Some("FilePane")),
             gpui::KeyBinding::new("backspace", Backspace, Some("ChatComposer")),
             gpui::KeyBinding::new("delete", Delete, Some("ChatComposer")),
             gpui::KeyBinding::new("left", Left, Some("ChatComposer")),
@@ -3028,9 +3045,10 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("shift-left", SelectLeft, Some("RenameInput")),
             gpui::KeyBinding::new("shift-right", SelectRight, Some("RenameInput")),
             gpui::KeyBinding::new("cmd-a", SelectAll, Some("RenameInput")),
-            // Esc requests the selected chat's stop from anywhere in the window;
-            // the handler no-ops unless that chat has an active run.
+            // Esc requests the selected chat's stop outside the file pane;
+            // the scoped pane dismissal below takes precedence there.
             gpui::KeyBinding::new("escape", StopRun, None),
+            gpui::KeyBinding::new("escape", CloseFilePane, Some("FilePane")),
         ]);
         cx.set_menus([gpui::Menu {
             name: "Simple Pi IDE".into(),

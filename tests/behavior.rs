@@ -7409,3 +7409,471 @@ async fn spi034_full_length_name_keeps_confirmation_and_cancel_reachable(cx: &mu
     assert_eq!(std::fs::read(&history).unwrap(), original);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+// SPI-035: production Send, transcript links, and file-pane controls. Only Pi
+// is scripted; filesystem permissions and disposable files are real.
+#[gpui::test]
+async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadable_files(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_inspecting_pi(
+        &fixture,
+        "print('Open (relative.txt and gone.txt), and `private.txt`')",
+    );
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd = effective_path(cx, &window);
+    let external = fixture.root().join("outside file.txt");
+    for (path, content) in [
+        (
+            cwd.join("relative.txt"),
+            "SPI035 isolated content\nsecond line",
+        ),
+        (external.clone(), "SPI035 outside content"),
+        (cwd.join("gone.txt"), "disappearing content"),
+        (cwd.join("private.txt"), "private content"),
+        (
+            fixture.project_dir().join("relative.txt"),
+            "WRONG parent content",
+        ),
+    ] {
+        std::fs::write(path, content).unwrap();
+    }
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input(&format!(
+        "Open `{}`; ignore `not-here.txt` and https://example.invalid/file.txt",
+        external.display()
+    ));
+    spi030_click(cx, &mut vctx, "send-message");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "Open file: relative.txt"),
+        "missing relative file link: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Open file: gone.txt"),
+        "missing second parenthetical file link: {texts:?}"
+    );
+    assert!(!texts.iter().any(|t| t == "Open file: not-here.txt"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "Open file: https://example.invalid/file.txt")
+    );
+    // External assertions use labeled UI controls, not private file helpers.
+    let click_link = |label: &str, cx: &mut TestAppContext, vctx: &mut VisualTestContext| {
+        let selector = format!("file-link-{label}");
+        let bounds = vctx
+            .debug_bounds(Box::leak(selector.into_boxed_str()))
+            .unwrap();
+        vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, vctx);
+    };
+    click_link("relative.txt", cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "SPI035 isolated content\nsecond line"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Resolved path: {}", cwd.join("relative.txt").display()))
+    );
+    assert!(texts.iter().any(|t| t == "Read-only file pane"));
+    vctx.simulate_input("MUST NOT EDIT");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(
+        std::fs::read_to_string(cwd.join("relative.txt")).unwrap(),
+        "SPI035 isolated content\nsecond line"
+    );
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("MUST NOT EDIT"))
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Read-only file pane")
+    );
+    click_link(external.to_str().unwrap(), cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "SPI035 outside content"),
+        "{texts:?}"
+    );
+    assert!(texts.iter().any(|t| t
+        == &format!(
+            "Resolved path: {}",
+            external.canonicalize().unwrap().display()
+        )));
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    click_link("gone.txt", cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "disappearing content"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Resolved path: {}", cwd.join("gone.txt").display()))
+    );
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    std::fs::remove_file(cwd.join("gone.txt")).unwrap();
+    std::fs::set_permissions(
+        cwd.join("private.txt"),
+        std::fs::Permissions::from_mode(0o000),
+    )
+    .unwrap();
+    for (path, error) in [
+        ("gone.txt", "no longer exists"),
+        ("private.txt", "Permission denied"),
+    ] {
+        click_link(path, cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(texts.iter().any(|t| t.contains(error)), "{path}: {texts:?}");
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "SPI035 outside content" || t == "private content")
+        );
+        spi030_click(cx, &mut vctx, "close-file-pane");
+    }
+    std::fs::set_permissions(
+        cwd.join("private.txt"),
+        std::fs::Permissions::from_mode(0o600),
+    )
+    .unwrap();
+    click_link("private.txt", cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "private content")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&external).unwrap(),
+        "SPI035 outside content"
+    );
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "Read-only file pane" || t == "private content")
+    );
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Other chat independent draft");
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-0");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "private content"));
+    assert!(!texts.iter().any(|t| t == "Other chat independent draft"));
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    click_sidebar_item(cx, &mut vctx, "unsent-chat-1");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Other chat independent draft")
+    );
+
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi035_text_formats_keyboard_and_replaced_or_unsupported_targets(cx: &mut TestAppContext) {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    for case in [
+        "long",
+        "empty",
+        "unicode",
+        "utf8",
+        "binary",
+        "oversized",
+        "directory",
+        "fifo",
+        "symlink",
+        "broken-symlink",
+        "unreadable",
+        "prose",
+        "markdown",
+        "markdown-spaces",
+        "parenthetical-prose",
+        "parenthetical-quoted",
+        "dotless",
+        "spaces",
+    ] {
+        let fixture = DisposableFixture::create();
+        let name = match case {
+            "dotless" => "LICENSE",
+            "spaces" | "markdown-spaces" | "parenthetical-quoted" => "space name.txt",
+            _ => "probe.txt",
+        };
+        let path = fixture.project_dir().join(name);
+        let outside = fixture.root().join("outside.txt");
+        std::fs::write(&outside, "outside symlink content").unwrap();
+        let long = (0..200)
+            .map(|i| format!("SPI035 scrolling line {i}\n"))
+            .collect::<String>();
+        let (bytes, expected): (&[u8], &str) = match case {
+            "long" => (long.as_bytes(), "SPI035 scrolling line 199"),
+            "empty" => (b"", "(Empty file)"),
+            "unicode" => (
+                "Hello 🌎 · café\nNext line".as_bytes(),
+                "Hello 🌎 · café\nNext line",
+            ),
+            "utf8" => (&[0xff], "not UTF-8 text"),
+            "binary" => (b"a\0b", "binary data"),
+            "oversized" => (b"", "4 MiB limit"),
+            "directory" | "fifo" => (b"was regular", "not a regular file"),
+            "broken-symlink" => (b"", "no longer exists"),
+            "symlink" => (b"", "outside symlink content"),
+            "unreadable" => (b"restricted", "Permission denied"),
+            _ => (b"exact path content", "exact path content"),
+        };
+        if matches!(case, "symlink" | "broken-symlink") {
+            symlink(&outside, &path).unwrap();
+        } else {
+            std::fs::write(&path, bytes).unwrap();
+        }
+        if case == "oversized" {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(&path)
+                .unwrap()
+                .set_len(4 * 1024 * 1024 + 1)
+                .unwrap();
+        }
+        if case == "unreadable" {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        let reference = match case {
+            "prose" => format!("Don't forget {name}; don't hide it."),
+            "markdown" | "markdown-spaces" => format!("See [source]({name})"),
+            "parenthetical-prose" => format!("Open (please read {name} before continuing)."),
+            "parenthetical-quoted" => format!("Open (please read `{name}` before continuing)."),
+            "dotless" => format!("Read {name}."),
+            _ => format!("See `{name}`."),
+        };
+        install_inspecting_pi(&fixture, &format!("print({reference:?})"));
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
+        settle_for_a11y(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "send-message");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == &format!("Open file: {name}")),
+            "{case}: file must be linked before replacement"
+        );
+        match case {
+            "directory" => {
+                std::fs::remove_file(&path).unwrap();
+                std::fs::create_dir(&path).unwrap();
+            }
+            "fifo" => {
+                std::fs::remove_file(&path).unwrap();
+                assert!(
+                    std::process::Command::new("/usr/bin/mkfifo")
+                        .arg(&path)
+                        .status()
+                        .unwrap()
+                        .success()
+                );
+            }
+            "broken-symlink" => {
+                std::fs::remove_file(&outside).unwrap();
+            }
+            _ => (),
+        }
+        if case == "dotless" {
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            // Inspect choices, thinking, model, then the actual file link.
+            vctx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab enter");
+            settle_for_a11y(cx, &mut vctx);
+        } else {
+            let selector = Box::leak(format!("file-link-{name}").into_boxed_str());
+            spi030_click(cx, &mut vctx, selector);
+        }
+        let visible = read_a11y_texts(cx, *window);
+        assert!(
+            visible.iter().any(|t| t.contains(expected)),
+            "{case}: expected {expected}: {visible:?}"
+        );
+        if case == "long" {
+            let initial = vctx.debug_bounds("file-pane-text").unwrap();
+            vctx.simulate_keystrokes("end");
+            settle_for_a11y(cx, &mut vctx);
+            let scrolled = vctx.debug_bounds("file-pane-text").unwrap();
+            assert!(
+                scrolled.top() < initial.top(),
+                "End scrolls real file content: {initial:?} -> {scrolled:?}"
+            );
+            vctx.simulate_keystrokes("home");
+            settle_for_a11y(cx, &mut vctx);
+            let restored = vctx.debug_bounds("file-pane-text").unwrap();
+            // Keyboard-visible focus adds a one-pixel border to the viewport.
+            assert!((restored.top() - initial.top()).abs() <= gpui::px(1.));
+        }
+        if case == "symlink" {
+            assert!(visible.iter().any(|t| t
+                == &format!(
+                    "Resolved path: {}",
+                    outside.canonicalize().unwrap().display()
+                )));
+        }
+        // Every outcome remains dismissible with no mutations to its target.
+        spi030_click(cx, &mut vctx, "close-file-pane");
+        if case == "unreadable" {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        if !matches!(
+            case,
+            "directory" | "fifo" | "broken-symlink" | "symlink" | "oversized"
+        ) {
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+// SPI-035 extraction must not depend on surrounding text syntax. Drive both
+// sent text and assistant text through production Send/render/open controls.
+#[gpui::test]
+async fn spi035_explicit_links_survive_all_text_contexts(cx: &mut TestAppContext) {
+    let contexts = [
+        ("prose", "Please open a.txt and b.txt."),
+        ("parenthetical", "Open (please read a.txt and b.txt first)."),
+        ("fenced", "Open these:\n```text\na.txt\nb.txt\n```"),
+        ("fenced-unclosed", "Open these:\n```text\na.txt\nb.txt"),
+        ("fenced-tilde", "~~~text\na.txt\nb.txt\n~~~"),
+        ("list", "- a.txt\n* b.txt"),
+        ("ordered-list", "1. a.txt\n2. b.txt"),
+        ("inline-code", "Read `a.txt` and ``b.txt``."),
+        ("quotes", "Read \"a.txt\" and 'b.txt'."),
+        ("quoted-prose", "Read \"please open a.txt and b.txt\"."),
+        ("quoted-multiline", "\"Read\na.txt\nb.txt\""),
+        ("angle-prose", "<please open a.txt and b.txt>"),
+        ("markdown", "[first](a.txt) and [second](b.txt)"),
+        ("markdown-prose", "[files](please open a.txt and b.txt)"),
+        ("adjacent", "a.txt,b.txt"),
+        ("mixed", "Files (a.txt):\n- `b.txt`\n```text\na.txt\n```"),
+        ("spaced-inline", "Read `space name.txt` and b.txt."),
+        ("spaced-quotes", "Read \"space name.txt\" and b.txt."),
+        ("spaced-single-quotes", "Read 'space name.txt' and b.txt."),
+        ("spaced-markdown", "[source](space name.txt) and b.txt."),
+        (
+            "spaced-markdown-angle",
+            "[source](<space name.txt>) and b.txt.",
+        ),
+        ("spaced-fenced", "```text\n`space name.txt`\nb.txt\n```"),
+        ("spaced-parenthetical", "(read `space name.txt` and b.txt)"),
+        ("literal-punctuation", "Read `trailing.txt.` and b.txt."),
+        ("emphasis", "Read **a.txt** and _b.txt_."),
+        ("blockquote", "> a.txt\n> b.txt"),
+        ("checklist", "- [ ] a.txt\n- [x] b.txt"),
+        (
+            "spaced-emphasis",
+            "Read **`space name.txt`** and **b.txt**.",
+        ),
+        ("nested-markdown", "[source](probe(1).txt) and b.txt."),
+    ];
+    for (context, reference) in contexts {
+        for sent in [false, true] {
+            let fixture = DisposableFixture::create();
+            for name in [
+                "a.txt",
+                "b.txt",
+                "space name.txt",
+                "space",
+                "name.txt",
+                "trailing.txt.",
+                "probe(1).txt",
+            ] {
+                std::fs::write(
+                    fixture.project_dir().join(name),
+                    format!("Contents of {name}"),
+                )
+                .unwrap();
+            }
+            let response = if sent {
+                "No paths in this answer."
+            } else {
+                reference
+            };
+            install_inspecting_pi(&fixture, &format!("print({response:?})"));
+            let launch =
+                isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+            let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+            vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
+            settle_for_a11y(cx, &mut vctx);
+            if sent {
+                let composer = vctx.debug_bounds("chat-composer").unwrap();
+                vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+                vctx.simulate_keystrokes("cmd-a");
+                vctx.simulate_input(reference);
+            }
+            spi030_click(cx, &mut vctx, "send-message");
+            let texts = read_a11y_texts(cx, *window);
+            let first = if context.starts_with("spaced-") {
+                "space name.txt"
+            } else if context == "literal-punctuation" {
+                "trailing.txt."
+            } else if context == "nested-markdown" {
+                "probe(1).txt"
+            } else {
+                "a.txt"
+            };
+            for name in [first, "b.txt"] {
+                assert!(
+                    texts.iter().any(|t| t == &format!("Open file: {name}")),
+                    "{context} sent={sent}: missing {name}: {texts:?}"
+                );
+                let selector = Box::leak(format!("file-link-{name}").into_boxed_str());
+                spi030_click(cx, &mut vctx, selector);
+                let opened = read_a11y_texts(cx, *window);
+                assert!(
+                    opened.iter().any(|t| t == &format!("Contents of {name}")),
+                    "{context} sent={sent}: {opened:?}"
+                );
+                assert!(
+                    opened.iter().any(|t| t
+                        == &format!(
+                            "Resolved path: {}",
+                            fixture
+                                .project_dir()
+                                .join(name)
+                                .canonicalize()
+                                .unwrap()
+                                .display()
+                        )),
+                    "{context} sent={sent}: {opened:?}"
+                );
+                spi030_click(cx, &mut vctx, "close-file-pane");
+            }
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t == "Open file: space" || t == "Open file: name.txt"),
+                "{context}: quoted filename must not link fragments: {texts:?}"
+            );
+            window.update(cx, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+}

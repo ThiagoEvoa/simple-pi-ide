@@ -15,6 +15,51 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Open explicit chat paths (SPI-035)
+
+Existing file paths in sent user text and streamed/saved Pi text expose a
+labeled **Open file: …** link beneath that message. Relative paths resolve from
+that chat's **Effective working path**, including its isolated worktree, never
+from the parent project or the IDE process cwd. Readable absolute paths outside
+the project are supported. Whitespace/punctuation delimit ordinary paths;
+backticks or quotes preserve spaces and punctuation (for example
+`"/tmp/outside file.txt"`). Extensionless names and Markdown destinations also
+work. URLs, shell/environment expansion, and inferred/tool-reported edits are
+not handled by this slice.
+
+Click a link, or Tab to it and press Enter/Space. A read-only side pane shows
+its resolved absolute path and current UTF-8 contents. It is not an editor and
+never writes the target. Arrow keys, Page Up/Down, Home/End and the wheel scroll
+contents. **Close file pane** or Escape in its contents returns focus to the
+composer without clearing the draft. The pane belongs to its chat.
+
+If a linked file disappears or becomes unreadable, its link remains available
+and activation explains the failure; restore the file/permissions and activate
+it again to retry. Directories/special files, non-UTF-8/binary data, and files
+over 4 MiB show an explanatory error instead of being silently truncated.
+Metadata discovery and reads run off the UI thread; file contents are read only
+on activation, never sent to Pi or persisted in IDE state. This is a snapshot
+on open: automatic refresh, Git diff and Pi tool-result links are later cards.
+
+Acceptance (disposable files/profile, production native UI, actual installed
+Pi with a controlled loopback text model rather than a remote provider):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 -B tests/native_spi035.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi035-native
+cargo test --locked --test behavior spi035
+```
+
+The native check observes links **before streaming completes**, opens an
+isolated relative path versus a conflicting parent-project file and a readable
+external absolute path containing spaces, checks path/content/no editing,
+removes/chmods files **after linking** and asserts helpful activation errors,
+repairs permissions and retries, and checks draft/focus and unchanged unrelated
+files/config plus a surviving sentinel process. Scripted-Pi GPUI checks add
+keyboard link activation, Unicode/empty contents, extensionless/Markdown names,
+symlinks, invalid UTF-8/binary/oversize errors and regular files replaced by a
+directory or FIFO. No remote-model, VoiceOver or file-watching claim is made.
+
 ## Delete a saved session (SPI-034)
 
 Open the saved chat (use **Resume Pi Session** for a closed history), then
