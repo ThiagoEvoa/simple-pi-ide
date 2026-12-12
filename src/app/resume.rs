@@ -1,4 +1,4 @@
-//! Project-scoped discovery only (SPI-030). Opening a session is SPI-031.
+//! Project-scoped discovery and explicit external-writer handoff (SPI-030/031).
 use super::*;
 use crate::pi::{CATALOG_FAILURE, SavedSession};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,6 +9,10 @@ pub(super) struct ResumeChooser {
     rows: Option<Result<Vec<SavedSession>, ()>>,
     cancelled: Arc<AtomicBool>,
     scroll: gpui::ScrollHandle,
+    cursor: usize,
+    selected: Option<SavedSession>,
+    opening: bool,
+    open_error: bool,
     pub(super) focus: FocusHandle,
 }
 
@@ -29,6 +33,10 @@ impl RootView {
             rows: None,
             cancelled: Arc::new(AtomicBool::new(false)),
             scroll: gpui::ScrollHandle::new(),
+            cursor: 0,
+            selected: None,
+            opening: false,
+            open_error: false,
             focus: cx.focus_handle(),
         };
         let path = chooser.project.clone();
@@ -55,6 +63,181 @@ impl RootView {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    fn existing_resume(
+        &mut self,
+        row: &SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let existing = self.chats.iter().find_map(|(project, chats)| {
+            chats
+                .iter()
+                .find(|chat| {
+                    chat.history_key
+                        .as_ref()
+                        .is_some_and(|(_, path)| path == &row.path)
+                })
+                .map(|chat| (project.clone(), chat.id))
+        });
+        if let Some((project, id)) = existing {
+            self.resume_chooser = None;
+            self.select_chat(&project, id, cx);
+            self.composer_focus.focus(window, cx);
+            return true;
+        }
+        false
+    }
+
+    fn choose_resume(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(row) = self
+            .resume_chooser
+            .as_ref()
+            .and_then(|chooser| chooser.rows.as_ref())
+            .and_then(|rows| rows.as_ref().ok())
+            .and_then(|rows| rows.get(index))
+            .cloned()
+        else {
+            return;
+        };
+        if self.existing_resume(&row, window, cx) {
+            return;
+        }
+        if let Some(chooser) = &mut self.resume_chooser {
+            chooser.selected = Some(row);
+            chooser.open_error = false;
+        }
+        cx.notify();
+    }
+
+    fn confirm_resume(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chooser) = &mut self.resume_chooser else {
+            return;
+        };
+        if chooser.opening {
+            return;
+        }
+        let Some(row) = chooser.selected.clone() else {
+            return;
+        };
+        let project = chooser.project.clone();
+        let token = chooser.cancelled.clone();
+        if self.existing_resume(&row, window, cx) {
+            return;
+        }
+        if self.resume_pending {
+            if let Some(chooser) = &mut self.resume_chooser {
+                chooser.open_error = true;
+            }
+            cx.notify();
+            return;
+        }
+        let chooser = self.resume_chooser.as_mut().unwrap();
+        chooser.opening = true;
+        chooser.open_error = false;
+        // Cancel may dismiss the modal while Pi is starting. Retain the slot
+        // until that worker has finished and its child/result has been reaped.
+        self.resume_pending = true;
+        let launch = self.pi_launch.clone();
+        let state = self.state_dir.clone();
+        let checks = self.pi_checks.clone();
+        let cancelled = token.clone();
+        let opening = cx.background_spawn(async move {
+            launch.resume(&project, &state, &row, &checks, &cancelled)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.resume_pending = false;
+                cx.notify();
+                let Some(chooser) = &mut this.resume_chooser else {
+                    return;
+                };
+                if !Arc::ptr_eq(&chooser.cancelled, &token) {
+                    return;
+                }
+                chooser.opening = false;
+                let Ok(resumed) = result else {
+                    chooser.open_error = true;
+                    cx.notify();
+                    return;
+                };
+                let project = chooser.project.clone();
+                if this.existing_resume(&resumed.saved, window, cx) {
+                    return;
+                }
+                // No New Chat path: never allocate a fresh worktree or preview.
+                let id = this.next_chat_id;
+                this.next_chat_id += 1;
+                let mut chat = Chat::empty(id, cx);
+                chat.preview_pending = false;
+                chat.history_key = resumed.session.history_key.clone();
+                chat.next_model = resumed.session.selections().model.clone();
+                chat.next_thinking = resumed.session.selections().thinking.clone();
+                chat.record_selections(resumed.session.selections().clone());
+                chat.messages = resumed
+                    .history
+                    .into_iter()
+                    .map(|(role, entry)| ChatMessage { role, entry })
+                    .collect();
+                chat.working_context = Some(Ok(WorkingContext {
+                    isolated: resumed.saved.cwd != project,
+                    path: resumed.saved.cwd,
+                    shared_reason: Some(
+                        "Resumed in the original working folder. No new worktree was created.",
+                    ),
+                }));
+                chat.session = Some(resumed.session);
+                this.chats.entry(project.clone()).or_default().push(chat);
+                this.resume_chooser = None;
+                this.select_chat(&project, id, cx);
+                this.composer_focus.focus(window, cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn resume_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(chooser) = &mut self.resume_chooser else {
+            return;
+        };
+        if chooser.selected.is_some() {
+            return;
+        }
+        let count = chooser
+            .rows
+            .as_ref()
+            .and_then(|r| r.as_ref().ok())
+            .map_or(0, Vec::len);
+        if count == 0 {
+            return;
+        }
+        let scroll = &chooser.scroll;
+        let page = scroll.bounds_for_item(chooser.cursor).map_or(1, |b| {
+            (scroll.bounds().size.height / b.size.height)
+                .floor()
+                .max(1.) as usize
+        });
+        match key {
+            "enter" | "space" => {
+                let cursor = chooser.cursor;
+                self.choose_resume(cursor, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            "up" => chooser.cursor = chooser.cursor.saturating_sub(1),
+            "down" => chooser.cursor = (chooser.cursor + 1).min(count - 1),
+            "pageup" => chooser.cursor = chooser.cursor.saturating_sub(page),
+            "pagedown" => chooser.cursor = (chooser.cursor + page).min(count - 1),
+            "home" => chooser.cursor = 0,
+            "end" => chooser.cursor = count - 1,
+            _ => return,
+        }
+        scroll.scroll_to_item(chooser.cursor);
+        cx.stop_propagation();
         cx.notify();
     }
 
@@ -93,47 +276,65 @@ impl RootView {
             .child(div().text_lg().child(text!("Resume Pi Session")))
             .child(text!(format!("Project: {}", chooser.name)))
             .child(text!(chooser.project.display().to_string()))
-            .child(text!("Listing only. Session opening is not available yet. No sessions are opened or added to the sidebar."))
-            .child(text!("Before a future handoff, close the session in Pi CLI. Pi cannot reliably detect another writer."))
+            .child(text!("Open an existing session in its original working folder. Already-open sessions select their existing chat."))
+            .child(text!("Pi cannot reliably detect an external writer. Close the other writer before opening history here."))
             .child(div().id("resume-session-list").role(gpui::Role::List)
                 .aria_label("Associated Pi sessions").tab_index(0).tab_stop(true)
                 .debug_selector(|| "resume-session-list".to_owned())
                 .flex_1().min_h_0().overflow_y_scroll().track_scroll(&chooser.scroll)
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    let Some(chooser) = &this.resume_chooser else { return; };
-                    let scroll = &chooser.scroll;
-                    let mut offset = scroll.offset();
-                    match event.keystroke.key.as_str() {
-                        "up" => offset.y += px(32.), "down" => offset.y -= px(32.),
-                        "pageup" => offset.y += scroll.bounds().size.height,
-                        "pagedown" => offset.y -= scroll.bounds().size.height,
-                        "home" => offset.y = px(0.), "end" => offset.y = -scroll.max_offset().y,
-                        _ => return,
-                    }
-                    offset.y = offset.y.clamp(-scroll.max_offset().y, px(0.));
-                    scroll.set_offset(offset);
-                    cx.stop_propagation();
-                    cx.notify();
-                }))
-                .child(match &chooser.rows {
-                    None => div().child(text!("Listing Pi sessions…")).into_any_element(),
-                    Some(Err(())) => div().child(text!(CATALOG_FAILURE)).into_any_element(),
-                    Some(Ok(rows)) if rows.is_empty() => div().child(text!("No Pi sessions associated with this project.")).into_any_element(),
-                    Some(Ok(rows)) => div().flex().flex_col().gap_3().children(rows.iter().enumerate().map(|(index, row)| {
+                .aria_description("Up/Down, Page Up/Down, Home/End choose a session; Enter or Space opens it. Tab moves to Cancel.")
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.resume_key(&event.keystroke.key, window, cx)))
+                .children(match &chooser.rows {
+                    _ if chooser.selected.is_some() => {
+                        let row = chooser.selected.as_ref().unwrap();
+                        vec![div().flex().flex_col().gap_3()
+                            .child(text!(row.title.clone()))
+                            .child(text!(format!("History: {}", row.path.display())))
+                            .child(text!(format!("Working folder: {}", row.cwd.display())))
+                            .child(text!("Close this session in Pi CLI (Ctrl-D or /quit) and wait for it to exit. Also close it in any other IDE instance. Then confirm below. The IDE cannot detect or stop an external writer."))
+                            .when(chooser.opening, |v| v.child(text!("Opening Pi session…")))
+                            .when(self.resume_pending && !chooser.opening, |v| v.child(text!("A prior handoff is still finishing. Wait for it to close, then retry. No second writer will be opened.")))
+                            .when(chooser.open_error, |v| v.child(text!("Could not open Pi session. Check the original working folder, history, saved model/thinking availability, Pi startup/trust and project associations. Close external writers, fix the cause and retry. No prompt was sent or chat imported.")))
+                            .into_any_element()]
+                    },
+                    None => vec![div().child(text!("Listing Pi sessions…")).into_any_element()],
+                    Some(Err(())) => vec![div().child(text!(CATALOG_FAILURE)).into_any_element()],
+                    Some(Ok(rows)) if rows.is_empty() => vec![div().child(text!("No Pi sessions associated with this project.")).into_any_element()],
+                    Some(Ok(rows)) => rows.iter().enumerate().map(|(index, row)| {
                         div().id(format!("resume-session-{index}")).role(gpui::Role::ListItem)
                             .debug_selector(move || format!("resume-session-{index}"))
-                            .flex_none().flex().flex_col().gap_1().p_2().border_1().border_color(rgb(0x454851))
+                            .flex_none().flex().flex_col().gap_1().p_2().mb_3().border_1()
+                            .border_color(rgb(if index == chooser.cursor { TEXT_PRIMARY } else { 0x454851 }))
+                            .child(div().id(format!("open-resume-{index}")).role(gpui::Role::Button)
+                                .aria_label(format!("Open session {}", row.title))
+                                .cursor_pointer().child(text!("Open session"))
+                                .debug_selector(move || format!("open-resume-{index}"))
+                                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                .on_click(cx.listener(move |this, _, window, cx| this.choose_resume(index, window, cx)))
+                                .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.choose_resume(index, window, cx); cx.stop_propagation(); }
+                                })))
                             .child(text!(row.title.clone()))
                             .child(text!(if row.associated { "Saved IDE association" } else { "Pi session" }))
                             .child(text!(format!("Session: {}", row.id)))
                             .child(text!(format!("Working folder: {}", row.cwd.display())))
                             .child(text!(format!("{} messages · Updated {}", row.messages, row.modified)))
                             .child(text!(format!("History: {}", row.path.display())))
-                    })).into_any_element(),
+                            .into_any_element()
+                    }).collect::<Vec<_>>(),
                 }))
             .child(div().flex().gap_4()
-                .when(matches!(chooser.rows, Some(Err(()))), |v| v.child(div()
+                .when(chooser.selected.is_some() && !chooser.opening, |v| v.child(div()
+                    .id("confirm-resume").role(gpui::Role::Button).aria_label("CLI writer closed — Open session")
+                    .tab_index(0).tab_stop(true).cursor_pointer().child(text!("CLI writer closed — Open session"))
+                    .debug_selector(|| "confirm-resume".to_owned())
+                    .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                    .on_click(cx.listener(|this, _, window, cx| this.confirm_resume(window, cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.confirm_resume(window, cx); cx.stop_propagation(); }
+                    }))))
+                .when(chooser.selected.is_none() && matches!(chooser.rows, Some(Err(()))), |v| v.child(div()
                     .id("retry-resume").role(gpui::Role::Button).aria_label("Retry listing")
                     .tab_index(0).tab_stop(true).cursor_pointer().child(text!("Retry listing"))
                     .debug_selector(|| "retry-resume".to_owned())

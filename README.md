@@ -15,6 +15,82 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Open a saved session (SPI-031)
+
+Select its parent project → **Resume Pi Session** → **Open session**. Before
+confirming **CLI writer closed — Open session**, finish/stop the turn in Pi CLI,
+exit with `/quit` or Ctrl-D, and wait for that process to exit. Also close the
+same history in any other IDE instance. **Pi provides no reliable external
+writer detection or lock** (SPI-007); the confirmation is a user handoff, not
+proof that another writer is absent. Never keep two writers on one history.
+The IDE does not kill, inspect, or take ownership from external processes.
+
+Opening refreshes the selected file's project association/cwd and saved model
+and thinking values through Pi 1.9's read-only, in-memory SDK projection. It
+starts Pi with `--session <absolute-history-file>` in the **original effective
+cwd**, including the original nested worktree directory; it never creates a new
+worktree, changes the history header, adds the cwd as a project, or falls back
+to another folder. History comes from Pi's `get_messages` active session context
+(text and tool results, not private thinking/opaque metadata). The composer
+restores saved next-prompt model/thinking, independently of global defaults;
+historical responses are labeled as saved history rather than inventing a
+per-turn thinking level. Unavailable saved intent stays visible and blocks Send
+without substituting another model. Choose an offered value explicitly or
+repair Pi configuration and reopen after closing the writer.
+
+An already-open session selects its existing sidebar chat, including while its
+turn is running; it does not open a second writer or discard its draft. Cancel
+also works during startup. A cancelled startup must finish/reap before another
+handoff can start; retry once it closes. Missing/moved cwd/history, changed
+ownership/identity, startup/trust failures or altered saved values show safe
+recovery guidance without importing a chat or sending a prompt. Opening is
+bounded to a 32 MiB source history and a 4 MiB Pi RPC record; oversized sessions
+fail rather than silently truncating history. UUID sessions
+retain the durable project mapping; Pi's supported custom CLI IDs remain scoped
+to their original project cwd without widening the UUID-only IDE mapping format.
+
+### Hand a session back to Pi CLI
+
+1. Settle the IDE turn (or **Stop** and wait for settlement).
+2. Copy the absolute history path from the Resume chooser's row and the
+   **Effective working path** from the chat. Close the IDE and wait for it to
+   exit/reap its owned Pi processes. Removing a project is **not** a handoff.
+3. In a terminal, with the same Pi profile/configuration:
+
+   ```sh
+   cd '/absolute/original/effective/cwd'
+   pi --session '/absolute/history-file.jsonl'
+   ```
+
+4. Pi restores its saved history/settings. When returning to the IDE, exit that
+   CLI writer first, then use Resume and confirm the handoff again.
+
+Acceptance (disposable profiles; actual macOS/Pi, controlled loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 tests/native_spi031.py --actual-pi /opt/homebrew/bin/pi --symlink-store --evidence-dir /tmp/spi031-worktree-symlink
+python3 tests/native_spi031.py --actual-pi /opt/homebrew/bin/pi --shared --custom-id --check-cancellation --evidence-dir /tmp/spi031-shared
+cargo test --locked --test behavior spi031
+```
+
+Native tests create CLI and IDE histories (including a symlinked history store),
+restart, open/cancel/resume through the production UI, select both IDE-created and imported duplicates (also while
+running), and assert the actual Pi bash result's original cwd/content, saved
+model/high thinking despite different defaults, one resumed user append, no
+extra history/worktree/project, unchanged config and an unrelated sentinel.
+They exercise missing cwd, unavailable saved-model intent with blocked Send,
+and a sequential IDE → CLI `--session` turn retaining prior context/settings.
+`--check-cancellation` additionally uses a **scripted SDK/RPC boundary** held at
+startup to verify responsive Cancel, overlap prevention, retry and native close
+reaping only the owned child. GPUI scripted tests cover keyboard Open/confirm,
+restored text/tool output, duplicate selection, one append and recovery after
+missing file/cwd, changed owner/identity, clamped thinking and storage failures,
+plus distinct histories in different projects that reuse a custom CLI ID.
+Scripted model-boundary coverage also distinguishes the SDK's latest physical
+model from a still-registered logical virtual selection; actual virtual-provider
+integration is not claimed. No remote-provider, VoiceOver or concurrent-external-writer safety claim is made.
+
 ## Resume Pi Session listing (SPI-030)
 
 Select a project, then **Resume Pi Session**. The project-level chooser lists
@@ -26,12 +102,12 @@ path. Saved parent ownership takes precedence over cwd; folders merely nested
 inside a project are not implicitly its sessions. Missing histories do not
 become ghost entries, and equivalent paths are deduplicated.
 
-This card is **listing only**: rows do not open sessions, restore history or
-import chats. **Cancel** or Escape leaves the sidebar/current draft unchanged.
-Session opening belongs to SPI-031. Pi has no reliable external-writer signal;
-a future handoff must close the CLI writer before opening the same history.
-Removing/re-adding the parent project or restarting the app does not erase its
-saved worktree/session association. Launch still selects no chat.
+Choose a row's **Open session**, or Tab into the list and use Up/Down,
+Page Up/Down, Home/End then Enter/Space. SPI-031 opens the selected history after
+the explicit writer handoff below. **Cancel** or Escape leaves the sidebar and
+current draft unchanged. Removing/re-adding the parent project or restarting
+the app does not erase saved worktree/session associations. Launch still
+selects no chat.
 
 Discovery runs off the UI thread through the **Node SDK bundled with the
 PATH-selected Pi 1.9 installation** (`SessionManager.listAll`), not a second
@@ -50,7 +126,8 @@ failures are errors, never a successful empty result. It does not expose raw
 SDK diagnostics. Discovery is cancelled on dismissal and window-owned children
 are reaped on close; results are bounded to 15 seconds, 2,000 associated rows
 and 4 MiB rather than silently truncating. Tab into the list and use arrows,
-Page Up/Down, Home/End to scroll; Tab to Cancel and Enter/Space to dismiss.
+Page Up/Down, Home/End to choose and reveal rows; Enter/Space opens the chosen
+row, while Tab to Cancel and Enter/Space dismisses.
 The visible chooser owns keyboard focus on initial display, Retry and return
 from Quit → Stay Open. Listing updates retain focus within its controls; Escape
 dismisses the chooser without stopping a running chat.
@@ -97,8 +174,8 @@ chat's `effective_cwd` (including the nested directory in an isolated worktree,
 or the source directory for Shared chats). This metadata is separate from
 `projects.json` and `worktrees/*/context.json`. **Remove Project**, re-add, and
 relaunch leave it, Pi history, worktrees, and edits intact. Working folders are
-not added as projects. Resume now lists associated sessions (SPI-030), but does
-not open or automatically restore IDE chats. Relaunch still selects nothing.
+not added as projects. Resume lists associated sessions (SPI-030) and opens a
+selected history after the SPI-031 handoff. Relaunch still selects nothing.
 Older memory-only conversations cannot be recovered or retroactively associated by guessing from a cwd.
 
 Writes run off the UI thread. A complete, synced temporary file is atomically
@@ -659,7 +736,8 @@ quit is prompt-free and reaps idle retained conversations normally.
 GPUI 0.3's will-quit callback cannot veto termination. A small macOS-only AppKit
 `applicationShouldTerminate:` bridge cancels premature native termination and
 routes it to the same guard; GPUI's existing cleanup runs only after approval.
-This adds no `/quit` chat command (SPI-049), session restore, or worktree cleanup.
+This adds no `/quit` chat command (SPI-049) or worktree cleanup. Explicit session
+restore is available through the SPI-031 Resume handoff above.
 Force Quit, signals, crashes, and OS-forced shutdown cannot promise confirmation.
 
 ```sh

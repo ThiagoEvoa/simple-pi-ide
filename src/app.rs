@@ -318,6 +318,7 @@ pub struct RootView {
     _pi_lifecycle: [gpui::Subscription; 2],
     quit_dialog: Option<QuitDialog>,
     resume_chooser: Option<resume::ResumeChooser>,
+    resume_pending: bool,
     quit_generation: u64,
     quit_focus: FocusHandle,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
@@ -335,6 +336,7 @@ struct Chat {
     checking_pi: bool,
     run_state: RunState,
     session: Option<PiSession>,
+    history_key: Option<(String, PathBuf)>,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -422,6 +424,50 @@ impl RunState {
 }
 
 impl Chat {
+    fn empty(id: u64, cx: &mut Context<RootView>) -> Self {
+        Chat {
+            id,
+            message: String::new(),
+            readiness: None,
+            checking_pi: false,
+            run_state: RunState::Idle,
+            session: None,
+            history_key: None,
+            pi_selections: None,
+            pi_selection_error: None,
+            next_model: None,
+            response_model: None,
+            next_thinking: None,
+            response_thinking: None,
+            thinking_choices: None,
+            thinking_pending: false,
+            thinking_error: None,
+            thinking_revision: 0,
+            thinking_picker_expanded: false,
+            thinking_cursor: 0,
+            thinking_scroll: gpui::ScrollHandle::new(),
+            thinking_focus: cx.focus_handle(),
+            model_picker_expanded: false,
+            model_cursor: 0,
+            model_scroll: gpui::ScrollHandle::new(),
+            model_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            preview_pending: true,
+            choices_expanded: false,
+            choices_scroll: gpui::ScrollHandle::new(),
+            choices_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            messages: Vec::new(),
+            tool_details: HashMap::new(),
+            run_error: None,
+            completed_pi: false,
+            turn_serial: 0,
+            connection_lost: false,
+            working_context: None,
+            pending_send: None,
+            stop: None,
+            run_stopped: false,
+        }
+    }
+
     fn is_busy(&self) -> bool {
         self.checking_pi || self.run_state.is_active()
     }
@@ -990,6 +1036,7 @@ impl RootView {
             _pi_lifecycle: [closed, quit],
             quit_dialog: None,
             resume_chooser: None,
+            resume_pending: false,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
             selected: None,
@@ -1155,46 +1202,10 @@ impl RootView {
         let path = project.path.clone();
         let id = self.next_chat_id;
         self.next_chat_id += 1;
-        self.chats.entry(path.clone()).or_default().push(Chat {
-            id,
-            message: String::new(),
-            readiness: None,
-            checking_pi: false,
-            run_state: RunState::Idle,
-            session: None,
-            pi_selections: None,
-            pi_selection_error: None,
-            next_model: None,
-            response_model: None,
-            next_thinking: None,
-            response_thinking: None,
-            thinking_choices: None,
-            thinking_pending: false,
-            thinking_error: None,
-            thinking_revision: 0,
-            thinking_picker_expanded: false,
-            thinking_cursor: 0,
-            thinking_scroll: gpui::ScrollHandle::new(),
-            thinking_focus: cx.focus_handle(),
-            model_picker_expanded: false,
-            model_cursor: 0,
-            model_scroll: gpui::ScrollHandle::new(),
-            model_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            preview_pending: true,
-            choices_expanded: false,
-            choices_scroll: gpui::ScrollHandle::new(),
-            choices_focus: cx.focus_handle().tab_index(0).tab_stop(true),
-            messages: Vec::new(),
-            tool_details: HashMap::new(),
-            run_error: None,
-            completed_pi: false,
-            turn_serial: 0,
-            connection_lost: false,
-            working_context: None,
-            pending_send: None,
-            stop: None,
-            run_stopped: false,
-        });
+        self.chats
+            .entry(path.clone())
+            .or_default()
+            .push(Chat::empty(id, cx));
         self.prepare_working_context(path.clone(), id, cx);
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
@@ -1702,6 +1713,7 @@ impl RootView {
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
                     chat.checking_pi = false;
+                    chat.history_key = session.history_key.clone();
                     let selections = session.selections().clone();
                     let available = selections.available();
                     let model_available = selections.model_available();

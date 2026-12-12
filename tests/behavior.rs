@@ -6583,3 +6583,321 @@ async fn spi030_keyboard_scrolls_long_listing_and_cancel_preserves_draft(cx: &mu
     assert!(!fixture.root().join("state/session-associations").exists());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+/// Resume uses the production chooser action; an unopened row requires an
+/// explicit external-writer handoff, while Cancel must never import a chat.
+#[gpui::test]
+async fn spi031_selected_session_requires_explicit_handoff_before_opening(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let project = fixture.project_dir().canonicalize().unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let history = spi030_cli_history(
+        &fixture,
+        &project,
+        "00000000-0000-4000-8000-000000000031",
+        "Resume fixture",
+    );
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Resume fixture")
+    );
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("Close this session in Pi CLI")),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "CLI writer closed — Open session"),
+        "{texts:?}"
+    );
+    spi030_click(cx, &mut vctx, "cancel-resume");
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(!read_a11y_texts(cx, *window).iter().any(|t| t == "Chat 2"));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+fn install_spi031_history(fixture: &DisposableFixture) -> std::path::PathBuf {
+    install_spi030_sdk(fixture);
+    std::fs::write(
+        fixture.root().join("bin/pi"),
+        include_str!("support/spi031_rpc.py"),
+    )
+    .unwrap();
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let path = spi030_cli_history(
+        fixture,
+        &project,
+        "00000000-0000-4000-8000-000000000031",
+        "Resume fixture",
+    );
+    let header: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    let entries = [
+        header,
+        serde_json::json!({"type":"model_change", "provider":"fixture", "modelId":"reasoner"}),
+        serde_json::json!({"type":"thinking_level_change", "thinkingLevel":"high"}),
+        serde_json::json!({"type":"message", "message":{"role":"user", "content":"SPI031 saved question"}}),
+        serde_json::json!({"type":"message", "message":{"role":"assistant", "provider":"fixture", "model":"reasoner", "content":[
+            {"type":"thinking", "thinking":"SPI031 private reasoning"},
+            {"type":"text", "text":"SPI031 saved answer"},
+            {"type":"toolCall", "id":"saved-tool", "name":"read", "arguments":{"path":"marker.txt"}}
+        ]}}),
+        serde_json::json!({"type":"message", "message":{"role":"toolResult", "toolCallId":"saved-tool", "toolName":"read", "isError":false,
+            "content":[{"type":"text", "text":"SPI031 saved tool output"}], "details":{"private":"SPI031 opaque details"}}}),
+    ];
+    std::fs::write(
+        &path,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    path
+}
+
+#[gpui::test]
+async fn spi031_keyboard_restores_history_settings_and_duplicate_open_has_one_append(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    vctx.simulate_keystrokes("tab home enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "CLI writer closed — Open session")
+    );
+    vctx.simulate_keystrokes("tab enter");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    for expected in [
+        "SPI031 saved question",
+        "SPI031 saved answer",
+        "Next prompt model: fixture/reasoner",
+        "Next thinking: high",
+        "read · Completed",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    assert!(texts.iter().any(|t| t
+        == &format!(
+            "Effective working path: {}",
+            fixture.project_dir().canonicalize().unwrap().display()
+        )));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("private reasoning") || t.contains("opaque details"))
+    );
+    let transcript = vctx.debug_bounds("chat-transcript").unwrap();
+    let target = vctx.debug_bounds("tool-toggle-2").unwrap();
+    vctx.simulate_event(gpui::ScrollEvent {
+        position: transcript.origin + gpui::point(gpui::px(1.), transcript.size.height / 2.),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(
+            gpui::px(0.),
+            transcript.center().y - target.center().y,
+        )),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    settle_for_a11y(cx, &mut vctx);
+    assert!(transcript.contains(&vctx.debug_bounds("tool-toggle-2").unwrap().center()));
+    spi030_click(cx, &mut vctx, "tool-toggle-2");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 saved tool output")
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(!fixture.root().join("state/worktrees").exists());
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "SPI031 saved answer"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.starts_with("Unsent chat 3") || t.starts_with("Chat 3"))
+    );
+    vctx.simulate_input("SPI031 resumed question");
+    spi030_click(cx, &mut vctx, "send-message");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 resumed response")
+    );
+    let entries = std::fs::read_to_string(&history).unwrap();
+    assert_eq!(entries.matches("SPI031 resumed question").count(), 1);
+    assert!(entries.as_bytes().starts_with(&original));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi031_changed_or_unavailable_session_fails_closed_and_can_retry(cx: &mut TestAppContext) {
+    for blocker in [
+        "missing-history",
+        "missing-cwd",
+        "new-owner",
+        "resume-wrong-id",
+        "resume-clamp",
+        "binding-storage",
+    ] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let project = fixture.project_dir().canonicalize().unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        let bindings = fixture.root().join("state/session-associations");
+        let record = bindings.join("00000000-0000-4000-8000-000000000031.json");
+        let moved = fixture.root().join("temporarily-moved-project");
+        match blocker {
+            "missing-history" => std::fs::remove_file(&history).unwrap(),
+            "missing-cwd" => std::fs::rename(&project, &moved).unwrap(),
+            "new-owner" => {
+                std::fs::create_dir_all(&bindings).unwrap();
+                std::fs::write(&record, serde_json::to_vec(&serde_json::json!({
+                    "version":1, "session_id":"00000000-0000-4000-8000-000000000031", "session_file":history,
+                    "project_path":fixture.root(), "effective_cwd":project
+                })).unwrap()).unwrap();
+            }
+            "binding-storage" => std::fs::write(&bindings, "blocked").unwrap(),
+            flag => std::fs::write(fixture.root().join(flag), "").unwrap(),
+        }
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Could not open Pi session")),
+            "{blocker}: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t == "SPI031 saved answer" || t.starts_with("Chat 2"))
+        );
+        if blocker != "missing-history" {
+            assert_eq!(std::fs::read(&history).unwrap(), original);
+        }
+        assert!(!fixture.root().join("state/worktrees").exists());
+        match blocker {
+            "missing-history" => std::fs::write(&history, &original).unwrap(),
+            "missing-cwd" => std::fs::rename(&moved, &project).unwrap(),
+            "new-owner" => std::fs::remove_file(&record).unwrap(),
+            "binding-storage" => std::fs::remove_file(&bindings).unwrap(),
+            flag => std::fs::remove_file(fixture.root().join(flag)).unwrap(),
+        }
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|t| t == "SPI031 saved answer"),
+            "retry {blocker}: {texts:?}"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi031_custom_ids_reused_in_other_projects_do_not_select_the_wrong_history(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let a = install_spi031_history(&fixture);
+    let project_a = fixture.project_dir().canonicalize().unwrap();
+    let project_b = fixture.root().join("project-b");
+    std::fs::create_dir_all(&project_b).unwrap();
+    let project_b = project_b.canonicalize().unwrap();
+    let b = spi030_cli_history(&fixture, &project_b, "reused-custom.id", "Other history");
+    let original = std::fs::read_to_string(&a).unwrap();
+    let a_content = original.replace("00000000-0000-4000-8000-000000000031", "reused-custom.id");
+    std::fs::write(&a, &a_content).unwrap();
+    let b_content = a_content
+        .replace(project_a.to_str().unwrap(), project_b.to_str().unwrap())
+        .replace("Resume fixture", "Other history")
+        .replace("SPI031 saved answer", "SPI031 other saved answer");
+    std::fs::write(&b, &b_content).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 saved answer")
+    );
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![project_b.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    // Same custom ID, different canonical history: this is not A's writer.
+    assert!(vctx.debug_bounds("confirm-resume").is_some());
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "SPI031 other saved answer"),
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == &format!("Effective working path: {}", project_b.display()))
+    );
+    assert_eq!(std::fs::read_to_string(&a).unwrap(), a_content);
+    assert_eq!(std::fs::read_to_string(&b).unwrap(), b_content);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi031_restores_latest_physical_or_registered_virtual_model_selection(
+    cx: &mut TestAppContext,
+) {
+    for virtual_model in [false, true] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        if virtual_model {
+            std::fs::write(fixture.root().join("virtual-reasoner"), "").unwrap();
+        }
+        // Pi may have answered with a different physical model after a CLI
+        // fallback. Its SDK projection, not the older model_change, is current.
+        let content = std::fs::read_to_string(&history)
+            .unwrap()
+            .replace("\"model\":\"reasoner\"", "\"model\":\"other-reasoner\"");
+        std::fs::write(&history, &content).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let texts = read_a11y_texts(cx, *window);
+        let expected = if virtual_model {
+            "Next prompt model: fixture/reasoner"
+        } else {
+            "Next prompt model: fixture/other-reasoner"
+        };
+        assert!(texts.iter().any(|t| t == expected), "{texts:?}");
+        assert_eq!(std::fs::read_to_string(&history).unwrap(), content);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
