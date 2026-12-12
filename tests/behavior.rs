@@ -9933,6 +9933,35 @@ async fn spi045_cancel_selector_and_pi_cancellation_create_no_session(cx: &mut T
 async fn spi045_confirm_creates_distinct_session_preserving_source_project_cwd_and_no_worktree(
     cx: &mut TestAppContext,
 ) {
+    spi045_assert_second_row_fork(cx, None).await;
+}
+
+#[gpui::test]
+async fn spi045_tab_to_second_row_enter_retains_transcript_and_files(cx: &mut TestAppContext) {
+    spi045_assert_second_row_fork(cx, Some("tab tab enter")).await;
+}
+
+#[gpui::test]
+async fn spi045_tab_to_second_row_space_retains_transcript_and_files(cx: &mut TestAppContext) {
+    spi045_assert_second_row_fork(cx, Some("tab tab space")).await;
+}
+
+#[gpui::test]
+async fn spi045_tab_then_arrows_confirm_the_visible_selection(cx: &mut TestAppContext) {
+    // Navigate from the focused row, not cursor 0; Enter must not reactivate
+    // the row left behind by arrow navigation.
+    for keys in [
+        "tab down enter",
+        "tab tab up down enter",
+        "tab home end enter",
+    ] {
+        spi045_assert_second_row_fork(cx, Some(keys)).await;
+    }
+}
+
+// Pointer selection and focused-row activation must produce the same retained
+// transcript, persisted session and continuation through production UI actions.
+async fn spi045_assert_second_row_fork(cx: &mut TestAppContext, keys: Option<&str>) {
     let fixture = DisposableFixture::create();
     let history = install_spi045_history(&fixture);
     let original = std::fs::read(&history).unwrap();
@@ -9942,13 +9971,22 @@ async fn spi045_confirm_creates_distinct_session_preserving_source_project_cwd_a
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/fork");
-    spi030_click(cx, &mut vctx, "fork-row-1");
-    vctx.simulate_keystrokes("enter");
+    if let Some(keys) = keys {
+        vctx.simulate_keystrokes(keys);
+    } else {
+        spi030_click(cx, &mut vctx, "fork-row-1");
+        vctx.simulate_keystrokes("enter");
+    }
     settle_for_a11y(cx, &mut vctx);
     assert!(vctx.debug_bounds("fork-row-0").is_none());
     assert_eq!(std::fs::read(&history).unwrap(), original);
     let fork_texts = read_a11y_texts(cx, *window);
-    assert!(fork_texts.iter().any(|t| t == "SPI031 saved answer"));
+    for retained in ["SPI031 saved question", "SPI031 saved answer"] {
+        assert!(
+            fork_texts.iter().any(|t| t == retained),
+            "missing {retained}: {fork_texts:?}"
+        );
+    }
     assert!(
         !fork_texts
             .iter()
@@ -9977,6 +10015,7 @@ async fn spi045_confirm_creates_distinct_session_preserving_source_project_cwd_a
         history.canonicalize().unwrap().to_str().unwrap()
     );
     assert!(fork_text.contains("SPI031 saved question"));
+    assert!(fork_text.contains("SPI031 saved answer"));
     assert!(!fork_text.contains("SPI045 selected second question"));
     spi045_slash(cx, &mut vctx, "/session");
     let texts = read_a11y_texts(cx, *window);

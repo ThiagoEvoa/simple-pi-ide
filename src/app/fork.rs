@@ -360,7 +360,27 @@ impl RootView {
                             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(text!(format!("Row {}: {}", index + 1, message.text)))
                             .cursor_pointer()
-                            .on_click(on_click),
+                            .on_click(on_click)
+                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                match event.keystroke.key.as_str() {
+                                    "enter" | "space" => {
+                                        // A tabbable row activates its own fork point, not
+                                        // the stale cursor from pointer/arrow selection.
+                                        this.move_fork_cursor_to(index, cx);
+                                        this.confirm_fork(false, cx);
+                                        cx.stop_propagation();
+                                    }
+                                    "up" | "down" | "home" | "end" => {
+                                        // Resume cursor navigation from the focused row.
+                                        // The dialog handles the move and subsequent Enter.
+                                        this.move_fork_cursor_to(index, cx);
+                                        if let Some(dialog) = &this.fork_dialog {
+                                            dialog.focus.focus(window, cx);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            })),
                     );
                 }
                 let footer = if dialog.confirming {

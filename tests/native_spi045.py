@@ -26,6 +26,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--actual-pi', type=Path, required=True)
     parser.add_argument('--app-binary', type=Path)
+    parser.add_argument('--fork-input', choices=['arrows', 'tab-enter', 'tab-space'], default='tab-enter',
+                        help='how to select and confirm Row 2 (default: Tab twice, Enter)')
     parser.add_argument('--evidence-dir', type=Path, required=True)
     args = parser.parse_args()
     actual_version = subprocess.check_output([str(args.actual_pi), '--version'], text=True).strip()
@@ -153,9 +155,16 @@ def main():
         invariant()
         slash('/fork')
         observe('fork selector reopened', lambda t: 'Row 2: fork point. SPI045 second question' in t)
-        key(125)
-        key(36)
-        observe('confirmed fork closes selector', lambda t: 'Row 1: fork point.' not in t and 'Message composer' in t)
+        if args.fork_input == 'arrows':
+            key(125)
+        else:
+            # Focus Row 2 without a pointer click or cursor movement: regression
+            # for activating a tabbable row while the dialog cursor is Row 1.
+            key(48)
+            key(48)
+        key(49 if args.fork_input == 'tab-space' else 36)
+        observe('confirmed fork closes selector via ' + args.fork_input,
+                lambda t: 'Row 1: fork point.' not in t and 'Message composer' in t)
         observe('fork displays only its retained history', lambda t: 'SPI045 first answer' in t and
                 'SPI045 second question' not in t and 'SPI045 second answer' not in t)
         wait_for(lambda: len(sessions()) == 2, 'distinct persisted fork')
@@ -165,7 +174,8 @@ def main():
         assert fork_header['id'] != source_header['id']
         assert fork_header['cwd'] == source_header['cwd'] == str(project)
         assert fork_header['parentSession'] == str(source)
-        assert b'SPI045 first answer' in fork_before_send and b'SPI045 second question' not in fork_before_send
+        assert b'SPI045 first question' in fork_before_send and b'SPI045 first answer' in fork_before_send
+        assert b'SPI045 second question' not in fork_before_send and b'SPI045 second answer' not in fork_before_send
         assert source.read_bytes() == original
         binding = json.loads((state / 'session-associations' / (fork_header['id'] + '.json')).read_text())
         assert binding['project_path'] == binding['effective_cwd'] == str(project)
@@ -232,6 +242,7 @@ def main():
         assert fork_binding['session_file'] == str(fork)
         invariant()
         observations.append({'stage': 'PASS external assertions', 'actual_pi': actual_version,
+            'fork_input': args.fork_input,
             'source_id': source_header['id'],
             'fork_id': fork_header['id'], 'cwd': str(project), 'no_new_worktree': True,
             'source_unchanged_by_fork': True, 'guard_cancel_no_fork_append': True})
