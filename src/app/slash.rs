@@ -1,0 +1,182 @@
+//! Composer-only built-in selector. Never forwards command text to Pi.
+//! Command-specific flows other than the existing New Chat action are later slices.
+use super::*;
+
+const COMMANDS: [(&str, &str); 12] = [
+    ("/model", "Model picker — not wired yet"),
+    ("/thinking", "Thinking picker — not wired yet"),
+    ("/new", "New Chat"),
+    ("/resume", "Resume session — not wired yet"),
+    ("/name", "Rename — not wired yet"),
+    ("/session", "Session information — not wired yet"),
+    ("/tree", "History tree — not wired yet"),
+    ("/fork", "Fork session — not wired yet"),
+    ("/clone", "Clone session — not wired yet"),
+    ("/compact", "Compact session — not wired yet"),
+    ("/copy", "Copy response — not wired yet"),
+    ("/quit", "Quit — not wired yet"),
+];
+
+#[derive(Default)]
+pub(super) struct Chooser {
+    dismissed: bool,
+    cursor: usize,
+    scroll: gpui::ScrollHandle,
+    notice: Option<String>,
+}
+
+pub(super) fn is_command_draft(message: &str) -> bool {
+    message.starts_with('/')
+}
+
+impl Chooser {
+    pub(super) fn open(&self, message: &str) -> bool {
+        is_command_draft(message) && !self.dismissed
+    }
+
+    fn matches(message: &str) -> Vec<usize> {
+        COMMANDS
+            .iter()
+            .enumerate()
+            .filter_map(|(index, (command, _))| command.starts_with(message).then_some(index))
+            .collect()
+    }
+}
+
+impl RootView {
+    pub(super) fn slash_edited(&mut self) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        {
+            chat.slash.dismissed = false;
+            chat.slash.cursor = 0;
+            chat.slash.notice = None;
+            chat.slash.scroll.set_offset(gpui::point(px(0.), px(0.)));
+        }
+    }
+
+    pub(super) fn slash_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get_mut(path)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        else {
+            return;
+        };
+        if !is_command_draft(&chat.message) {
+            return;
+        }
+        let matches = Chooser::matches(&chat.message);
+        match key {
+            "escape" => chat.slash.dismissed = true,
+            "open" => chat.slash.dismissed = false,
+            "up" | "down" | "home" | "end" => {
+                chat.slash.dismissed = false;
+                if !matches.is_empty() {
+                    chat.slash.cursor = match key {
+                        "home" => 0,
+                        "end" => matches.len() - 1,
+                        "up" => (chat.slash.cursor + matches.len() - 1) % matches.len(),
+                        _ => (chat.slash.cursor + 1) % matches.len(),
+                    };
+                    chat.slash
+                        .scroll
+                        .set_offset(gpui::point(px(0.), -px(chat.slash.cursor as f32 * 28.)));
+                }
+            }
+            "enter"
+                if !chat.is_busy()
+                    && !chat.slash.dismissed
+                    && self.composer_marked_range.is_none() =>
+            {
+                if let Some(&index) = matches.get(chat.slash.cursor) {
+                    self.activate_slash(index, window, cx);
+                    return;
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    fn activate_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((path, id)) = self.selected_chat.clone() else {
+            return;
+        };
+        if !self.selected_project().is_some_and(Project::is_available) {
+            return;
+        }
+        let Some(chat) = self
+            .chats
+            .get_mut(&path)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+        else {
+            return;
+        };
+        // Revalidate at activation: rendering and input delivery can straddle a run change.
+        if chat.is_busy()
+            || !chat.slash.open(&chat.message)
+            || self.composer_marked_range.is_some()
+            || !Chooser::matches(&chat.message).contains(&index)
+        {
+            return;
+        }
+        let Some(&(command, _)) = COMMANDS.get(index) else {
+            return;
+        };
+        if command != "/new" {
+            chat.slash.notice = Some(format!(
+                "{command} is not wired yet. Use an existing graphical control where available; nothing was sent."
+            ));
+            cx.notify();
+            return;
+        }
+        chat.message.clear();
+        chat.slash = Chooser::default();
+        // Exactly the same operation as the sidebar New Chat control, not a second implementation.
+        self.new_chat(cx);
+        window.focus(&self.composer_focus, cx);
+        window.notify_text_input_changed(&self.composer_focus);
+    }
+
+    pub(super) fn render_slash(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = chat.slash.open(&chat.message);
+        let matches = Chooser::matches(&chat.message);
+        div().flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
+            .when(is_command_draft(&chat.message), |view| view
+                .child(div().id("slash-help").role(gpui::Role::Status).child(text!(if chat.is_busy() {
+                    "Commands paused while Pi is busy. Draft and Enter cannot send, steer or queue."
+                } else {
+                    "Slash commands: ↑/↓ browse, Enter activates, Esc dismisses, Ctrl-Space reopens. Command drafts are never sent to Pi."
+                })))
+                .when_some(chat.slash.notice.as_ref(), |view, notice| view.child(div().id("slash-notice").role(gpui::Role::Status).child(text!(notice.clone())))))
+            .when(open, |view| view.child(
+                div().id("slash-chooser").role(gpui::Role::Group).aria_label("Built-in commands")
+                    .aria_description("Exactly twelve built-ins. Keyboard focus stays in the message composer. Not-yet-wired commands do not execute.")
+                    .debug_selector(|| "slash-chooser".to_owned())
+                    .track_scroll(&chat.slash.scroll).max_h(px(112.)).overflow_y_scroll()
+                    .flex().flex_col().bg(rgb(0x24252a)).border_1().border_color(rgb(0x44464d))
+                    .when(matches.is_empty(), |view| view.child(text!("No matching built-in. Unsupported commands are not executed or sent.")))
+                    .children(matches.into_iter().enumerate().map(|(cursor, index)| {
+                        let (command, description) = COMMANDS[index];
+                        let label = format!("{command} · {description}{}", if cursor == chat.slash.cursor { " · selected" } else { "" });
+                        div().id(format!("slash-option-{index}")).role(gpui::Role::Button)
+                            .aria_label(label.clone())
+                            .debug_selector(move || format!("slash-option-{index}"))
+                            .h(px(28.)).flex_none().cursor_pointer().px_2()
+                            .when(cursor == chat.slash.cursor, |view| view.bg(rgb(0x365782)))
+                            .child(text!(label))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.activate_slash(index, window, cx);
+                                cx.stop_propagation();
+                            }))
+                    }))
+            ))
+    }
+}

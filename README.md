@@ -15,6 +15,45 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Composer slash chooser (SPI-040)
+
+Start a draft with `/` to open the built-in selector. Type a prefix to filter;
+Up/Down wrap through matches, Home/End reach the first/last match, and Enter
+activates the highlighted entry. Esc dismisses without changing the draft;
+Down/Up or Ctrl-Space reopens it. Focus stays in the composer, and the selected
+row scrolls into view. Dismissal and draft state belong to each chat.
+
+The fixed list is `/model`, `/thinking`, `/new`, `/resume`, `/name`, `/session`,
+`/tree`, `/fork`, `/clone`, `/compact`, `/copy`, `/quit`. This slice connects only
+`/new` to the **same New Chat action** as the sidebar, opening one unsent chat
+in the selected project. The other entries explicitly say **not wired yet**;
+their dedicated flows remain SPI-041 onward. There is no terminal emulator or
+extension-command execution.
+
+Leading-slash drafts, including unknown commands and dismissed selectors, are
+never sent to Pi. Remove the initial slash or begin with ordinary prose to send
+literal slash-prefixed text. While Pi is busy, command activation is paused;
+Enter/Cmd-Enter/Ctrl-Enter cannot send, steer or queue the draft. Esc first
+closes an open selector rather than stopping the run; the usual Stop/Esc flow
+remains available after dismissal.
+
+Acceptance (disposable project/profile; actual macOS UI and installed Pi with
+a controlled loopback model, not a remote provider):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 -B tests/native_spi040.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi040-native
+cargo test --locked --test behavior spi040
+```
+
+Native assertions cover the twelve entries, keyboard navigation/dismiss/reopen,
+one New Chat without sent history, unavailable/unsupported input, guarded draft
+Enter and slash activation during a held real Pi run, and unchanged config and
+project files. They inspect Pi's saved user messages and native accessibility
+text, not private command helpers. Scripted-Pi GPUI action tests additionally
+cover pointer activation, Home/End/wrap scroll geometry, Ctrl-Space and per-chat
+chooser isolation. No VoiceOver claim is made.
+
 ## Open-file refresh (SPI-039)
 
 Leave a file pane open: its current contents and net HEAD-to-disk changes
