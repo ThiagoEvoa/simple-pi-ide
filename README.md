@@ -15,6 +15,38 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Copy the last response (SPI-048)
+
+Enter `/copy` in an idle chat (or click its slash-chooser row). Pi selects the
+last eligible assistant reply through `get_last_assistant_text`; the IDE writes
+that exact text to the macOS system clipboard. This copies plain text/raw
+Markdown, not rendered formatting, thinking, tools or the user's prompt. Pi owns
+eligibility, concatenation and trimming, including replies with no text.
+
+A visible notice confirms copying or explains that there is no assistant text;
+no-content and failed reads leave the clipboard unchanged. Unsent chats never
+borrow another chat's response. Reads run off the UI thread, block repeated
+activation/Send, and have a 15-second deadline. A failed/malformed read closes
+that Pi connection with reopen guidance rather than reusing an uncertain stream.
+No slash text is sent as a prompt; `/quit` remains a separate later card.
+
+Acceptance (disposable native macOS UI, actual Pi, local loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+cargo test --locked --test behavior spi048
+python3 -B tests/native_spi048.py --actual-pi /path/to/pi --evidence-dir /tmp/spi048-native
+```
+
+The native check pastes multiline Unicode/raw Markdown into a separate AppKit
+scratch field using Cmd-V. It checks unchanged pasteboard data/types/change
+count for unsent chats and an actual Pi session whose latest normal reply has
+no text, plus busy activation. Original clipboard data is restored on cleanup.
+Verified with Pi 1.9.0 and 1.10.0 for this new-chat copy flow only; this does not
+extend the existing saved-session catalog's Pi 1.9 compatibility. Scripted
+production-action coverage additionally checks malformed/rejected/lost replies.
+No remote-provider or VoiceOver claim.
+
 ## Compact a session (SPI-047)
 
 In an idle open Pi session, enter `/compact`, optionally enter summary
@@ -132,8 +164,8 @@ and consumes the originating slash draft. Esc cancels, preserving settings and
 the exact draft, and returns focus to the composer; Ctrl-Space reopens the slash
 chooser. A newer draft edited while the picker is open is never consumed.
 `/resume`, `/name`, `/session`, `/tree`, `/fork`, `/clone` and `/compact` open their dedicated
-graphical flows (SPI-042–047). `/copy` and `/quit` still
-say **not wired yet**. There is no terminal emulator or arbitrary
+graphical flows (SPI-042–047). `/copy` writes Pi’s last eligible response to
+the system clipboard (SPI-048); only `/quit` still says **not wired yet**. There is no terminal emulator or arbitrary
 extension-command execution.
 
 Leading-slash drafts, including unknown commands and dismissed selectors, are

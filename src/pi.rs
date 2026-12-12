@@ -506,6 +506,24 @@ impl PiSession {
         })
     }
 
+    /// SPI-048: ask Pi for the /copy target, not a reconstruction of the
+    /// rendered transcript. Pi chooses the last eligible assistant reply,
+    /// concatenates text blocks (not thinking/tools) and trims the result.
+    pub(crate) fn last_assistant_text(&mut self) -> Result<Option<String>, SessionInfoFailure> {
+        let data = self.info_command(
+            "get_last_assistant_text",
+            json!({}),
+            Instant::now() + Duration::from_secs(15),
+        )?;
+        let data = data.as_object().ok_or(SessionInfoFailure::Unavailable)?;
+        match data.get("text") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(text)) if text.trim().is_empty() => Ok(None),
+            Some(Value::String(text)) => Ok(Some(text.clone())),
+            _ => Err(SessionInfoFailure::Unavailable),
+        }
+    }
+
     fn info_command(
         &mut self,
         command: &str,

@@ -14,7 +14,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/fork", "Fork session"),
     ("/clone", "Clone session"),
     ("/compact", "Compact session"),
-    ("/copy", "Copy response — not wired yet"),
+    ("/copy", "Copy response"),
     ("/quit", "Quit — not wired yet"),
 ];
 
@@ -225,6 +225,12 @@ impl RootView {
                 ));
                 cx.notify();
             }
+            return;
+        }
+        if command == "/copy" {
+            self.copy_response(cx);
+            self.reset_composer_selection();
+            window.notify_text_input_changed(&self.composer_focus);
             return;
         }
         if command == "/compact" {

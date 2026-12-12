@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Disposable Pi RPC boundary for SPI-045/046/047; NOT actual Pi.
+"""Disposable Pi RPC boundary for SPI-045/046/047/048; NOT actual Pi.
 
 Models Pi 1.9/1.10's fork/clone/get_state and manual compact contracts. A fork switches
 this RPC process to a new persisted session before the selected user turn,
@@ -74,6 +74,21 @@ for line in sys.stdin:
             emit(request, {'messages': [{'entryId': e['id'], 'text': e['message']['content']}
                                        for e in entries if e.get('type') == 'message'
                                        and e['message']['role'] == 'user']})
+    elif kind == 'get_last_assistant_text':
+        if (root / 'copy-fail').exists():
+            fail(request)
+        elif (root / 'copy-disconnect').exists():
+            sys.exit(0)
+        elif (root / 'copy-malformed').exists():
+            emit(request, {'text': 42})
+        elif (root / 'copy-null').exists():
+            emit(request, {'text': None})
+        elif (root / 'copy-whitespace').exists():
+            emit(request, {'text': ' \n\t'})
+        elif (root / 'copy-empty').exists():
+            emit(request, {})  # Pi omits undefined text on the wire.
+        else:
+            emit(request, {'text': 'SPI048 last reply\n**raw Markdown** — café 🦀'})
     elif kind == 'compact':
         if (root / 'compact-fail').exists():
             fail(request)
