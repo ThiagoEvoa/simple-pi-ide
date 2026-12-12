@@ -103,6 +103,7 @@ gpui::actions!(
     ]
 );
 mod compact;
+mod copy;
 mod files;
 mod fork;
 mod quit;
@@ -374,7 +375,7 @@ struct Chat {
     // SPI-044: the tree selector and its navigation confirmation own the idle
     // conversation until their background answers return it.
     tree_pending: bool,
-    // SPI-045–047: fork/clone/compact confirmation owns the idle
+    // SPI-045–048: fork/clone/compact/copy owns the idle
     // conversation until their background answers return it.
     session_operation_pending: bool,
     // Used by quit/recovery guidance for the shared session-operation lifecycle.

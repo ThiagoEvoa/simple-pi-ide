@@ -10721,3 +10721,114 @@ fn spi047_actual_pi_native_compaction_error_and_cli_reopen() {
         .unwrap();
     assert!(status.success(), "native evidence: {}", evidence.display());
 }
+
+// SPI-048: production composer/chooser and actual clipboard interface; only
+// the external Pi executable is scripted here. Native paste is tested separately.
+#[gpui::test]
+async fn spi048_copy_uses_pi_text_and_preserves_clipboard_on_empty_or_failed_read(
+    cx: &mut TestAppContext,
+) {
+    for mode in [
+        "success",
+        "copy-null",
+        "copy-whitespace",
+        "copy-empty",
+        "copy-fail",
+        "copy-malformed",
+        "copy-disconnect",
+    ] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi045_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let sentinel = "SPI048 clipboard sentinel";
+        cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned())));
+        spi045_slash(cx, &mut vctx, "/copy");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("No assistant response to copy")),
+            "{texts:?}"
+        );
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            sentinel
+        );
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        if mode != "success" {
+            std::fs::write(fixture.root().join(mode), "").unwrap();
+        }
+        spi045_slash(cx, &mut vctx, "/copy");
+        let texts = read_a11y_texts(cx, *window);
+        let expected = if mode == "success" {
+            "SPI048 last reply\n**raw Markdown** — café 🦀"
+        } else {
+            sentinel
+        };
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            expected,
+            "{mode}: {texts:?}"
+        );
+        let notice = match mode {
+            "success" => "Copied last assistant response to the system clipboard.",
+            "copy-empty" | "copy-null" | "copy-whitespace" => "No assistant response to copy",
+            _ => "Could not read the last assistant response from Pi",
+        };
+        assert!(
+            texts.iter().any(|t| t.contains(notice)),
+            "{mode}: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("synthetic-private-diagnostic"))
+        );
+        if matches!(mode, "copy-fail" | "copy-malformed" | "copy-disconnect") {
+            spi030_click(cx, &mut vctx, "chat-composer");
+            vctx.simulate_input("SPI048 do not send through a failed read connection");
+            spi030_click(cx, &mut vctx, "send-message");
+            let texts = read_a11y_texts(cx, *window);
+            assert!(
+                texts.iter().any(|t| t.contains("connection was closed")),
+                "{texts:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi048_copy_click_writes_response_without_sending_or_changing_history(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/copy");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "slash-option-10");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Copied last assistant response to the system clipboard."))
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "SPI048 last reply\n**raw Markdown** — café 🦀"
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
