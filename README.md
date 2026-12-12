@@ -15,6 +15,54 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Rename a saved chat (SPI-033)
+
+Open the chat and wait for Pi to settle, then choose **Rename chat** in its
+header. The name field starts with the existing sidebar name, selected for
+replacement. **Save name** (or Enter) trims whitespace and saves a non-empty,
+single-line name through Pi; names are limited to 1024 UTF-8 bytes and cannot
+contain control characters. Tab reaches Save/Cancel; **Cancel rename** or
+Escape leaves the old name and message draft unchanged. Unsent chats and
+missing-folder, read-only histories cannot be renamed.
+
+The IDE uses the chat's existing idle Pi writer (`set_session_name`, followed
+by identity/name confirmation with `get_state`). It does not rewrite JSONL,
+change session filenames/IDs, store a separate local name, or start a second
+writer. Only Pi's confirmed value updates the sidebar and header. Pi persists
+the name so it appears in Resume, after an IDE restart, and in the CLI footer
+when you hand the session back to Pi CLI using the steps below.
+
+A rejected write retains the old name; repair session-storage permissions/free
+space and retry or Cancel. While saving, cancellation is unavailable; native
+close/Quit can wait for the save or return to the dialog via Stay Open. If the
+RPC acknowledgement/state is lost, the displayed name stays unchanged but Pi
+**may have saved it**. The IDE blocks further writes on that unverified
+conversation: Cancel, close the IDE, and reopen the saved session to verify
+before retrying. This is not a guarantee against concurrent external writers
+or Pi/filesystem partial-write failures.
+
+Acceptance (disposable profiles; actual macOS/Pi, loopback model only for seeding):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 -B tests/native_spi033.py --actual-pi /opt/homebrew/bin/pi --check-pending --evidence-dir /tmp/spi033-native
+python3 -B tests/native_spi033.py --actual-pi /opt/homebrew/bin/pi --ide-created --evidence-dir /tmp/spi033-native-ide
+cargo test --locked --test behavior spi033
+```
+
+Both native variants rename through the production UI, retain the composer
+draft, cancel a second rename, cause an actual Pi append rejection with a
+read-only disposable history, repair storage and retry, then reopen in the IDE
+and actual interactive Pi CLI and observe the name. Assertions check persisted
+entries, valid parent links, unchanged unrelated history/settings/association
+and a surviving sentinel process. `--check-pending` additionally uses an
+explicitly **scripted external RPC boundary** to hold saves while exercising
+Escape/Cancel, native Close, Stay Open and wait-and-quit with owned-child reaping;
+normal discovery still uses the installed Pi's real SDK. GPUI scripted checks
+cover Unicode, blank/oversized names, keyboard controls, rejected writes and
+acknowledgement loss/name/identity mismatches. No remote-provider or VoiceOver
+claim is made.
+
 ## Open a saved session (SPI-031)
 
 Select its parent project → **Resume Pi Session** → **Open session**. Before

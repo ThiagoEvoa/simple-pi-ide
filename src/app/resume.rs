@@ -213,6 +213,8 @@ impl RootView {
                         "Resumed in the original working folder. No new worktree was created."
                     }),
                 }));
+                chat.title = session.as_ref().and_then(|session| session.session_name.clone())
+                    .or(Some(saved.title));
                 chat.session = session;
                 this.chats.entry(project.clone()).or_default().push(chat);
                 this.resume_chooser = None;

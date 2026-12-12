@@ -228,6 +228,7 @@ impl PiLaunch {
             selections: None,
             identity: None,
             history_key: None,
+            session_name: None,
             resumed: false,
             process: PiProcess {
                 checks: checks.clone(),
@@ -290,7 +291,14 @@ impl Readiness {
 fn history_file_key(path: &Path) -> PathBuf {
     for ancestor in path.ancestors() {
         if let Ok(canonical) = ancestor.canonicalize() {
-            return canonical.join(path.strip_prefix(ancestor).unwrap_or(path));
+            let suffix = path.strip_prefix(ancestor).unwrap_or(path);
+            // Joining an empty suffix adds a slash: metadata then treats a
+            // saved history file as a directory on macOS.
+            return if suffix.as_os_str().is_empty() {
+                canonical
+            } else {
+                canonical.join(suffix)
+            };
         }
     }
     path.to_path_buf()
@@ -309,13 +317,92 @@ pub(crate) struct PiSession {
     identity: Option<SessionIdentity>,
     pub(crate) history_key: Option<(String, PathBuf)>,
     resumed: bool,
+    pub(crate) session_name: Option<String>,
     selections: Option<PiSelections>,
+}
+
+/// Keep single-line labels bounded and compatible with Pi's trimmed names.
+pub(crate) fn valid_session_name(name: &str) -> Option<&str> {
+    let name = name.trim();
+    (!name.is_empty() && name.len() <= 1024 && !name.chars().any(char::is_control)).then_some(name)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum RenameFailure {
+    Rejected,
+    // The write may have reached Pi. Never retry implicitly or keep using an
+    // unverified conversation after losing its acknowledgement/state response.
+    Unconfirmed,
 }
 
 const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_TURN: usize = 8 * 1024 * 1024;
 
 impl PiSession {
+    /// The idle conversation is exclusively owned by this background task.
+    /// A successful RPC alone is insufficient: use Pi's confirmed state and
+    /// identity, never an optimistic local title or a direct JSONL rewrite.
+    pub(crate) fn rename(&mut self, name: &str) -> Result<String, RenameFailure> {
+        let name = valid_session_name(name).ok_or(RenameFailure::Rejected)?;
+        if !self.working_folder_is_current()
+            || !self
+                .history_key
+                .as_ref()
+                .is_some_and(|(_, path)| path.is_file())
+        {
+            return Err(RenameFailure::Rejected);
+        }
+        let deadline = Instant::now() + Duration::from_secs(15);
+        self.name_command("set_session_name", json!({"name":name}), deadline)?;
+        let state = self.name_command("get_state", json!({}), deadline)?;
+        let key = state
+            .get("sessionId")
+            .and_then(Value::as_str)
+            .zip(state.get("sessionFile").and_then(Value::as_str))
+            .filter(|(_, file)| Path::new(file).is_absolute())
+            .map(|(id, file)| (id.to_owned(), history_file_key(Path::new(file))));
+        let confirmed = state
+            .get("sessionName")
+            .and_then(Value::as_str)
+            .filter(|confirmed| *confirmed == name)
+            .ok_or(RenameFailure::Unconfirmed)?;
+        if key != self.history_key {
+            return Err(RenameFailure::Unconfirmed);
+        }
+        self.session_name = Some(confirmed.to_owned());
+        Ok(confirmed.to_owned())
+    }
+
+    fn name_command(
+        &mut self,
+        command: &str,
+        mut payload: Value,
+        deadline: Instant,
+    ) -> Result<Value, RenameFailure> {
+        let id = format!("ide-name-{}", self.next_request);
+        self.next_request += 1;
+        payload["id"] = json!(id);
+        payload["type"] = json!(command);
+        self.write(payload, deadline)
+            .map_err(|_| RenameFailure::Unconfirmed)?;
+        loop {
+            let response = self
+                .read(deadline)
+                .map_err(|_| RenameFailure::Unconfirmed)?;
+            if response.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if response["type"] != "response" || response["command"] != command {
+                return Err(RenameFailure::Unconfirmed);
+            }
+            return match response.get("success").and_then(Value::as_bool) {
+                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
+                Some(false) if command == "set_session_name" => Err(RenameFailure::Rejected),
+                _ => Err(RenameFailure::Unconfirmed),
+            };
+        }
+    }
+
     /// A failed save keeps the conversation idle for retry, never sends first
     /// and attempts to repair ownership afterward.
     pub(crate) fn bind(&self, state_dir: &Path, project: &Path) -> Result<(), Readiness> {
@@ -622,6 +709,11 @@ impl PiSession {
                     None
                 };
                 self.identity = identity;
+                self.session_name = state
+                    .get("sessionName")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.trim().is_empty())
+                    .map(str::to_owned);
                 let model = match state.get("model").filter(|v| !v.is_null()) {
                     Some(value) => Some(PiModel::parse(value).ok_or(Readiness::CheckFailed)?),
                     None => None,

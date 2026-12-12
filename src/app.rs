@@ -94,6 +94,7 @@ gpui::actions!(
     ]
 );
 mod quit;
+mod rename;
 mod resume;
 use quit::{Quit, QuitDialog};
 
@@ -319,6 +320,7 @@ pub struct RootView {
     quit_dialog: Option<QuitDialog>,
     resume_chooser: Option<resume::ResumeChooser>,
     resume_pending: bool,
+    rename_dialog: Option<rename::RenameDialog>,
     quit_generation: u64,
     quit_focus: FocusHandle,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
@@ -337,6 +339,9 @@ struct Chat {
     run_state: RunState,
     session: Option<PiSession>,
     history_key: Option<(String, PathBuf)>,
+    title: Option<String>,
+    renaming: bool,
+    rename_unconfirmed: bool,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -433,6 +438,9 @@ impl Chat {
             run_state: RunState::Idle,
             session: None,
             history_key: None,
+            title: None,
+            renaming: false,
+            rename_unconfirmed: false,
             pi_selections: None,
             pi_selection_error: None,
             next_model: None,
@@ -469,10 +477,15 @@ impl Chat {
     }
 
     fn is_busy(&self) -> bool {
-        self.checking_pi || self.run_state.is_active()
+        self.renaming || self.checking_pi || self.run_state.is_active()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
+        if self.rename_unconfirmed {
+            return Some(
+                "Send unavailable: Pi's conversation is no longer verified. Close the IDE and reopen this saved session after closing other writers. Your draft is unchanged.",
+            );
+        }
         if self
             .working_context
             .as_ref()
@@ -1046,6 +1059,7 @@ impl RootView {
             quit_dialog: None,
             resume_chooser: None,
             resume_pending: false,
+            rename_dialog: None,
             quit_generation: 0,
             quit_focus: cx.focus_handle(),
             selected: None,
@@ -1723,6 +1737,9 @@ impl RootView {
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
                     chat.checking_pi = false;
                     chat.history_key = session.history_key.clone();
+                    if session.session_name.is_some() {
+                        chat.title = session.session_name.clone();
+                    }
                     let selections = session.selections().clone();
                     let available = selections.available();
                     let model_available = selections.model_available();
@@ -2065,10 +2082,10 @@ impl RootView {
                 .gap_3()
                 .p_4()
                 .child(
-                    div()
-                        .text_lg()
-                        .text_color(rgb(TEXT_PRIMARY))
-                        .child(text!(format!("{} · {}", project_name, if has_messages { "Chat" } else { "Unsent chat" }))),
+                    div().flex().flex_none().items_center().gap_2()
+                        .child(div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
+                            .child(text!(format!("{} · {}", project_name, chat.title.as_deref().unwrap_or(if has_messages { "Chat" } else { "Unsent chat" })))))
+                        .child(self.rename_control(chat, cx)),
                 )
                 .child(
                     div()
@@ -2510,7 +2527,8 @@ impl RootView {
                                         let keyboard_owner = owner.clone();
                                         let selected = self.selected_chat.as_ref()
                                             .is_some_and(|(path, selected_id)| path == &owner && *selected_id == id);
-                                        let title = format!("{} {} in {}", if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }, id + 1, project.name);
+                                        let label = chat.title.clone().unwrap_or_else(|| format!("{} {}", if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }, id + 1));
+                                        let title = format!("{label} in {}", project.name);
                                         // Read the owning chat even when another project/chat is
                                         // selected. Checking counts as activity, but a dismissed
                                         // shared-folder warning or a settled/failed turn does not.
@@ -2533,8 +2551,10 @@ impl RootView {
                                             .when(selected, |row| row
                                                 .bg(rgb(0x454851))
                                                 .border_color(rgb(TEXT_PRIMARY)))
-                                            .child(text!(if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }))
-                                            .child(text!(format!(" {}", id + 1)))
+                                            .when(chat.title.is_some(), |row| row.child(div().flex_1().min_w_0().truncate().child(text!(label))))
+                                            .when(chat.title.is_none(), |row| row
+                                                .child(text!(if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }))
+                                                .child(text!(format!(" {}", id + 1))))
                                             .when_some(activity, |row, activity| row.child(
                                                 div()
                                                     .text_xs()
@@ -2601,6 +2621,9 @@ impl Render for RootView {
         }
         if self.resume_chooser.is_some() {
             return self.render_resume(window, cx);
+        }
+        if self.rename_dialog.is_some() {
+            return self.render_rename(window, cx);
         }
         div()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
@@ -2982,6 +3005,13 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("cmd-enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("ctrl-enter", HoldDraft, Some("ChatComposer && PiBusy")),
+            gpui::KeyBinding::new("backspace", Backspace, Some("RenameInput")),
+            gpui::KeyBinding::new("delete", Delete, Some("RenameInput")),
+            gpui::KeyBinding::new("left", Left, Some("RenameInput")),
+            gpui::KeyBinding::new("right", Right, Some("RenameInput")),
+            gpui::KeyBinding::new("shift-left", SelectLeft, Some("RenameInput")),
+            gpui::KeyBinding::new("shift-right", SelectRight, Some("RenameInput")),
+            gpui::KeyBinding::new("cmd-a", SelectAll, Some("RenameInput")),
             // Esc requests the selected chat's stop from anywhere in the window;
             // the handler no-ops unless that chat has an active run.
             gpui::KeyBinding::new("escape", StopRun, None),
