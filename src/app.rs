@@ -87,6 +87,7 @@ gpui::actions!(
         SlashActivate,
         SlashDismiss,
         SlashOpen,
+        CancelSettingsPicker,
         StopRun,
         FocusNext,
         FocusPrevious,
@@ -576,6 +577,38 @@ impl Chat {
             self.thinking_revision += 1;
         }
         self.pi_selections = Some(choices);
+        if self.model_picker_expanded {
+            self.align_model_cursor();
+        }
+        if self.thinking_picker_expanded {
+            self.align_thinking_cursor();
+        }
+    }
+
+    fn align_model_cursor(&mut self) {
+        self.model_cursor = self
+            .pi_selections
+            .as_ref()
+            .and_then(|choices| {
+                choices
+                    .models
+                    .iter()
+                    .position(|model| Some(model) == self.selected_model())
+            })
+            .unwrap_or(0);
+        self.model_scroll
+            .set_offset(gpui::point(px(0.), -px(self.model_cursor as f32 * 28.)));
+    }
+
+    fn align_thinking_cursor(&mut self) {
+        self.thinking_cursor = self
+            .thinking_levels()
+            .unwrap_or_default()
+            .iter()
+            .position(|level| Some(level.as_str()) == self.selected_thinking())
+            .unwrap_or(0);
+        self.thinking_scroll
+            .set_offset(gpui::point(px(0.), -px(self.thinking_cursor as f32 * 28.)));
     }
 
     fn thinking_levels(&self) -> Option<&[String]> {
@@ -641,7 +674,9 @@ impl RootView {
                         && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
                     { chat.model_focus.focus(window, cx); }
                 }))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.model_picker_key(&event.keystroke.key, cx)))
+                .key_context("SettingsPicker")
+                .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.model_picker_key(&event.keystroke.key, window, cx)))
                 .when(models.is_empty(), |view| view.child(text!("No models offered by Pi. Retry Send or open a new chat after configuring Pi.")))
                 .children(models.into_iter().enumerate().map(|(index, model)| {
                     let label = model.label();
@@ -651,8 +686,8 @@ impl RootView {
                         .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
                         .child(text!(label))
                         .debug_selector(move || format!("model-option-{index}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_model(index, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_model(index, window, cx);
                             cx.stop_propagation();
                         }))
                 }))))
@@ -665,24 +700,17 @@ impl RootView {
                 .get_mut(path)
                 .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
         {
+            chat.slash.picker_draft = None;
+            chat.thinking_picker_expanded = false;
             chat.model_picker_expanded = !chat.model_picker_expanded;
-            if chat.model_picker_expanded
-                && let Some(choices) = chat.pi_selections.as_ref()
-            {
-                let selected = chat.next_model.as_ref().or(choices.model.as_ref());
-                chat.model_cursor = choices
-                    .models
-                    .iter()
-                    .position(|m| Some(m) == selected)
-                    .unwrap_or(0);
-                chat.model_scroll
-                    .set_offset(gpui::point(px(0.), -px(chat.model_cursor as f32 * 28.)));
+            if chat.model_picker_expanded {
+                chat.align_model_cursor();
             }
             cx.notify();
         }
     }
 
-    fn choose_model(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn choose_model(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((path, id)) = &self.selected_chat
             && let Some(chat) = self
                 .chats
@@ -703,11 +731,12 @@ impl RootView {
             chat.model_picker_expanded = false;
             chat.thinking_revision += 1;
             self.inspect_next_thinking(cx);
+            self.finish_settings_picker(true, window, cx);
             cx.notify();
         }
     }
 
-    fn model_picker_key(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn model_picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -722,7 +751,7 @@ impl RootView {
         match key {
             "enter" | "space" if count > 0 => {
                 let index = chat.model_cursor.min(count - 1);
-                self.choose_model(index, cx);
+                self.choose_model(index, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -775,7 +804,9 @@ impl RootView {
                         && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
                     { chat.thinking_focus.focus(window, cx); }
                 }))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| this.thinking_picker_key(&event.keystroke.key, cx)))
+                .key_context("SettingsPicker")
+                .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.thinking_picker_key(&event.keystroke.key, window, cx)))
                 .when(levels.is_empty(), |view| view.child(text!(if chat.thinking_pending {
                     "Reading thinking choices from Pi for the next-prompt model…"
                 } else {
@@ -788,8 +819,8 @@ impl RootView {
                         .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x365782)))
                         .child(text!(level))
                         .debug_selector(move || format!("thinking-option-{index}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.choose_thinking(index, cx);
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.choose_thinking(index, window, cx);
                             cx.stop_propagation();
                         }))
                 }))))
@@ -802,23 +833,18 @@ impl RootView {
                 .get_mut(path)
                 .and_then(|cs| cs.iter_mut().find(|c| c.id == *id))
         {
+            chat.slash.picker_draft = None;
+            chat.model_picker_expanded = false;
             chat.thinking_picker_expanded = !chat.thinking_picker_expanded;
             if chat.thinking_picker_expanded {
                 chat.thinking_focus.focus(window, cx);
-                chat.thinking_cursor = chat
-                    .thinking_levels()
-                    .unwrap_or_default()
-                    .iter()
-                    .position(|l| Some(l.as_str()) == chat.selected_thinking())
-                    .unwrap_or(0);
-                chat.thinking_scroll
-                    .set_offset(gpui::point(px(0.), -px(chat.thinking_cursor as f32 * 28.)));
+                chat.align_thinking_cursor();
             }
             cx.notify();
         }
     }
 
-    fn choose_thinking(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn choose_thinking(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if let Some((path, id)) = &self.selected_chat
             && let Some(chat) = self
                 .chats
@@ -832,11 +858,12 @@ impl RootView {
             chat.next_thinking = Some(level);
             chat.thinking_cursor = index;
             chat.thinking_picker_expanded = false;
+            self.finish_settings_picker(true, window, cx);
             cx.notify();
         }
     }
 
-    fn thinking_picker_key(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn thinking_picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -851,7 +878,7 @@ impl RootView {
         match key {
             "enter" | "space" if count > 0 => {
                 let index = chat.thinking_cursor.min(count - 1);
-                self.choose_thinking(index, cx);
+                self.choose_thinking(index, window, cx);
                 cx.stop_propagation();
                 return;
             }
@@ -943,8 +970,10 @@ impl RootView {
                                 chat.thinking_error = Some(error);
                             }
                         }
-                        chat.thinking_cursor = 0;
-                        chat.thinking_scroll.set_offset(gpui::point(px(0.), px(0.)));
+                        // A slash command may open the picker while the model's
+                        // supported choices are still arriving. Select the current
+                        // value, never a stale cursor from the previous model.
+                        chat.align_thinking_cursor();
                         cx.notify();
                         false
                     })
@@ -3096,6 +3125,7 @@ pub fn open_main_window_with_pi(
             // the scoped pane dismissal below takes precedence there.
             gpui::KeyBinding::new("escape", StopRun, None),
             gpui::KeyBinding::new("escape", CloseFilePane, Some("FilePane")),
+            gpui::KeyBinding::new("escape", CancelSettingsPicker, Some("SettingsPicker")),
             gpui::KeyBinding::new("escape", SlashDismiss, Some("ChatComposer && SlashOpen")),
         ]);
         cx.set_menus([gpui::Menu {

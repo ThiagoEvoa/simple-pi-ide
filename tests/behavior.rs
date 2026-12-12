@@ -8956,20 +8956,20 @@ async fn spi040_filter_unavailable_unsupported_and_dismissed_commands_never_send
     install_spi026_profile(&fixture, spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    for input in ["/model", "/new extra", "/unsupported", "/", "/new"] {
+    for input in ["/resume", "/new extra", "/unsupported", "/", "/new"] {
         vctx.simulate_keystrokes("cmd-a");
         vctx.simulate_input(input);
         settle_for_a11y(cx, &mut vctx);
-        if input == "/model" {
+        if input == "/resume" {
             let texts = read_a11y_texts(cx, *window);
-            assert!(texts.iter().any(|t| t.starts_with("/model ·")));
+            assert!(texts.iter().any(|t| t.starts_with("/resume ·")));
             assert!(!texts.iter().any(|t| t.starts_with("/thinking ·")));
             vctx.simulate_keystrokes("enter");
             settle_for_a11y(cx, &mut vctx);
             assert!(
                 read_a11y_texts(cx, *window)
                     .iter()
-                    .any(|t| t.contains("/model is not wired yet"))
+                    .any(|t| t.contains("/resume is not wired yet"))
             );
         }
         if input == "/new extra" || input == "/unsupported" {
@@ -9018,7 +9018,7 @@ async fn spi040_browsing_wraps_scrolls_and_dismissal_stays_with_its_chat(cx: &mu
         let label = if last {
             "/quit · Quit — not wired yet · selected"
         } else {
-            "/model · Model picker — not wired yet · selected"
+            "/model · Model picker · selected"
         };
         assert!(read_a11y_texts(cx, *window).iter().any(|t| t == label));
         let chooser = vctx.debug_bounds("slash-chooser").unwrap();
@@ -9070,4 +9070,184 @@ async fn spi040_browsing_wraps_scrolls_and_dismissal_stays_with_its_chat(cx: &mu
     );
     assert!(!fixture.root().join("inbox.json").exists());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+fn install_spi041_boundary(fixture: &DisposableFixture) {
+    use std::os::unix::fs::PermissionsExt;
+    install_spi028_boundary(fixture);
+    let pi = fixture.root().join("bin/pi");
+    let script = std::fs::read_to_string(&pi)
+        .unwrap()
+        .replace(
+            "['reasoner', 'plain']",
+            "['reasoner', 'reasoner-next', 'plain']",
+        )
+        .replace("selected['id'] == 'reasoner'", "selected['id'] != 'plain'");
+    std::fs::write(&pi, script).unwrap();
+    std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+// SPI-041 uses production keyboard/pointer dispatch and visible UI plus the
+// external Pi fixture's delivered prompt, never private command helpers.
+#[gpui::test]
+async fn spi041_slash_pickers_confirm_cancel_and_deliver_confirmed_settings(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi041_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/m");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("model-picker").is_some(),
+        "slash must open the existing graphical model picker"
+    );
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Built-in commands")
+    );
+    vctx.simulate_keystrokes("down enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next prompt model: spi028-local/reasoner-next")
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    vctx.simulate_input("/thinking");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("thinking-picker").is_some());
+    vctx.simulate_keystrokes("end enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next thinking: high")
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    for (command, picker) in [("/model", "model-picker"), ("/thinking", "thinking-picker")] {
+        vctx.simulate_input(command);
+        vctx.simulate_keystrokes("enter home");
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Next prompt model: spi028-local/reasoner-next")
+        );
+        assert!(texts.iter().any(|t| t == "Next thinking: high"));
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds(picker).is_none());
+        assert_composer_text_and_caret(cx, &mut vctx, &window, command, command.len());
+        // Reopening then immediately confirming must use the current setting,
+        // not the browsed-and-cancelled cursor (Home above).
+        vctx.simulate_keystrokes("ctrl-space enter enter");
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == "Next prompt model: spi028-local/reasoner-next"),
+            "{texts:?}"
+        );
+        assert!(
+            texts.iter().any(|t| t == "Next thinking: high"),
+            "{texts:?}"
+        );
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    }
+    assert!(
+        !fixture
+            .root()
+            .join("Keep this retry draft-request.json")
+            .exists()
+    );
+    vctx.simulate_input("Keep this retry draft");
+    spi030_click(cx, &mut vctx, "send-message");
+    settle_for_a11y(cx, &mut vctx);
+    let delivered: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("Keep this retry draft-request.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(delivered["model"], "reasoner-next");
+    assert_eq!(delivered["thinking"], "high");
+    assert_eq!(delivered["prompt"], "Keep this retry draft");
+    assert_eq!(delivered["previous"], serde_json::json!([]));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi041_pointer_uses_same_pickers_preserves_newer_draft_and_chat_ownership(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi041_boundary(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("/model");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "slash-option-0");
+    assert!(vctx.debug_bounds("model-picker").is_some());
+    // Pending picker/draft belong to this chat, not a second chat opened while
+    // it is visible. Returning retains its graphical selection flow.
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    assert!(vctx.debug_bounds("model-picker").is_none());
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next prompt model: spi028-local/reasoner")
+    );
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert!(vctx.debug_bounds("model-picker").is_some());
+    spi030_click(cx, &mut vctx, "model-option-1");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next prompt model: spi028-local/reasoner-next")
+    );
+    vctx.simulate_input("/thinking");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "slash-option-1");
+    assert!(vctx.debug_bounds("thinking-picker").is_some());
+    // If the user edits the composer while the picker is open, confirmation
+    // must not erase the newer draft as if it were the originating command.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("Keep this newer draft");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "thinking-option-2");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this newer draft", 21);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Next thinking: high")
+    );
+    spi030_click(cx, &mut vctx, "unsent-chat-1");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Next prompt model: spi028-local/reasoner")
+    );
+    assert!(texts.iter().any(|t| t == "Next thinking: off"));
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this newer draft", 21);
+    assert!(
+        !fixture
+            .root()
+            .join("Keep this newer draft-request.json")
+            .exists()
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
 }
