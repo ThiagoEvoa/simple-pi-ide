@@ -15,6 +15,40 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Clone a session (SPI-046)
+
+In an idle populated Pi session, enter `/clone`, then confirm **Clone session
+now** (or Enter). Escape/Close cancels before any operation. Pi clones the
+saved session at its **current history position**; the current chat adopts the
+clone's distinct identity and retained transcript under the same project.
+`/session` shows its separate ID and file. The source remains independently
+resumable and its history is untouched. The clone keeps the effective cwd
+(including an existing worktree); no new worktree or model prompt is created.
+
+The existing shared-folder warning guards both cloning and subsequent Send.
+Continue explicitly approves concurrency; Cancel leaves the source/clone and
+history unchanged. Pi's own cancellation is visible even after closing the
+dialog. An uncertain Pi result or failed identity/history/project binding closes
+the connection with recovery guidance, never retries or sends as the source.
+
+Acceptance (disposable native macOS UI, actual **Pi 1.9.x**, local model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+cargo test --locked --test behavior spi046
+python3 -B tests/native_spi046.py --actual-pi /path/to/pi-1.9 --evidence-dir /tmp/spi046-native
+# Optional native wrapper:
+SPI_ACTUAL_PI=/path/to/pi-1.9 cargo test --locked --test behavior spi046_actual -- --ignored --nocapture
+```
+
+Native assertions cover populated history, separate session file/ID and project
+association, same cwd/no worktree, independent continuation, Escape and actual
+Pi veto, and shared-folder Send/Clone warnings during a held source run.
+Scripted-Pi GPUI coverage additionally exercises uncertain responses/disconnects,
+failed history/identity reads, real association-directory obstruction, blocked
+Send after failure, and a source cwd different from its project. No Pi 1.10
+catalog compatibility, remote-provider or VoiceOver claim.
+
 ## Fork a session (SPI-045)
 
 In an idle open Pi session, enter `/fork`, select a user turn with Up/Down,
@@ -66,8 +100,8 @@ Enter/Space or clicking an option confirms. Only confirmation changes settings
 and consumes the originating slash draft. Esc cancels, preserving settings and
 the exact draft, and returns focus to the composer; Ctrl-Space reopens the slash
 chooser. A newer draft edited while the picker is open is never consumed.
-`/resume`, `/name`, `/session`, `/tree` and `/fork` open their dedicated
-graphical flows (SPI-042–045). `/clone`, `/compact`, `/copy` and `/quit` still
+`/resume`, `/name`, `/session`, `/tree`, `/fork` and `/clone` open their dedicated
+graphical flows (SPI-042–046). `/compact`, `/copy` and `/quit` still
 say **not wired yet**. There is no terminal emulator or arbitrary
 extension-command execution.
 

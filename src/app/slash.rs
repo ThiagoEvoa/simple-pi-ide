@@ -12,7 +12,7 @@ const COMMANDS: [(&str, &str); 12] = [
     ("/session", "Session information"),
     ("/tree", "History tree"),
     ("/fork", "Fork session"),
-    ("/clone", "Clone session — not wired yet"),
+    ("/clone", "Clone session"),
     ("/compact", "Compact session — not wired yet"),
     ("/copy", "Copy response — not wired yet"),
     ("/quit", "Quit — not wired yet"),
@@ -227,24 +227,33 @@ impl RootView {
             }
             return;
         }
-        if command == "/fork" {
+        if command == "/fork" || command == "/clone" {
             let session_ready = chat.session.is_some() && !chat.connection_lost;
-            if session_ready {
-                // Same draft consumption as /resume: the graphical fork
-                // selector owns the flow, and activating never sends the
-                // command text. Confirming uses Pi's supported fork operation;
+            let populated = command != "/clone" || !chat.messages.is_empty();
+            if session_ready && populated {
+                // Same draft consumption as /resume: the graphical copy
+                // dialog owns the flow, and activating never sends the
+                // command text. Confirming uses Pi's supported fork/clone operation;
                 // canceling never creates a session or changes the source.
                 chat.message.clear();
                 chat.slash = Chooser::default();
-                self.show_fork(cx);
+                if command == "/clone" {
+                    self.show_clone(cx);
+                } else {
+                    self.show_fork(cx);
+                }
             } else {
                 // The unavailable explanation follows the existing
                 // unwired-command pattern: the command draft and chooser stay
                 // visible with the notice, and a command draft can never be
                 // sent.
-                chat.slash.notice = Some(format!(
-                    "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
-                ));
+                chat.slash.notice = Some(if !session_ready {
+                    format!(
+                        "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
+                    )
+                } else {
+                    "Clone is unavailable: this session has no populated history to clone. Open or resume a populated saved session first. Nothing was sent.".to_owned()
+                });
                 cx.notify();
             }
             return;

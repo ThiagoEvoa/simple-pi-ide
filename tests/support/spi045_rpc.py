@@ -1,7 +1,7 @@
 #!/usr/bin/python3
-"""Disposable Pi RPC boundary for SPI-045; NOT actual Pi.
+"""Disposable Pi RPC boundary for SPI-045/046; NOT actual Pi.
 
-Models Pi 1.9/1.10's get_fork_messages/fork/get_state contract. A fork switches
+Models Pi 1.9/1.10's get_fork_messages/fork/clone/get_state contract. A fork switches
 this RPC process to a new persisted session before the selected user turn,
 without touching the source file or changing cwd. Marker files control
 external rejection, cancellation, and a held model response. Tests assert
@@ -74,16 +74,17 @@ for line in sys.stdin:
             emit(request, {'messages': [{'entryId': e['id'], 'text': e['message']['content']}
                                        for e in entries if e.get('type') == 'message'
                                        and e['message']['role'] == 'user']})
-    elif kind == 'fork':
+    elif kind in ['fork', 'clone']:
         if (root / 'fork-fail').exists():
             fail(request)
         elif (root / 'fork-cancel').exists():
             emit(request, {'cancelled': True})
         else:
-            selected = next(i for i, e in enumerate(entries) if e.get('id') == request['entryId'])
-            assert entries[selected]['message']['role'] == 'user'
+            selected = len(entries) if kind == 'clone' else next(i for i, e in enumerate(entries) if e.get('id') == request['entryId'])
+            if kind == 'fork':
+                assert entries[selected]['message']['role'] == 'user'
             assert str(Path.cwd()) == header['cwd']
-            text = entries[selected]['message']['content']
+            text = '' if kind == 'clone' else entries[selected]['message']['content']
             source = file
             header = {**header, 'id': str(uuid.uuid4()), 'parentSession': str(source), 'name': 'SPI045 fork'}
             entries = [header, *entries[1:selected]]
