@@ -129,7 +129,10 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
                 .rev()
                 .find(|(_, entry)| matches!(entry, TranscriptEntry::Tool(tool) if tool.id == id))
             {
-                tool.status = if message["isError"] == true {
+                if message["toolName"].as_str() != Some(tool.name.as_str()) {
+                    return Err(());
+                }
+                tool.status = if message["isError"].as_bool().ok_or(())? {
                     ToolStatus::Error
                 } else {
                     ToolStatus::Completed
@@ -168,6 +171,10 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
                                 id: block["id"].as_str().ok_or(())?.into(),
                                 name: block["name"].as_str().ok_or(())?.into(),
                                 args: serde_json::to_string(&block["arguments"]).map_err(|_| ())?,
+                                file_target: ToolAction::file_target(
+                                    block["name"].as_str().ok_or(())?,
+                                    &block["arguments"],
+                                ),
                                 status: ToolStatus::Incomplete,
                                 progress: Vec::new(),
                                 output: None,

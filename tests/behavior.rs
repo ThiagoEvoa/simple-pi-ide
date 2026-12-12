@@ -7877,3 +7877,320 @@ async fn spi035_explicit_links_survive_all_text_contexts(cx: &mut TestAppContext
         }
     }
 }
+
+// SPI-036: production Send -> validated tool lifecycle -> existing file pane.
+// This controlled RPC boundary is not a claim about actual Pi execution.
+#[gpui::test]
+async fn spi036_successful_reported_paths_open_live_contents_in_their_chat(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    std::fs::write(bin.join("pi"), include_str!("support/spi036_rpc.py")).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1400.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd = effective_path(cx, &window);
+    for name in [
+        "edited.txt",
+        "failed.txt",
+        "read.txt",
+        "custom.txt",
+        "prose.txt",
+        "incomplete.txt",
+    ] {
+        std::fs::write(cwd.join(name), "before").unwrap();
+    }
+    std::fs::write(
+        fixture.project_dir().join("edited.txt"),
+        "WRONG parent content",
+    )
+    .unwrap();
+    spi030_click(cx, &mut vctx, "send-message");
+    let texts = read_a11y_texts(cx, *window);
+    assert_eq!(
+        texts
+            .iter()
+            .filter(|t| t.starts_with("Open file:"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        4,
+        "{texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Open file: removed-before-render.txt")
+    );
+    let external = fixture.root().join("outside file.txt");
+    for name in [
+        "created [one].txt",
+        "edited.txt",
+        external.to_str().unwrap(),
+    ] {
+        assert!(
+            texts.iter().any(|t| t == &format!("Open file: {name}")),
+            "missing confirmed tool file link {name}: {texts:?}"
+        );
+    }
+    for name in [
+        "failed.txt",
+        "read.txt",
+        "custom.txt",
+        "prose.txt",
+        "incomplete.txt",
+    ] {
+        assert!(
+            !texts.iter().any(|t| t == &format!("Open file: {name}")),
+            "{texts:?}"
+        );
+    }
+    // Live reads on activation, not tool arguments/results cached as contents.
+    std::fs::write(cwd.join("created [one].txt"), "SPI036 live created update").unwrap();
+    for (name, path, expected) in [
+        (
+            "created [one].txt",
+            cwd.join("created [one].txt"),
+            "SPI036 live created update",
+        ),
+        ("edited.txt", cwd.join("edited.txt"), "SPI036 edited after"),
+        (
+            external.to_str().unwrap(),
+            external.clone(),
+            "SPI036 absolute",
+        ),
+    ] {
+        let selector = Box::leak(format!("file-link-{name}").into_boxed_str());
+        // Scroll the production transcript to keep a link inside its viewport.
+        let transcript = vctx.debug_bounds("chat-transcript").unwrap();
+        let target = vctx.debug_bounds(selector).unwrap();
+        vctx.simulate_event(gpui::ScrollEvent {
+            position: transcript.center(),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(
+                gpui::px(0.),
+                transcript.center().y - target.center().y,
+            )),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        });
+        settle_for_a11y(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, selector);
+        let opened = read_a11y_texts(cx, *window);
+        assert_eq!(
+            opened
+                .iter()
+                .filter(|t| *t == "Read-only file pane")
+                .count(),
+            1,
+            "{opened:?}"
+        );
+        assert!(opened.iter().any(|t| t == expected), "{opened:?}");
+        assert!(opened.iter().any(|t| t == &format!("Resolved path: {}", path.canonicalize().unwrap().display())), "{opened:?}");
+        assert!(!opened.iter().any(|t| t == "WRONG parent content"));
+        spi030_click(cx, &mut vctx, "close-file-pane");
+    }
+    spi030_click(cx, &mut vctx, "file-link-removed-before-render.txt");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("no longer exists"))
+    );
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    std::fs::remove_file(cwd.join("created [one].txt")).unwrap();
+    spi030_click(cx, &mut vctx, "file-link-created [one].txt");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("no longer exists"))
+    );
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.starts_with("Open file:") || t == "Read-only file pane")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi036_saved_successful_tool_targets_use_current_files_and_keyboard_links(
+    cx: &mut TestAppContext,
+) {
+    // Saved reports use the same production link/open action as live reports.
+    // Node path.resolve is lexical, unlike filesystem canonicalize through `..`.
+    for case in [
+        "plain",
+        "symlink-parent",
+        "missing-parent",
+        "absolute-parent",
+        "root-and-dots",
+    ] {
+        let fixture = DisposableFixture::create();
+        let file = fixture.project_dir().join("saved file.txt");
+        let candidate = match case {
+            "plain" => "saved file.txt".to_owned(),
+            "symlink-parent" => "link/../saved file.txt".to_owned(),
+            "missing-parent" => "missing/../saved file.txt".to_owned(),
+            "absolute-parent" => {
+                format!("{}/link/../saved file.txt", fixture.project_dir().display())
+            }
+            "root-and-dots" => format!(
+                "/../../{}/missing/.././saved file.txt//",
+                fixture.project_dir().strip_prefix("/").unwrap().display()
+            ),
+            _ => unreachable!(),
+        };
+        let outside = fixture.root().join("outside");
+        std::fs::create_dir_all(outside.join("deep")).unwrap();
+        std::fs::write(
+            outside.join("saved file.txt"),
+            "WRONG symlink-parent contents",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(outside.join("deep"), fixture.project_dir().join("link"))
+            .unwrap();
+        assert!(!fixture.project_dir().join("missing").exists());
+        let history = install_spi031_history(&fixture);
+        let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        for entry in &mut entries {
+            if entry["message"]["role"] == "assistant" {
+                for block in entry["message"]["content"].as_array_mut().unwrap() {
+                    if block["type"] == "toolCall" {
+                        block["name"] = "edit".into();
+                        block["arguments"] = serde_json::json!({"path":candidate, "edits":[{"oldText":"old", "newText":"new"}]});
+                    }
+                }
+            }
+            if entry["message"]["role"] == "toolResult" {
+                entry["message"]["toolName"] = "edit".into();
+                // Deliberately no path in output; exact target comes from the
+                // correlated tool execution, not a result-text guess.
+                entry["message"]["content"] =
+                    serde_json::json!([{"type":"text", "text":"Completed edit"}]);
+            }
+        }
+        std::fs::write(
+            &history,
+            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let original = std::fs::read(&history).unwrap();
+        std::fs::write(&file, "SPI036 live saved-file contents").unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t == &format!("Open file: {candidate}")),
+            "{texts:?}"
+        );
+        let selector = Box::leak(format!("file-link-{candidate}").into_boxed_str());
+        spi030_click(cx, &mut vctx, selector);
+        let opened = read_a11y_texts(cx, *window);
+        assert!(
+            opened
+                .iter()
+                .any(|t| t == "SPI036 live saved-file contents"),
+            "case {case}: {opened:?}"
+        );
+        let resolved = format!("Resolved path: {}", file.canonicalize().unwrap().display());
+        assert!(
+            opened.iter().any(|t| t == &resolved),
+            "case {case}: {opened:?}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(outside.join("saved file.txt")).unwrap(),
+            "WRONG symlink-parent contents"
+        );
+        spi030_click(cx, &mut vctx, "close-file-pane");
+        // Mouse focus stays on Close's prior position; focus the preceding tool
+        // toggle then use the production Tab/Enter path into its adjacent link.
+        spi030_click(cx, &mut vctx, "tool-toggle-2");
+        vctx.simulate_keystrokes("tab enter");
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "SPI036 live saved-file contents"),
+            "case {case}: {:?}",
+            read_a11y_texts(cx, *window)
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi036_saved_unverified_results_do_not_confirm_file_changes(cx: &mut TestAppContext) {
+    for invalid in ["missing-status", "wrong-tool"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        let entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+            .unwrap()
+            .lines()
+            .map(|line| {
+                let mut entry: serde_json::Value = serde_json::from_str(line).unwrap();
+                if entry["message"]["role"] == "assistant" {
+                    for block in entry["message"]["content"].as_array_mut().unwrap() {
+                        if block["type"] == "toolCall" {
+                            block["name"] = "write".into();
+                        }
+                    }
+                }
+                if entry["message"]["role"] == "toolResult" {
+                    entry["message"]["toolName"] = "write".into();
+                    if invalid == "missing-status" {
+                        entry["message"].as_object_mut().unwrap().remove("isError");
+                    } else {
+                        entry["message"]["toolName"] = "read".into();
+                    }
+                }
+                entry
+            })
+            .collect();
+        std::fs::write(
+            &history,
+            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let original = std::fs::read(&history).unwrap();
+        std::fs::write(
+            fixture.project_dir().join("marker.txt"),
+            "not a confirmed changed file",
+        )
+        .unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        spi030_click(cx, &mut vctx, "resume-pi-session");
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Could not open Pi session")),
+            "{invalid}: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t.starts_with("Open file:")),
+            "{invalid}: {texts:?}"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}

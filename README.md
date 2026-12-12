@@ -15,6 +15,57 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Open files reported by Pi tools (SPI-036)
+
+Successful built-in Pi **write** and **edit** actions show **Open file: …**
+beneath the tool status, even with tool details collapsed. The target comes
+from the execution's explicit `path` argument, confirmed by its successful
+final result, not a guess from result prose. `write` can create **or overwrite**;
+the IDE does not invent a created/modified classification.
+
+Click the link, or Tab to it and press Enter/Space. It uses the **same read-only
+file pane** described below, with the selected chat's effective working folder
+(including isolated worktrees) for relative targets. Absolute targets and exact
+filenames containing spaces/punctuation are supported. Tool targets use Pi's
+lexical `.`/`..` resolution before filesystem access: `link/../file.txt` names
+the working folder's `file.txt`, not a symlink target's parent, and
+`missing/../file.txt` does not require `missing` to exist. Ordinary text links
+keep their separate filesystem-path semantics. Each activation reads
+current contents; a removed/unreadable target opens the existing error/retry
+view. The pane, draft and links stay with their chat. Saved successful tool
+history exposes the same links on resume.
+
+Running, failed or incomplete tool calls, `read`, shell/custom tools, and opaque
+metadata do not establish changed files. There is no generic changed-file
+schema or arbitrary-prose inference. This slice supports literal relative and
+absolute target paths up to 4096 UTF-8 bytes, not Pi's `@`/`~`/file-URL or
+Unicode-space normalization syntax; unsupported targets remain inspectable in
+tool details without a potentially misresolved link. There is no Git diff,
+automatic refresh, second viewer, editor or write-back.
+
+Acceptance (disposable projects/profile; actual installed Pi executes real
+write/edit tools, controlled loopback model):
+
+```sh
+cargo build --locked --bin simple-pi-ide
+python3 -B tests/native_spi036.py --actual-pi /opt/homebrew/bin/pi --evidence-dir /tmp/spi036-native
+cargo test --locked --test behavior spi036
+# Path-resolution regressions, each running actual Pi write + edit:
+for case in symlink-parent missing-parent absolute-parent root-and-dots; do
+  python3 -B tests/native_spi036.py --actual-pi /opt/homebrew/bin/pi --path-case "$case" --evidence-dir "/tmp/spi036-native-$case"
+done
+```
+
+The native check sends via the production UI, asserts no link for a speculative
+model tool call, opens both confirmed paths **while the turn still runs**, and
+checks their actual live contents/resolved paths in an isolated chat versus a
+conflicting parent file. It checks read-only behavior, current bytes on reopen,
+chat/draft isolation, unchanged unrelated files/config and a surviving sentinel
+process. Saved Pi tool-result records substantiate actual tool execution.
+Scripted-Pi GPUI checks add saved-history/keyboard activation, absolute targets,
+removed files, and no links for failed/incomplete/unknown/pathless operations or
+prose/private metadata. No remote-provider, VoiceOver or file-watching claim.
+
 ## Open explicit chat paths (SPI-035)
 
 Existing file paths in sent user text and streamed/saved Pi text expose a
@@ -24,8 +75,8 @@ from the parent project or the IDE process cwd. Readable absolute paths outside
 the project are supported. Whitespace/punctuation delimit ordinary paths;
 backticks or quotes preserve spaces and punctuation (for example
 `"/tmp/outside file.txt"`). Extensionless names and Markdown destinations also
-work. URLs, shell/environment expansion, and inferred/tool-reported edits are
-not handled by this slice.
+work. URLs, shell/environment expansion, and inferred edits are not handled
+by this text-path slice. Confirmed Pi tool targets are handled separately above.
 
 Click a link, or Tab to it and press Enter/Space. A read-only side pane shows
 its resolved absolute path and current UTF-8 contents. It is not an editor and
@@ -39,7 +90,7 @@ it again to retry. Directories/special files, non-UTF-8/binary data, and files
 over 4 MiB show an explanatory error instead of being silently truncated.
 Metadata discovery and reads run off the UI thread; file contents are read only
 on activation, never sent to Pi or persisted in IDE state. This is a snapshot
-on open: automatic refresh, Git diff and Pi tool-result links are later cards.
+on open: automatic refresh and Git diff are later cards.
 
 Acceptance (disposable files/profile, production native UI, actual installed
 Pi with a controlled loopback text model rather than a remote provider):
