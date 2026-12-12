@@ -6901,3 +6901,152 @@ async fn spi031_restores_latest_physical_or_registered_virtual_model_selection(
         window.update(cx, |_, w, _| w.remove_window()).unwrap();
     }
 }
+
+// SPI-032: a session whose saved working folder was deleted outside the IDE
+// keeps its surviving history inspectable. The shown path stays the deleted
+// worktree (never the project root), Send stays disabled, and no prompt can
+// reach Pi: the scripted boundary logs every launch and the test asserts the
+// log never appears.
+#[gpui::test]
+async fn spi032_deleted_worktree_history_stays_inspectable_and_cannot_send(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_spi030_sdk(&fixture);
+    let executable = fixture.root().join("bin/pi");
+    std::fs::write(&executable, include_str!("support/spi032_rpc.py")).unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let project = fixture.project_dir().canonicalize().unwrap();
+    // An idle test worktree created outside the IDE. The saved session
+    // association (SPI-029/030 ownership record) references it as effective
+    // cwd, so discovery lists the session while the folder still exists.
+    let worktree = fixture.root().join("idle-worktree");
+    fixture_git(
+        &fixture,
+        &[
+            "worktree",
+            "add",
+            "--quiet",
+            "--detach",
+            worktree.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    // Discovery canonicalizes the saved cwd; keep the fixture's identity on
+    // the canonical path so the macOS /var → /private/var symlink is stable.
+    let worktree = worktree.canonicalize().unwrap();
+    let id = "00000000-0000-4000-8000-000000000032";
+    let history = spi030_cli_history(&fixture, &worktree, id, "SPI032 deleted worktree");
+    let entries = [
+        serde_json::json!({"type":"session", "id":id, "cwd":worktree, "name":"SPI032 deleted worktree"}),
+        serde_json::json!({"type":"message", "message":{"role":"user", "content":"SPI032 saved question"}}),
+        serde_json::json!({"type":"message", "message":{"role":"assistant", "provider":"fixture", "model":"reasoner", "content":[
+            {"type":"text", "text":"SPI032 saved answer"},
+            // Valid source histories can exceed the 4 MiB discovery response
+            // cap. Private thinking must neither block nor enter the transcript.
+            {"type":"thinking", "thinking":format!("SPI032 private thinking{}", "x".repeat(4 * 1024 * 1024))}
+        ]}}),
+        serde_json::json!({"type":"custom_message", "content":"SPI032 visible notice", "display":true}),
+        serde_json::json!({"type":"custom_message", "content":"SPI032 hidden state", "display":false}),
+    ];
+    std::fs::write(
+        &history,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let records = fixture.root().join("state/session-associations");
+    std::fs::create_dir_all(&records).unwrap();
+    std::fs::write(
+        records.join(format!("{id}.json")),
+        serde_json::to_vec(&serde_json::json!({
+            "version":1, "session_id":id, "session_file":history,
+            "project_path":project, "effective_cwd":worktree
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    // Open through the production window path and add the project without
+    // creating a New Chat: any Pi child would log, so the launch evidence
+    // below stays attributable to the missing-folder flow alone.
+    let task =
+        cx.update(|cx| app::open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let window = task.await.expect("production window opens");
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "resume-pi-session");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|t| t == "SPI032 deleted worktree"),
+        "{texts:?}"
+    );
+    // Delete the idle worktree outside the IDE before opening the history.
+    std::fs::remove_dir_all(&worktree).unwrap();
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| *t == format!("Working folder: {} (missing)", worktree.display())),
+        "{texts:?}"
+    );
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    // The surviving history is inspectable…
+    for expected in [
+        "SPI032 saved question",
+        "SPI032 saved answer",
+        "SPI032 visible notice",
+    ] {
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    for hidden in ["SPI032 hidden state", "SPI032 private thinking"] {
+        assert!(!texts.iter().any(|t| t.contains(hidden)), "{texts:?}");
+    }
+    // …shown under the deleted worktree's path, never the project root…
+    assert!(
+        texts
+            .iter()
+            .any(|t| *t == format!("Effective working path: {}", worktree.display())),
+        "{texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Missing working folder"),
+        "{texts:?}"
+    );
+    // …and a draft cannot reach Pi: Send is disabled with guidance, and
+    // clicking it changes nothing.
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("SPI032 draft that must not send");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("saved working folder is missing")),
+        "{texts:?}"
+    );
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !fixture.root().join("spi032-pi-launches").exists(),
+        "no Pi process may launch for a missing-folder history"
+    );
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        "SPI032 draft that must not send",
+        31,
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}

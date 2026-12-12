@@ -13,6 +13,10 @@ static ALLOCATION: AtomicU64 = AtomicU64::new(0);
 pub(crate) struct WorkingContext {
     pub path: PathBuf,
     pub isolated: bool,
+    /// SPI-032: the saved working folder no longer exists. History stays
+    /// inspectable from the surviving file, Send stays disabled, and the IDE
+    /// never recreates the folder or falls back to the project root.
+    pub missing: bool,
     pub shared_reason: Option<&'static str>,
 }
 
@@ -69,6 +73,7 @@ impl WorkingContext {
         Self {
             path,
             isolated: false,
+            missing: false,
             shared_reason: Some(reason),
         }
     }
@@ -209,6 +214,7 @@ impl WorkingContext {
         Ok(Self {
             path,
             isolated: true,
+            missing: false,
             shared_reason: None,
         })
     }

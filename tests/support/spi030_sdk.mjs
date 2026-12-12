@@ -13,6 +13,10 @@ export const SessionManager = {
         return {
             getBranch: () => branch,
             buildSessionContext: () => ({
+                // This boundary fixture supports linear messages only. The
+                // native SPI-032 test exercises real SDK branch/edit semantics.
+                messages: branch.flatMap(e => e.type === 'message' ? [e.message]
+                    : e.type === 'custom_message' ? [{role: 'custom', content: e.content, display: e.display}] : []),
                 thinkingLevel: branch.findLast(e => e.type === 'thinking_level_change')?.thinkingLevel ?? 'off',
                 model: (() => {
                     const answer = branch.findLast(e => e.type === 'message' && e.message?.role === 'assistant');

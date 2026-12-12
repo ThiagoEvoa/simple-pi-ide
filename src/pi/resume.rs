@@ -7,6 +7,21 @@ pub(crate) struct ResumedSession {
     pub saved: SavedSession,
 }
 
+/// SPI-032: a resumed history either keeps a live Pi session or stays
+/// inspectable as a read-only transcript when its saved working folder is
+/// gone. The history-only variant uses only the in-memory SDK, never a Pi
+/// conversation, and never writes. Both
+/// payloads are boxed so neither variant dwarfs the other.
+pub(crate) enum ResumeOutcome {
+    Session(Box<ResumedSession>),
+    HistoryOnly(Box<HistoryOnly>),
+}
+
+pub(crate) struct HistoryOnly {
+    pub saved: SavedSession,
+    pub history: Vec<(String, TranscriptEntry)>,
+}
+
 impl PiLaunch {
     pub(crate) fn resume(
         &self,
@@ -15,11 +30,18 @@ impl PiLaunch {
         selected: &SavedSession,
         checks: &PiChecks,
         cancelled: &AtomicBool,
-    ) -> Result<ResumedSession, ()> {
+    ) -> Result<ResumeOutcome, ()> {
         // Refresh association, file, cwd and saved settings after the explicit
         // handoff, rather than trusting a possibly stale discovery result.
         let mut saved = self
-            .catalog(project, state_dir, checks, cancelled, Some(&selected.path))?
+            .catalog(
+                project,
+                state_dir,
+                checks,
+                cancelled,
+                Some(&selected.path),
+                !selected.cwd.is_dir(),
+            )?
             .into_iter()
             .find(|row| {
                 row.id == selected.id && row.path == selected.path && row.cwd == selected.cwd
@@ -27,6 +49,20 @@ impl PiLaunch {
             .ok_or(())?;
         if cancelled.load(Ordering::Acquire) {
             return Err(());
+        }
+        // SPI-032: a saved working folder that no longer exists must not block
+        // inspection. Use the refreshed SDK-projected history instead of
+        // launching Pi there: never recreate the folder, never fall back to
+        // the project root, and never open a child that could receive a prompt.
+        if !saved.cwd.is_dir() {
+            let history = transcript_history(saved.history.take().ok_or(())?)?;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(());
+            }
+            return Ok(ResumeOutcome::HistoryOnly(Box::new(HistoryOnly {
+                saved,
+                history,
+            })));
         }
         if let Some(explicit) = &saved.explicit_model
             && Some(explicit) != saved.saved_model.as_ref()
@@ -67,12 +103,85 @@ impl PiLaunch {
             return Err(());
         }
         session.bind(state_dir, project).map_err(|_| ())?;
-        Ok(ResumedSession {
+        Ok(ResumeOutcome::Session(Box::new(ResumedSession {
             session,
             history: messages,
             saved,
-        })
+        })))
     }
+}
+
+/// Build the inspectable transcript from Pi message records. Shared by the
+/// live RPC resume and SPI-032's read-only SDK projection so both apply the same
+/// policy (no images or private thinking/opaque metadata in the transcript).
+fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEntry)>, ()> {
+    let mut history: Vec<(String, TranscriptEntry)> = Vec::new();
+    for message in messages {
+        let role = message["role"].as_str().ok_or(())?;
+        // Pi custom messages may participate in context without being visible.
+        if role == "custom" && message["display"] == false {
+            continue;
+        }
+        if role == "toolResult" {
+            let id = message["toolCallId"].as_str().ok_or(())?;
+            if let Some((_, TranscriptEntry::Tool(tool))) = history
+                .iter_mut()
+                .rev()
+                .find(|(_, entry)| matches!(entry, TranscriptEntry::Tool(tool) if tool.id == id))
+            {
+                tool.status = if message["isError"] == true {
+                    ToolStatus::Error
+                } else {
+                    ToolStatus::Completed
+                };
+                tool.output = Some(tool_content(&message).map_err(|_| ())?);
+            }
+            continue;
+        }
+        let label = match role {
+            "user" => "You".to_owned(),
+            "assistant" => match (message["provider"].as_str(), message["model"].as_str()) {
+                (Some(provider), Some(model)) => {
+                    format!("Pi · {provider}/{model} · saved history")
+                }
+                _ => "Pi · saved history".to_owned(),
+            },
+            _ => "Pi · saved context".to_owned(),
+        };
+        if let Some(text) = message["content"].as_str() {
+            if !text.is_empty() {
+                history.push((label.clone(), TranscriptEntry::Text(text.to_owned())));
+            }
+        } else if let Some(content) = message["content"].as_array() {
+            for block in content {
+                match block["type"].as_str() {
+                    Some("text") => {
+                        let text = block["text"].as_str().ok_or(())?;
+                        if !text.is_empty() {
+                            history.push((label.clone(), TranscriptEntry::Text(text.to_owned())));
+                        }
+                    }
+                    Some("toolCall") if role == "assistant" => {
+                        history.push((
+                            label.clone(),
+                            TranscriptEntry::Tool(ToolAction {
+                                id: block["id"].as_str().ok_or(())?.into(),
+                                name: block["name"].as_str().ok_or(())?.into(),
+                                args: serde_json::to_string(&block["arguments"]).map_err(|_| ())?,
+                                status: ToolStatus::Incomplete,
+                                progress: Vec::new(),
+                                output: None,
+                            }),
+                        ));
+                    }
+                    // Images and private thinking/opaque metadata are not
+                    // transcript text; same policy as live streaming.
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(history)
 }
 
 impl PiSession {
@@ -96,68 +205,6 @@ impl PiSession {
                 .cloned()
                 .ok_or(())?;
         };
-        let mut history: Vec<(String, TranscriptEntry)> = Vec::new();
-        for message in messages {
-            let role = message["role"].as_str().ok_or(())?;
-            if role == "toolResult" {
-                let id = message["toolCallId"].as_str().ok_or(())?;
-                if let Some((_, TranscriptEntry::Tool(tool))) = history.iter_mut().rev().find(
-                    |(_, entry)| matches!(entry, TranscriptEntry::Tool(tool) if tool.id == id),
-                ) {
-                    tool.status = if message["isError"] == true {
-                        ToolStatus::Error
-                    } else {
-                        ToolStatus::Completed
-                    };
-                    tool.output = Some(tool_content(&message).map_err(|_| ())?);
-                }
-                continue;
-            }
-            let label = match role {
-                "user" => "You".to_owned(),
-                "assistant" => match (message["provider"].as_str(), message["model"].as_str()) {
-                    (Some(provider), Some(model)) => {
-                        format!("Pi · {provider}/{model} · saved history")
-                    }
-                    _ => "Pi · saved history".to_owned(),
-                },
-                _ => "Pi · saved context".to_owned(),
-            };
-            if let Some(text) = message["content"].as_str() {
-                if !text.is_empty() {
-                    history.push((label.clone(), TranscriptEntry::Text(text.to_owned())));
-                }
-            } else if let Some(content) = message["content"].as_array() {
-                for block in content {
-                    match block["type"].as_str() {
-                        Some("text") => {
-                            let text = block["text"].as_str().ok_or(())?;
-                            if !text.is_empty() {
-                                history
-                                    .push((label.clone(), TranscriptEntry::Text(text.to_owned())));
-                            }
-                        }
-                        Some("toolCall") if role == "assistant" => {
-                            history.push((
-                                label.clone(),
-                                TranscriptEntry::Tool(ToolAction {
-                                    id: block["id"].as_str().ok_or(())?.into(),
-                                    name: block["name"].as_str().ok_or(())?.into(),
-                                    args: serde_json::to_string(&block["arguments"])
-                                        .map_err(|_| ())?,
-                                    status: ToolStatus::Incomplete,
-                                    progress: Vec::new(),
-                                    output: None,
-                                }),
-                            ));
-                        }
-                        // Images and private thinking/opaque metadata are not
-                        // transcript text; same policy as live streaming.
-                        _ => {}
-                    }
-                }
-            }
-        }
-        Ok(history)
+        transcript_history(messages)
     }
 }

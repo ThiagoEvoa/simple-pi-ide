@@ -21,6 +21,7 @@ use crate::session_association::SessionIdentity;
 mod catalog;
 mod resume;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
+pub(crate) use resume::ResumeOutcome;
 
 /// How the Pi child inherits its environment. Normal app launches inherit all
 /// configuration unchanged. Isolated launches let integration tests supply a

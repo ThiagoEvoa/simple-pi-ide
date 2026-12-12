@@ -473,6 +473,15 @@ impl Chat {
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
+        if self
+            .working_context
+            .as_ref()
+            .is_some_and(|context| context.as_ref().is_ok_and(|context| context.missing))
+        {
+            return Some(
+                "Send unavailable: this chat's saved working folder is missing. Its history stays read-only and inspectable; the IDE never recreates the folder or sends from another folder.",
+            );
+        }
         if self.checking_pi {
             Some(
                 "Send unavailable while Pi is being checked. Keep editing; your draft stays in this chat. Nothing else is sent, steered, or queued.",
@@ -1964,7 +1973,11 @@ impl RootView {
                 None => ("Preparing working context…", "Not ready".to_owned(), false),
                 Some(Err(error)) => (error.as_str(), "Not ready".to_owned(), false),
                 Some(Ok(context)) => (
-                    if context.isolated {
+                    if context.missing {
+                        // SPI-032: the saved path is shown exactly as saved,
+                        // even though the folder no longer exists.
+                        "Missing working folder"
+                    } else if context.isolated {
                         "Isolated"
                     } else {
                         "Shared · isolation unavailable"
@@ -1973,6 +1986,10 @@ impl RootView {
                     true,
                 ),
             };
+            let context_missing = chat
+                .working_context
+                .as_ref()
+                .is_some_and(|context| context.as_ref().is_ok_and(|context| context.missing));
             let shared_reason = chat
                 .working_context
                 .as_ref()
@@ -2021,7 +2038,9 @@ impl RootView {
                 && warning.is_none()
                 && !chat.connection_lost
                 && project.is_available()
-                && context_ready;
+                && context_ready
+                // SPI-032: a missing saved working folder disables sending.
+                && !context_missing;
             let is_empty = message.is_empty();
             let selection = self.composer_selection.clone();
             let cursor = self.composer_cursor();
