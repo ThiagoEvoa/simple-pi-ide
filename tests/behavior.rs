@@ -1850,6 +1850,82 @@ async fn multiple_unsent_chats_restore_exact_drafts_through_sidebar_selection(
     assert_chat_rows_accessible(cx, *window, 3, 2);
 }
 
+/// The per-row plus control opens a fresh chat (session) in its own row's
+/// project even when a different project is selected, and unavailable
+/// projects do not show the control.
+#[gpui::test]
+async fn row_plus_opens_a_fresh_chat_in_its_own_project(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let a = fixture.root().join("project-a");
+    let b = fixture.root().join("project-b");
+    let c = fixture.root().join("project-c");
+    std::fs::create_dir_all(&a).unwrap();
+    std::fs::create_dir_all(&b).unwrap();
+    std::fs::create_dir_all(&c).unwrap();
+    // Seed the canonical paths the production folder picker persists.
+    let a = std::fs::canonicalize(a).unwrap();
+    let b = std::fs::canonicalize(b).unwrap();
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("projects.json"),
+        serde_json::json!([
+            {"path": a, "name": "project-a"},
+            {"path": b, "name": "project-b"},
+            {"path": c, "name": "project-c"},
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+
+    // Select the second project so the first row's plus must target its
+    // own project rather than the currently selected one.
+    click_sidebar_item(cx, &mut vctx, "project-entry-1");
+    settle_for_a11y(cx, &mut vctx);
+
+    // Available rows expose the plus action with a project-specific
+    // accessible name beside their bin icon.
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts.iter().any(|text| text == "New Chat in project-a"),
+        "available project rows must expose the plus action: {texts:?}"
+    );
+
+    // Click the first row's plus: a fresh chat opens in project-a and is
+    // selected even though project-b was the selected project.
+    let plus = vctx
+        .debug_bounds("new-chat-project-0")
+        .expect("plus control should be rendered");
+    vctx.simulate_click(plus.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("unsent-chat-0").is_some(),
+        "the plus must open a fresh chat row"
+    );
+    assert_eq!(
+        read_project_state(cx, &window).1.as_deref(),
+        Some("project-a"),
+        "the plus must select its own row's project"
+    );
+    assert!(
+        vctx.debug_bounds("chat-composer").is_some(),
+        "the fresh chat must display with its composer"
+    );
+
+    // An unavailable project never shows the plus action.
+    std::fs::remove_dir_all(&c).unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        !texts.iter().any(|text| text == "New Chat in project-c"),
+        "unavailable projects must not expose the plus action"
+    );
+}
+
 /// Scroll only the real sidebar list until the actual target fits inside
 /// its viewport. Never click an offscreen debug bound over a fixed action.
 fn click_sidebar_item(

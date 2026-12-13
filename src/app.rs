@@ -3089,7 +3089,9 @@ impl RootView {
     /// identified by its folder name alone; a missing directory additionally
     /// shows its saved path and an unavailable state. The row ends with a bin
     /// icon carrying the established accessible "Remove Project" name, which
-    /// updates only the saved project list.
+    /// updates only the saved project list. Available projects additionally
+    /// show a plus icon beside the bin that opens a fresh chat (session) in
+    /// that project.
     fn project_entries(&self, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
         self.projects
             .iter()
@@ -3139,6 +3141,38 @@ impl RootView {
                                                     .with_id(ElementId::Integer(ix as u64)),
                                             ),
                                     )
+                                    // The plus icon opens a fresh chat
+                                    // (session) in this project. It is only
+                                    // drawn for available projects, matching
+                                    // the action's availability.
+                                    .when(available, |row| {
+                                        let name = project.name.clone();
+                                        row.child(
+                                            div()
+                                                .flex_none()
+                                                // Same line-box nudge as the
+                                                // bin icon below.
+                                                .mt(px(2.))
+                                                .cursor_pointer()
+                                                .child(
+                                                    gpui::svg()
+                                                        .data(PLUS_ICON_SVG)
+                                                        .size(px(16.))
+                                                        .text_color(rgb(TEXT_SECONDARY)),
+                                                )
+                                                .id(format!("new-chat-project-{ix}"))
+                                                .role(gpui::Role::Button)
+                                                .aria_label(format!("New Chat in {name}"))
+                                                .debug_selector(
+                                                    move || format!("new-chat-project-{ix}"),
+                                                )
+                                                .on_click(cx.listener(move |this, _, _window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.select_project(ix, cx);
+                                                    this.new_chat(cx);
+                                                })),
+                                        )
+                                    })
                                     // The bin icon keeps the established
                                     // accessible "Remove Project" name; its
                                     // click must not also select the project
