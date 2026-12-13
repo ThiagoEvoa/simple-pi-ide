@@ -139,7 +139,7 @@ def main():
                 observe('owned production window', lambda t: all(n in t for n in NAMES.values()))
                 for owner in ['A', 'B']:
                     action('click', NAMES[owner])
-                    action('click', 'New Chat')
+                    action('click', f'New Chat in {NAMES[owner]}')
                     observe(f'{owner} context ready', lambda t: 'Shared · isolation unavailable' in t)
                     type_text(f'SPI024 run {owner}')
                     if owner == 'A':

@@ -122,7 +122,7 @@ def main():
                 observe('production window', lambda t: 'SPI028 project A' in t)
                 for owner in ['A', 'B']:
                     action('click', f'SPI028 project {owner}')
-                    action('click', 'New Chat')
+                    action('click', f'New Chat in SPI028 project {owner}')
                     observe(f'{owner} Pi defaults', lambda t: 'Next prompt model: spi028-local/reasoner' in t
                             and 'Next thinking: off' in t)
                     send(owner + '1')

@@ -213,8 +213,8 @@ def main():
         observe('native window', lambda t: PROJECT in t)
         blocked('project row', PROJECT)
         action('click', PROJECT)
-        blocked('New Chat', 'New Chat')
-        action('click', 'New Chat')
+        blocked('New Chat', f'New Chat in {PROJECT}')
+        action('click', f'New Chat in {PROJECT}')
         observe('chat ready with Pi defaults', lambda t: 'Next prompt model: spi050-local/plain' in t)
         composer = kbd('describe', 'Message composer')
         record('Message composer', 'AXTextArea with identifier chat.composer, tab stop',

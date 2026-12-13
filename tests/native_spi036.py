@@ -122,7 +122,7 @@ def main():
 
         observe('native window', lambda t: 'SPI036 project' in t)
         action('click', 'SPI036 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI036 project')
         tree = observe('isolated effective cwd ready', lambda t: 'Isolated' in t and 'Next prompt model: spi036-local/tools' in t)
         cwd = Path(next(line.removeprefix('Effective working path: ') for line in tree.splitlines()
                         if line.startswith('Effective working path: ')))
@@ -192,7 +192,7 @@ def main():
         click_visible('Open file: ' + paths['edited.txt'])
         observe('pane preserves selected-chat draft', lambda t:
                 'SPI036 retained draft' in t and 'SPI036 PI EDITED contents' in t)
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI036 project')
         tree = observe('new chat has no inherited links or pane', lambda t: 'New chat · not sent' in t)
         assert 'Open file:' not in tree and 'Read-only file pane' not in tree
         action('click', 'Chat 1 in SPI036 project')

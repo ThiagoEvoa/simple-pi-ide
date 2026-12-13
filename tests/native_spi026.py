@@ -117,7 +117,7 @@ for line in sys.stdin:
             try:
                 observe('production window', lambda t: 'SPI026 defaults fixture' in t)
                 action('click', 'SPI026 defaults fixture')
-                action('click', 'New Chat')
+                action('click', 'New Chat in SPI026 defaults fixture')
                 initial = observe('actual defaults before any Send', lambda t:
                     'Next prompt model: spi026-local/distinct-reasoner' in t and 'Next thinking: high' in t)
                 assert 'Recommended' not in initial
@@ -130,7 +130,7 @@ for line in sys.stdin:
                 # Remove the configured model from this disposable profile.
                 models['providers']['spi026-local']['models'] = []
                 model_file.write_text(json.dumps(models))
-                action('click', 'New Chat')
+                action('click', 'New Chat in SPI026 defaults fixture')
                 missing = observe('removed selection explicitly unavailable', lambda t:
                     'Next prompt model unavailable' in t and 'No replacement was selected by the IDE' in t)
                 assert 'Recommended' not in missing

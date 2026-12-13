@@ -112,7 +112,7 @@ impl RootView {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
         };
-        if !self.selected_project().is_some_and(Project::is_available) {
+        if !self.selected_context().is_some_and(Project::is_available) {
             return;
         }
         let Some(chat) = self

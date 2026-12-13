@@ -109,7 +109,7 @@ def main():
                 observe('owned production window', lambda t: all(n in t for n in NAMES.values()))
                 # Chat A runs and stays active behind the held chunk gate.
                 action('click', NAMES['A'])
-                action('click', 'New Chat')
+                action('click', f"New Chat in {NAMES['A']}")
                 observe('A context ready', lambda t: 'Shared · isolation unavailable' in t)
                 observe('A defaults preview complete', lambda t: 'Next prompt model: spi024-fixture/stop-confirmation' in t)
                 action('click', 'Message composer')
@@ -118,7 +118,7 @@ def main():
                 observe('A active', lambda t: 'SPI024 sentinel A' in t and 'Running…' in t)
                 # Chat B stays idle.
                 action('click', NAMES['B'])
-                action('click', 'New Chat')
+                action('click', f"New Chat in {NAMES['B']}")
                 observe('B context ready', lambda t: 'Shared · isolation unavailable' in t)
                 assert not (root / 'inbox-B.json').exists(), 'B received no prompt'
                 # /quit from idle chat B opens the same quit guard as the menu.

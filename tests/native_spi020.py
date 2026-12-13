@@ -102,7 +102,7 @@ def main():
 
                 wait_for(lambda: 'SPI020 stream fixture' in action('tree'), 'owned native window')
                 action('click', 'SPI020 stream fixture')
-                action('click', 'New Chat')
+                action('click', 'New Chat in SPI020 stream fixture')
                 for turn, prompt, pieces in [(1, 'Stream three pieces', ['First ', 'second ', 'third.']),
                                              (2, 'Fail after two pieces', ['Error ', 'partial.'])]:
                     send(prompt)
@@ -113,7 +113,7 @@ def main():
                         if turn == 1 and index == 2:
                             # Updates must follow their owning chat, not whatever
                             # transcript/draft happens to be selected when they arrive.
-                            action('click', 'New Chat')
+                            action('click', 'New Chat in SPI020 stream fixture')
                             action('click', 'Message composer')
                             subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "Other chat draft"'],
                                            check=True, capture_output=True)

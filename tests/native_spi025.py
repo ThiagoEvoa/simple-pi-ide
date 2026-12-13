@@ -123,7 +123,7 @@ def main():
                 else:
                     for owner in ['A', 'B']:
                         action('click', NAMES[owner])
-                        action('click', 'New Chat')
+                        action('click', f'New Chat in {NAMES[owner]}')
                         observe(f'{owner} context ready', lambda t: 'Shared · isolation unavailable' in t)
                         if not args.readiness:
                             observe(f'{owner} defaults preview complete', lambda t: 'Next prompt model: spi024-fixture/stop-confirmation' in t)

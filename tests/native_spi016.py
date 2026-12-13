@@ -113,9 +113,9 @@ def main():
 
                 wait_for(lambda: name in tree(), 'native window')
                 action('click', name)
-                action('click', 'New Chat')
+                action('click', f'New Chat in {name}')
                 a = context()
-                action('click', 'New Chat')
+                action('click', f'New Chat in {name}')
                 b = context()
                 assert a != b
                 first_b = send('inspect B', 0)

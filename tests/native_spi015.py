@@ -113,7 +113,7 @@ for line in sys.stdin:
                     subprocess.run(['osascript', '-e', f'tell application "System Events" to keystroke {json.dumps(text)}'],
                                    check=True, capture_output=True)
                 wait_for(lambda: 'SPI015 non-Git fixture' in action('tree'), 'owned native window')
-                for label in ['SPI015 non-Git fixture', 'New Chat', 'Message composer']:
+                for label in ['SPI015 non-Git fixture', 'New Chat in SPI015 non-Git fixture', 'Message composer']:
                     action('click', label)
                 prompt = f'Read {fixture_name} using the read tool. Report contents; do not modify files.'
                 type_text(prompt)

@@ -129,7 +129,7 @@ def main():
 
         observe('native window', lambda t: 'SPI035 project' in t)
         action('click', 'SPI035 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI035 project')
         tree = observe('isolated effective cwd ready', lambda t: 'Isolated' in t and 'Next prompt model: spi035-local/plain' in t)
         cwd = Path(next(line.removeprefix('Effective working path: ') for line in tree.splitlines()
                         if line.startswith('Effective working path: ')))

@@ -162,7 +162,7 @@ def main():
         start()
         observe('production window', lambda t: project.name in t)
         action('click', project.name)
-        action('click', 'New Chat')
+        action('click', f'New Chat in {project.name}')
         tree = observe('prepared working context and Pi defaults', lambda t:
                        'Next prompt model: spi029-local/fixture-reader' in t and
                        ('Shared · isolation unavailable' if args.shared else '\nIsolated\n') in t)

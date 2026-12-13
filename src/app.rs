@@ -18,9 +18,9 @@
 //! duplicate.
 //!
 //! SPI-010 persists the project list in app-local state and restores it on
-//! launch. SPI-011 removes a project's sidebar entry and persisted metadata
-//! without changing the project's directory or any external worktree/session
-//! state:
+//! launch. The original SPI-011 metadata-only hook preserves external state;
+//! the sidebar's confirmed project-deletion flow now also discards its drafts
+//! and moves its saved Pi histories to Trash, retaining working directories:
 //!
 //! - The app-local state directory follows the macOS convention
 //!   `~/Library/Application Support/simple-pi-ide/` (the app has no bundle
@@ -289,40 +289,29 @@ fn load_projects(state_dir: &Path) -> Vec<Project> {
 /// file, or merge additions is behavior this card does not specify, so the
 /// decision is deferred to a later card rather than guessed here.
 fn save_projects(state_dir: &Path, projects: &[Project]) {
-    let items: Vec<serde_json::Value> = projects
+    if let Err(error) = try_save_projects(state_dir, projects) {
+        eprintln!("simple-pi-ide: could not save the project list: {error}");
+    }
+}
+
+fn try_save_projects(state_dir: &Path, projects: &[Project]) -> std::io::Result<()> {
+    let items: Vec<_> = projects
         .iter()
         .map(|project| {
             serde_json::json!({
-                "path": project.path.display().to_string(),
-                "name": project.name.to_string(),
+                "path": project.path.display().to_string(), "name": project.name.to_string(),
             })
         })
         .collect();
-    let text = match serde_json::to_string_pretty(&serde_json::Value::Array(items)) {
-        Ok(text) => text,
-        Err(error) => {
-            eprintln!("simple-pi-ide: could not serialize the project list: {error}");
-            return;
-        }
-    };
+    let text = serde_json::to_string_pretty(&items).map_err(std::io::Error::other)?;
+    std::fs::create_dir_all(state_dir)?;
     let path = state_file_path(state_dir);
-    if let Err(error) = std::fs::create_dir_all(state_dir) {
-        eprintln!("simple-pi-ide: could not create the state directory: {error}");
-        return;
-    }
-    // Write to a temporary file in the same directory (so the rename stays
-    // on one filesystem), then rename it over the state file: `rename`
-    // replaces the target atomically. The name is unique per process and
-    // saves within one process are sequential, so no other writer can
-    // collide with it; a leftover temporary file from an earlier interrupted
-    // run is simply overwritten.
     let temporary = state_dir.join(format!("{}.tmp-{}", STATE_FILE_NAME, std::process::id()));
-    let result =
-        std::fs::write(&temporary, &text).and_then(|()| std::fs::rename(&temporary, &path));
-    if let Err(error) = result {
+    let result = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &path));
+    if result.is_err() {
         let _ = std::fs::remove_file(&temporary);
-        eprintln!("simple-pi-ide: could not write {path:?}: {error}");
     }
+    result
 }
 
 /// A project added through the system folder picker (SPI-009).
@@ -357,6 +346,21 @@ impl Project {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SidebarGroup {
+    Chat,
+    Project(usize),
+}
+
+impl std::fmt::Display for SidebarGroup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Chat => f.write_str("chat"),
+            Self::Project(index) => write!(f, "{index}"),
+        }
+    }
+}
+
 /// Root view of the single IDE window: the project sidebar on the left and
 /// an empty chat workspace on the right.
 ///
@@ -366,9 +370,11 @@ impl Project {
 /// never reopens a selected chat.
 pub struct RootView {
     projects: Vec<Project>,
+    // A permanent sidebar group, not an entry in the user's project list.
+    chat_group: Project,
     // Runtime-only, keyed by path so removing another project cannot shift it.
-    collapsed_projects: HashSet<PathBuf>,
-    selected: Option<usize>,
+    collapsed_groups: HashSet<PathBuf>,
+    selected: Option<SidebarGroup>,
     state_dir: PathBuf,
     chats: HashMap<PathBuf, Vec<Chat>>,
     saved_sidebar: HashMap<PathBuf, Result<Vec<crate::pi::SavedSession>, ()>>,
@@ -1367,6 +1373,15 @@ impl RootView {
         cx: &mut Context<Self>,
     ) -> Self {
         let projects = load_projects(&state_dir);
+        // Resolve only the app-state directory here. A missing Chat working
+        // folder must not be recreated by merely reopening saved drafts.
+        if let Err(error) = std::fs::create_dir_all(&state_dir) {
+            eprintln!("Could not prepare app state: {error}");
+        }
+        let chat_group = Project {
+            path: state_dir.canonicalize().unwrap_or_else(|_| state_dir.clone()).join("chat-workspace"),
+            name: "Chat".into(),
+        };
         let pi_checks = PiChecks::default();
         let window_id = window.window_handle().window_id();
         let closing_checks = pi_checks.clone();
@@ -1384,11 +1399,12 @@ impl RootView {
             quitting_checks.shutdown();
             let drafts = quitting_drafts.clone();
             let state = quitting_state.clone();
-            cx.background_spawn(async move { persistence::write_drafts(&state, &drafts) })
+            cx.background_spawn(async move { let _ = persistence::write_drafts(&state, &drafts); })
         });
         let mut view = Self {
             projects,
-            collapsed_projects: HashSet::new(),
+            chat_group,
+            collapsed_groups: HashSet::new(),
             pi_launch,
             pi_checks,
             _pi_lifecycle: [closed, quit],
@@ -1426,9 +1442,9 @@ impl RootView {
         view.restore_drafts(cx);
         view.watch_drafts(cx);
         for project in view
-            .projects
-            .iter()
-            .map(|p| p.path.clone())
+            .sidebar_groups()
+            .filter(|(_, p)| p.is_available())
+            .map(|(_, p)| p.path.clone())
             .collect::<Vec<_>>()
         {
             view.discover_sidebar_sessions(project, cx);
@@ -1441,17 +1457,60 @@ impl RootView {
         &self.projects
     }
 
-    /// The currently selected project, or `None` when nothing is selected.
+    /// The selected user project, or `None` for standalone Chat/no selection.
     pub fn selected_project(&self) -> Option<&Project> {
-        self.selected.and_then(|ix| self.projects.get(ix))
+        match self.selected {
+            Some(SidebarGroup::Project(ix)) => self.projects.get(ix),
+            _ => None,
+        }
+    }
+
+    fn sidebar_groups(&self) -> impl Iterator<Item = (SidebarGroup, &Project)> {
+        std::iter::once((SidebarGroup::Chat, &self.chat_group)).chain(
+            self.projects.iter().enumerate()
+                .map(|(ix, project)| (SidebarGroup::Project(ix), project)),
+        )
+    }
+
+    fn group_context(&self, group: SidebarGroup) -> Option<&Project> {
+        match group {
+            SidebarGroup::Chat => Some(&self.chat_group),
+            SidebarGroup::Project(ix) => self.projects.get(ix),
+        }
+    }
+
+    fn selected_context(&self) -> Option<&Project> {
+        self.selected.and_then(|group| self.group_context(group))
+    }
+
+    fn group_for_path(&self, path: &Path) -> Option<SidebarGroup> {
+        self.sidebar_groups()
+            .find(|(group, p)| p.path == path && (*group == SidebarGroup::Chat || p.is_available()))
+            .map(|(group, _)| group)
     }
 
     fn prepare_working_context(&mut self, path: PathBuf, id: u64, cx: &mut Context<Self>) {
         let owner = path.clone();
         let state_dir = self.state_dir.clone();
         let launch = self.pi_launch.clone();
-        let prepare =
-            cx.background_spawn(async move { WorkingContext::create(&owner, &state_dir, &launch) });
+        let standalone = owner == self.chat_group.path;
+        let prepare = cx.background_spawn(async move {
+            if standalone {
+                // Never inherit a project's repository or silently allocate a
+                // worktree for a project-independent chat.
+                std::fs::create_dir_all(&owner).map_err(|error| format!(
+                    "Could not prepare the standalone Chat folder: {error}. Check app-state storage and retry working context."
+                ))?;
+                Ok(WorkingContext {
+                    path: owner,
+                    isolated: false,
+                    missing: false,
+                    shared_reason: Some("Standalone chat in the app-managed Chat folder; no project is attached."),
+                })
+            } else {
+                WorkingContext::create(&owner, &state_dir, &launch)
+            }
+        });
         let owner = path.clone();
         cx.spawn(async move |this, cx| {
             let context = prepare.await;
@@ -1568,22 +1627,19 @@ impl RootView {
         cx.notify();
     }
 
-    /// Opens a fresh unsent chat in the selected available project.
-    ///
-    /// Chat/draft content is in-memory; worktree context metadata is persisted.
-    /// Selecting another
-    /// project clears the active chat view while keeping this draft attached
-    /// to its original project.
+    /// Opens a fresh unsent chat in the selected sidebar group.
+    /// Project chats keep their project context; standalone chats use the
+    /// app-managed Chat folder. Drafts and working paths survive restarts.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
         self.cancel_sidebar_resume();
-        let Some(project) = self.selected_project() else {
+        let Some(project) = self.selected_context() else {
             return;
         };
-        if !project.is_available() {
+        if self.selected != Some(SidebarGroup::Chat) && !project.is_available() {
             return;
         }
         let path = project.path.clone();
-        self.collapsed_projects.remove(&path);
+        self.collapsed_groups.remove(&path);
         let id = self.next_chat_id;
         self.next_chat_id += 1;
         self.chats
@@ -1630,8 +1686,15 @@ impl RootView {
     /// Removes the matching project from the sidebar and saved app state.
     /// This deliberately does not modify the project directory, git worktrees,
     /// Pi session history, or any association stored outside the project list.
-    /// The sidebar's per-entry Remove Project action calls this method.
+    /// Metadata-only compatibility hook. The sidebar action instead asks for
+    /// confirmation and deletes the project's sessions before removing its entry.
     pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.forget_project_entry(path, cx);
+        save_projects(&self.state_dir, &self.projects);
+    }
+
+    // In-memory metadata cleanup, after the cascade has durably saved both stores.
+    fn forget_project_entry(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.cancel_sidebar_resume();
         let Some(index) = self
             .projects
@@ -1641,7 +1704,7 @@ impl RootView {
             return;
         };
         self.projects.remove(index);
-        self.collapsed_projects.remove(path);
+        self.collapsed_groups.remove(path);
         // Removing B is not a switch away from A. Only the owning context's
         // removal ends the active editor; preserve A's selection/preedit too.
         if self
@@ -1653,13 +1716,10 @@ impl RootView {
             self.reset_composer_selection();
         }
         self.selected = match self.selected {
-            Some(selected) if selected == index => None,
-            Some(selected) if selected > index => Some(selected - 1),
+            Some(SidebarGroup::Project(selected)) if selected == index => None,
+            Some(SidebarGroup::Project(selected)) if selected > index => Some(SidebarGroup::Project(selected - 1)),
             selected => selected,
         };
-        // Persist even when the last project was removed so it cannot return
-        // after relaunch. Reuse SPI-010's atomic state-file replacement.
-        save_projects(&self.state_dir, &self.projects);
         cx.notify();
     }
 
@@ -1670,6 +1730,10 @@ impl RootView {
         // resolve to the same project; keep the given path when
         // canonicalization fails.
         let path = std::fs::canonicalize(&path).unwrap_or(path);
+        if path == self.chat_group.path {
+            self.select_group(SidebarGroup::Chat, cx);
+            return;
+        }
         if let Some(ix) = self
             .projects
             .iter()
@@ -1677,7 +1741,7 @@ impl RootView {
         {
             // Reuse the same navigation path as the project header so
             // re-picking A restores its selected chat, not its newest chat.
-            self.select_project(ix, cx);
+            self.select_group(SidebarGroup::Project(ix), cx);
             return;
         } else {
             let name = path
@@ -1689,7 +1753,7 @@ impl RootView {
                 path,
                 name: name.into(),
             });
-            self.selected = Some(self.projects.len() - 1);
+            self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
             self.selected_chat = None;
             // SPI-010: persist the updated list so the next launch restores
             // it. The write is a small local file; the in-memory list stays
@@ -1701,27 +1765,27 @@ impl RootView {
     }
 
     /// Toggle only sidebar visibility; chats and their ongoing runs stay alive.
-    fn toggle_project(&mut self, ix: usize, cx: &mut Context<Self>) {
-        let Some(project) = self.projects.get(ix) else {
+    fn toggle_group(&mut self, ix: SidebarGroup, cx: &mut Context<Self>) {
+        let Some(project) = self.group_context(ix) else {
             return;
         };
         let path = project.path.clone();
-        if !self.collapsed_projects.remove(&path) {
-            self.collapsed_projects.insert(path);
+        if !self.collapsed_groups.remove(&path) {
+            self.collapsed_groups.insert(path);
         }
-        self.select_project(ix, cx);
+        self.select_group(ix, cx);
     }
 
     /// Restore the project's last selected draft, without creating or running
     /// a chat. Like the sidebar header, unavailable entries are inspectable
     /// but cannot become an active context.
-    fn select_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+    fn select_group(&mut self, ix: SidebarGroup, cx: &mut Context<Self>) {
         self.cancel_sidebar_resume();
-        if let Some(project) = self.projects.get(ix)
-            && project.is_available()
+        if let Some(project) = self.group_context(ix)
+            && (ix == SidebarGroup::Chat || project.is_available())
         {
-            self.selected = Some(ix);
             let path = project.path.clone();
+            self.selected = Some(ix);
             self.selected_chat = self.last_selected_chat.get(&path).map(|id| (path, *id));
         } else {
             self.selected = None;
@@ -1736,10 +1800,7 @@ impl RootView {
     /// the already active row does not destroy its selection or preedit.
     fn select_chat(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
         self.cancel_sidebar_resume();
-        let Some(ix) = self
-            .projects
-            .iter()
-            .position(|project| project.path == path && project.is_available())
+        let Some(ix) = self.group_for_path(path)
         else {
             return false;
         };
@@ -2522,7 +2583,7 @@ impl RootView {
 
     fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.discover_file_links(cx);
-        let Some(project) = self.selected_project() else {
+        let Some(project) = self.selected_context() else {
             return div()
                 .flex_1()
                 .flex()
@@ -2540,7 +2601,7 @@ impl RootView {
                     div()
                         .text_sm()
                         .text_color(rgb(0x6b7078))
-                        .child(text!("Open a project to start a chat")),
+                        .child(text!("Choose Chat or a project to start a chat")),
                 );
         };
         let project_name = project.name.clone();
@@ -2563,6 +2624,8 @@ impl RootView {
                         // SPI-032: the saved path is shown exactly as saved,
                         // even though the folder no longer exists.
                         "Missing working folder"
+                    } else if self.selected == Some(SidebarGroup::Chat) {
+                        "Standalone chat"
                     } else if context.isolated {
                         "Isolated"
                     } else {
@@ -3099,27 +3162,28 @@ impl RootView {
                     div()
                         .text_sm()
                         .text_color(rgb(0x6b7078))
-                        .child(text!(format!("Open a chat in {project_name}"))),
+                        .child(text!(if self.selected == Some(SidebarGroup::Chat) {
+                            "Start a standalone chat".to_owned()
+                        } else { format!("Open a chat in {project_name}") })),
                 )
         }
     }
 
-    /// Sidebar entries for the added projects. Session rows have distinct
-    /// rounded backgrounds; each project name carries a unique [`ElementId`] so every
+    /// Sidebar entries for Chat and the added projects. Thin bottom borders
+    /// separate sessions; each project name carries a unique [`ElementId`] so every
     /// row keeps its own accessibility node. An available directory is
     /// identified by its folder name alone; a missing directory additionally
     /// shows its saved path and an unavailable state. The row ends with a bin
     /// icon carrying the established accessible "Remove Project" name, which
-    /// updates only the saved project list. Available projects additionally
+    /// opens the project-and-sessions deletion confirmation. Available projects additionally
     /// show a plus icon beside the bin that opens a fresh chat (session) in
     /// that project.
-    fn project_entries(&self, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
-        self.projects
-            .iter()
-            .enumerate()
+    fn sidebar_entries(&self, standalone: bool, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
+        self.sidebar_groups()
+            .filter(|(group, _)| (*group == SidebarGroup::Chat) == standalone)
             .map(|(ix, project)| {
                 let path = project.path.clone();
-                let expanded = !self.collapsed_projects.contains(&path);
+                let expanded = !self.collapsed_groups.contains(&path);
                 let entry = div()
                     .w_full()
                     .px_2()
@@ -3130,7 +3194,7 @@ impl RootView {
                     .flex_none()
                     .items_start()
                     .gap_1();
-                let available = project.is_available();
+                let available = ix == SidebarGroup::Chat || project.is_available();
                 let saved_path = project.path.display().to_string();
                 entry
                     .child(
@@ -3164,13 +3228,13 @@ impl RootView {
                                             .truncate()
                                             .child(
                                                 text!(project.name.clone())
-                                                    .with_id(ElementId::Integer(ix as u64)),
+                                                    .with_id(ElementId::Name(format!("project-name-{ix}").into())),
                                             ),
                                     )
                                     // The plus icon opens a fresh chat
                                     // (session) in this project. It is only
-                                    // drawn for available projects, matching
-                                    // the action's availability.
+                                    // drawn for available projects and the
+                                    // permanent standalone Chat group.
                                     .when(available, |row| {
                                         let name = project.name.clone();
                                         row.child(
@@ -3188,13 +3252,15 @@ impl RootView {
                                                 )
                                                 .id(format!("new-chat-project-{ix}"))
                                                 .role(gpui::Role::Button)
-                                                .aria_label(format!("New Chat in {name}"))
+                                                .aria_label(if ix == SidebarGroup::Chat {
+                                                    "New standalone chat".to_owned()
+                                                } else { format!("New Chat in {name}") })
                                                 .debug_selector(
                                                     move || format!("new-chat-project-{ix}"),
                                                 )
                                                 .on_click(cx.listener(move |this, _, _window, cx| {
                                                     cx.stop_propagation();
-                                                    this.select_project(ix, cx);
+                                                    this.select_group(ix, cx);
                                                     this.new_chat(cx);
                                                 })),
                                         )
@@ -3203,7 +3269,7 @@ impl RootView {
                                     // accessible "Remove Project" name; its
                                     // click must not also select the project
                                     // behind it.
-                                    .child(
+                                    .when(matches!(ix, SidebarGroup::Project(_)), |row| row.child(
                                         div()
                                             .flex_none()
                                             // The name's line box carries more
@@ -3215,20 +3281,31 @@ impl RootView {
                                             .mt(px(2.))
                                             .cursor_pointer()
                                             .child(
-                                                gpui::svg()
-                                                    .data(TRASH_ICON_SVG)
-                                                    .size(px(16.))
-                                                    .text_color(rgb(TEXT_SECONDARY)),
+                                                div().size(px(16.))
+                                                    .debug_selector(|| "remove-project-control".to_owned())
+                                                    .child(gpui::svg().data(TRASH_ICON_SVG).size(px(16.))
+                                                        .text_color(rgb(TEXT_SECONDARY))),
                                             )
                                             .id(format!("remove-project-{ix}"))
                                             .role(gpui::Role::Button)
                                             .aria_label("Remove Project")
-                                            .debug_selector(|| "remove-project-control".to_string())
+                                            .debug_selector(move || format!("remove-project-{ix}"))
                                             .on_click(cx.listener(move |this, _, _window, cx| {
                                                 cx.stop_propagation();
-                                                this.remove_project(&path, cx);
+                                                this.show_project_delete(&path, cx);
+                                            }))
+                                            .tab_index(0).tab_stop(true)
+                                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                    if let Some(project) = this.group_context(ix) {
+                                                        let path = project.path.clone();
+                                                        this.show_project_delete(&path, cx);
+                                                    }
+                                                    cx.stop_propagation();
+                                                }
                                             })),
-                                    ),
+                                    )),
                             )
                             // The folder name is the row's only project
                             // identifier; the entire saved path is shown
@@ -3257,13 +3334,13 @@ impl RootView {
                             .focus_visible(|style| style.bg(rgb(0x454851)))
                             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                    this.toggle_project(ix, cx);
+                                    this.toggle_group(ix, cx);
                                     cx.stop_propagation();
                                 }
                             }))
                             .debug_selector(move || format!("project-entry-{ix}"))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.toggle_project(ix, cx);
+                                this.toggle_group(ix, cx);
                             })),
                     )
                     .when(expanded, |entry| entry.child(
@@ -3276,7 +3353,9 @@ impl RootView {
                             .gap_1()
                             .id(format!("project-chats-{ix}"))
                             .role(gpui::accesskit::Role::TabList)
-                            .aria_label(format!("{} chats", project.name))
+                            .aria_label(if ix == SidebarGroup::Chat {
+                                "Standalone chats".to_owned()
+                            } else { format!("{} chats", project.name) })
                             .tab_group()
                             .children(
                                 self.chats
@@ -3306,14 +3385,12 @@ impl RootView {
                                             .px_2()
                                             .py(px(2.))
                                             .flex()
-                                            .rounded_md()
-                                            .border_1().border_color(gpui::rgba(0x00000000))
-                                            .bg(rgb(0x2f3138))
-                                            .hover(|style| style.bg(rgb(0x3a3d44)))
+                                            .border_b_1().border_color(rgb(0x2d2e33))
+                                            .hover(|style| style.border_color(rgb(0x383a41)))
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .cursor_pointer()
                                             .when(selected, |row| row
-                                                .bg(rgb(0x454851)))
+                                                .font_weight(gpui::FontWeight::SEMIBOLD))
                                             .child(div().flex_1().min_w_0().truncate().child(text!(label)))
                                             .when_some(activity, |row, activity| row.child(
                                                 div()
@@ -3350,10 +3427,10 @@ impl RootView {
                                 let owner = project.path.clone();
                                 let keyboard_owner = owner.clone();
                                 let keyboard_row = row.clone();
-                                div().flex_none().w_full().px_2().py(px(2.)).rounded_md()
-                                    .border_1().border_color(gpui::rgba(0x00000000))
-                                    .bg(rgb(0x2f3138)).text_color(rgb(TEXT_PRIMARY))
-                                    .hover(|style| style.bg(rgb(0x3a3d44)))
+                                div().flex_none().w_full().px_2().py(px(2.))
+                                    .border_b_1().border_color(rgb(0x2d2e33))
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .hover(|style| style.border_color(rgb(0x383a41)))
                                     .id(format!("saved-session-{ix}-{index}"))
                                     .debug_selector(move || format!("saved-session-{ix}-{index}"))
                                     .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
@@ -3443,89 +3520,77 @@ impl Render for RootView {
                     .bg(rgb(0x24252a))
                     .border_r_1()
                     .border_color(rgb(0x33343a))
-                    .child(
-                        // The sidebar header: the "Projects" label with the
-                        // Add Project action as a plus icon beside it, drawn
-                        // the same way as the bin icon on project rows.
-                        div()
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(text!("Projects")),
-                            )
-                            // The icon keeps the established accessible
-                            // "Add Project" name and the "add-project" id;
-                            // `.id(..)` makes the div stateful so the fluent
-                            // `on_click` is available.
-                            .child(
-                                div()
-                                    .flex_none()
-                                    // Same line-box asymmetry as the project
-                                    // rows: exact box centering reads as the
-                                    // icon floating high against the header
-                                    // text, so nudge it onto the visual center.
-                                    .mt(px(2.))
-                                    .cursor_pointer()
-                                    .child(
-                                        gpui::svg()
-                                            .data(PLUS_ICON_SVG)
-                                            .size(px(16.))
-                                            .text_color(rgb(TEXT_SECONDARY)),
-                                    )
-                                    .id("add-project")
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Add Project")
-                                    .debug_selector(|| "add-project-control".to_string())
-                                    .on_click(cx.listener(
-                                        |this, _, _window, cx| this.add_project(cx),
-                                    )),
-                            ),
-                    )
                     .when(self.drafts_unavailable(), |sidebar| sidebar.child(
                         div().id("draft-storage-warning").text_xs().text_color(rgb(TEXT_SECONDARY)).role(gpui::Role::Status)
                             .child(text!("Draft storage unreadable. Autosave disabled; check drafts.json and restart."))
                     ))
-                    .child(if self.projects.is_empty() {
-                        div()
-                            .text_sm()
-                            .text_color(rgb(0x6b7078))
-                            .child(text!("No projects yet"))
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .gap_1()
+                    .child(
+                        // Chat and Projects are sibling sections in one scroll
+                        // area; standalone sessions never belong to Projects.
+                        div().flex().flex_col().flex_1().min_h_0().w_full().gap_4()
                             .id("project-list")
                             .debug_selector(|| "project-list".to_string())
                             .overflow_y_scroll()
-                            .children(self.project_entries(cx))
-                            .into_any_element()
-                    })
-                    .when(self.selected_project().is_some(), |sidebar| {
-                        sidebar
                             .child(
-                                div()
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .child(text!("New Chat"))
-                                    .id("new-chat")
-                                    .debug_selector(|| "new-chat-action".to_string())
-                                    .on_click(
-                                        cx.listener(|this, _, _window, cx| this.new_chat(cx)),
-                                    ),
+                                div().id("chat-section").role(gpui::Role::Group)
+                                    .aria_label("Standalone Chat")
+                                    .flex().flex_col().flex_none().w_full().gap_1()
+                                    .children(self.sidebar_entries(true, cx))
                             )
-                    }),
+                            .child(
+                                div().id("projects-section").role(gpui::Role::Group)
+                                    .aria_label("Projects")
+                                    .flex().flex_col().flex_none().w_full().gap_1()
+                                    .child(
+                                        // The sidebar header: the "Projects" label with the
+                                        // Add Project action as a plus icon beside it, drawn
+                                        // the same way as the bin icon on project rows.
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap_2()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .child(text!("Projects")),
+                                            )
+                                            // The icon keeps the established accessible
+                                            // "Add Project" name and the "add-project" id;
+                                            // `.id(..)` makes the div stateful so the fluent
+                                            // `on_click` is available.
+                                            .child(
+                                                div()
+                                                    .flex_none()
+                                                    // Same line-box asymmetry as the project
+                                                    // rows: exact box centering reads as the
+                                                    // icon floating high against the header
+                                                    // text, so nudge it onto the visual center.
+                                                    .mt(px(2.))
+                                                    .cursor_pointer()
+                                                    .child(
+                                                        gpui::svg()
+                                                            .data(PLUS_ICON_SVG)
+                                                            .size(px(16.))
+                                                            .text_color(rgb(TEXT_SECONDARY)),
+                                                    )
+                                                    .id("add-project")
+                                                    .role(gpui::Role::Button)
+                                                    .aria_label("Add Project")
+                                                    .debug_selector(|| "add-project-control".to_string())
+                                                    .on_click(cx.listener(
+                                                        |this, _, _window, cx| this.add_project(cx),
+                                                    )),
+                                            ),
+                                    )
+                                    .children(self.sidebar_entries(false, cx))
+                                    .when(self.projects.is_empty(), |list| list.child(
+                                        div().text_sm().text_color(rgb(0x6b7078)).child(text!("No projects yet"))
+                                    ))
+                            )
+                    ),
             )
             .child(self.workspace(window, cx))
             .children(self.render_file_pane(cx))
@@ -3898,6 +3963,7 @@ pub fn open_main_window_with_pi(
             window.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |this, cx| {
                     if this.quit_dialog.is_some()
+                        || this.project_deletion_pending()
                         || this.chats.values().flatten().any(Chat::is_busy)
                     {
                         this.request_quit(cx);

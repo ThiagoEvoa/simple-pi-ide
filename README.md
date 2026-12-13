@@ -15,7 +15,50 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Standalone Chat
+
+The permanent **Chat** section appears above and separate from **Projects**.
+Its plus button creates sessions without adding or selecting a project. It collapses independently and
+uses the same compact session rows as projects; it cannot be removed. Create
+new sessions with the section plus buttons; there is no duplicate New Chat
+footer.
+
+Standalone chats run in the app-managed `chat-workspace` folder inside the app
+state directory, not in the last selected project. The folder is created only
+when starting a new chat or explicitly retrying setup. Drafts and sent Pi
+sessions restore under **Chat**, with nothing selected on launch. Missing saved
+working folders remain unavailable; reopening the app does not recreate them.
+
+```sh
+cargo test --locked --test behavior standalone_chat
+```
+
+## Delete a project and all its sessions
+
+The project's trash button opens **Delete project and all sessions?**. Cancel
+keeps everything. Confirm permanently discards that project's unsent drafts and
+moves all its saved Pi histories to macOS Trash, including unopened sessions and
+sessions in associated worktrees. The permanent Chat section and other projects
+are not deleted. Project files, working folders and worktree edits are retained.
+
+Deletion is blocked while affected IDE sessions are running/busy. The app
+refreshes the complete session list and validates ownership before deleting,
+then closes its idle writers before moving histories. Discovery or storage
+failures keep the dialog open; partially completed Trash operations are reported
+explicitly and retry only targets the remaining sessions. The project is removed
+from the sidebar only after its draft and project-list changes are saved.
+
+```sh
+cargo test --locked --test behavior project_delete
+cargo test --locked --lib project_delete
+```
+
 ## Chats survive relaunch and rebuilds
+
+The trash button also deletes unsent chats (including empty ones), after
+confirmation. This permanently removes only the local draft; working folders,
+project files and saved Pi histories are retained. The draft stays visible if
+its removal cannot be saved, so storage failures can be retried safely.
 
 Unsent chats now save their text and original working folder to app-local
 `drafts.json`, alongside `projects.json`. Changes are written atomically off the
@@ -704,9 +747,11 @@ Each app-local `session-associations/<Pi-session-UUID>.json` contains `version: 
 `session_id`, `session_file`, the original canonical `project_path`, and the
 chat's `effective_cwd` (including the nested directory in an isolated worktree,
 or the source directory for Shared chats). This metadata is separate from
-`projects.json` and `worktrees/*/context.json`. **Remove Project**, re-add, and
-relaunch leave it, Pi history, worktrees, and edits intact. Working folders are
-not added as projects. Resume lists associated sessions (SPI-030) and opens a
+`projects.json` and `worktrees/*/context.json`. Confirmed project deletion keeps
+these ownership records and all working folders/edits, but now moves the
+project's saved Pi histories to Trash and deletes its local drafts. Re-adding a
+project does not resurrect those deleted sessions. Working folders are not
+added as projects. Resume lists associated sessions (SPI-030) and opens a
 selected history after the SPI-031 handoff. Relaunch still selects nothing.
 Older memory-only conversations cannot be recovered or retroactively associated by guessing from a cwd.
 

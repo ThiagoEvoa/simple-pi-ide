@@ -133,7 +133,7 @@ def main():
 
         observe('native window', lambda t: 'SPI037 project' in t)
         action('click', 'SPI037 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI037 project')
         tree = observe('isolated effective cwd A ready', lambda t: 'Isolated' in t and 'Next prompt model: spi035-local/plain' in t)
         cwd_a = Path(next(line.removeprefix('Effective working path: ') for line in tree.splitlines()
                           if line.startswith('Effective working path: ')))
@@ -173,7 +173,7 @@ def main():
         observe('A snapshot ready', lambda t: '1 + first WORKTREE A' in t)
         action('click', 'Message composer')
         text('SPI037 retained A draft')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI037 project')
         tree = observe('isolated effective cwd B ready', lambda t: 'New chat · not sent' in t and 'Next prompt model: spi035-local/plain' in t)
         cwd_b = Path(next(line.removeprefix('Effective working path: ') for line in tree.splitlines()
                           if line.startswith('Effective working path: ')))

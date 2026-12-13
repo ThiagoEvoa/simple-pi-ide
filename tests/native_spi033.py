@@ -153,7 +153,7 @@ def main():
             start()
             observe('launch selects no chat', lambda t: 'No chat selected' in t)
             action('click', 'SPI033 project')
-            action('click', 'New Chat')
+            action('click', 'New Chat in SPI033 project')
             observe('new chat ready', lambda t: 'Next prompt model: spi031-local/plain' in t)
             action('click', 'Message composer')
             text('SPI031 IDEseed')

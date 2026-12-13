@@ -86,7 +86,7 @@ impl RootView {
 
     pub(super) fn show_resume(&mut self, cx: &mut Context<Self>) {
         self.cancel_sidebar_resume();
-        let Some(project) = self.selected_project() else {
+        let Some(project) = self.selected_context() else {
             return;
         };
         let chooser = ResumeChooser {

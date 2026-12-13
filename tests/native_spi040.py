@@ -126,7 +126,7 @@ def main():
 
         observe('native window', lambda t: 'SPI040 project' in t)
         action('click', 'SPI040 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI040 project')
         observe('Pi default preview ready', lambda t: 'Next prompt model: spi035-local/plain' in t)
         draft('/')
         tree = observe('slash shows exactly twelve built-ins', lambda t: 'Built-in commands' in t)

@@ -125,7 +125,7 @@ def main():
                 observe('production window', lambda t: 'SPI027 project A' in t)
                 if args.recover_selection:
                     action('click', 'SPI027 project A')
-                    action('click', 'New Chat')
+                    action('click', 'New Chat in SPI027 project A')
                     observe('A original offered', lambda t: 'Next prompt model: spi027-local/original' in t)
                     send('A1')
                     inbox('A1', 'original')
@@ -169,7 +169,7 @@ def main():
                 else:
                     for owner in ['A', 'B']:
                         action('click', f'SPI027 project {owner}')
-                        action('click', 'New Chat')
+                        action('click', f'New Chat in SPI027 project {owner}')
                         observe(f'{owner} Pi defaults', lambda t: 'Next prompt model: spi027-local/original' in t)
                         send(owner + '1')
                     action('click', 'Chat 1 in SPI027 project A')

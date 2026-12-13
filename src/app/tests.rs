@@ -78,7 +78,7 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         settle(cx, &mut vctx);
         click(&mut vctx, "project-entry-0");
         settle(cx, &mut vctx);
-        click(&mut vctx, "new-chat-action");
+        click(&mut vctx, "new-chat-project-0");
         settle(cx, &mut vctx);
         // This is the ONLY controlled production state: no draft, selection,
         // messages, pending prompt, or send helper is set/called by this test.
@@ -136,7 +136,7 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         settle(cx, &mut vctx);
         let after_keys = tree(cx, *window);
         assert!(contains_text(&after_keys, draft), "{after_keys}");
-        click(&mut vctx, "new-chat-action");
+        click(&mut vctx, "new-chat-project-0");
         settle(cx, &mut vctx);
         click(&mut vctx, "chat-composer");
         vctx.simulate_input("Independent B draft");
@@ -222,7 +222,7 @@ async fn transcript_follows_updates_but_keeps_scrolled_history_readable(cx: &mut
     window.update(cx, |root, _, cx| root.add_project(cx)).unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle(cx, &mut vctx);
-    click(&mut vctx, "new-chat-action");
+    click(&mut vctx, "new-chat-project-0");
     settle(cx, &mut vctx);
     for count in [40, 50] {
         window.update(cx, |root, _, cx| {
@@ -255,4 +255,172 @@ async fn transcript_follows_updates_but_keeps_scrolled_history_readable(cx: &mut
     assert!(vctx.debug_bounds("inspect-pi-choices").is_none(), "no three-dot footer control");
     assert_eq!(vctx.debug_bounds("pi-run-complete").unwrap().size.height, px(0.), "no visible completion footer");
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut TestAppContext) {
+    for (checking, phase) in [
+        (true, RunState::Idle),
+        (false, RunState::Running),
+        (false, RunState::Stopping),
+    ] {
+        let fixture = DisposableFixture::create();
+        let state = fixture.root().join("state");
+        let launch = PiLaunch::isolated(vec![
+            (
+                "PATH".into(),
+                fixture.root().join("no-tools").into_os_string(),
+            ),
+            ("HOME".into(), fixture.root().join("home").into_os_string()),
+            (
+                "PI_CODING_AGENT_DIR".into(),
+                fixture.root().join("agent").into_os_string(),
+            ),
+        ]);
+        let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        settle(cx, &mut vctx);
+        click(&mut vctx, "new-chat-project-chat");
+        settle(cx, &mut vctx);
+        window
+            .update(cx, |root, _, cx| {
+                let (path, id) = root.selected_chat.clone().unwrap();
+                let chat = root
+                    .chats
+                    .get_mut(&path)
+                    .unwrap()
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .unwrap();
+                assert!(chat.history_key.is_none());
+                chat.checking_pi = checking;
+                chat.run_state = phase;
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &mut vctx);
+        click(&mut vctx, "delete-session");
+        settle(cx, &mut vctx);
+        assert!(tree(cx, *window).contains("Deletion blocked:"));
+        click(&mut vctx, "confirm-delete");
+        settle(cx, &mut vctx);
+        assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+        click(&mut vctx, "cancel-delete");
+        window
+            .update(cx, |root, _, cx| {
+                let (path, id) = root.selected_chat.clone().unwrap();
+                let chat = root
+                    .chats
+                    .get_mut(&path)
+                    .unwrap()
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .unwrap();
+                chat.checking_pi = false;
+                chat.run_state = RunState::Idle;
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &mut vctx);
+        click(&mut vctx, "delete-session");
+        settle(cx, &mut vctx);
+        click(&mut vctx, "confirm-delete");
+        settle(cx, &mut vctx);
+        assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &mut TestAppContext) {
+    for (checking, phase) in [
+        (true, RunState::Idle),
+        (false, RunState::Running),
+        (false, RunState::Stopping),
+    ] {
+        let fixture = DisposableFixture::create();
+        let state = fixture.root().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("projects.json"),
+            serde_json::json!([
+                {"path":fixture.project_dir(),"name":"Busy project"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let launch = PiLaunch::isolated(vec![
+            (
+                "PATH".into(),
+                fixture.root().join("no-tools").into_os_string(),
+            ),
+            ("HOME".into(), fixture.root().join("home").into_os_string()),
+            (
+                "PI_CODING_AGENT_DIR".into(),
+                fixture.root().join("agent").into_os_string(),
+            ),
+        ]);
+        let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        settle(cx, &mut vctx);
+        click(&mut vctx, "new-chat-project-0");
+        settle(cx, &mut vctx);
+        window
+            .update(cx, |root, _, cx| {
+                let (path, id) = root.selected_chat.clone().unwrap();
+                let chat = root
+                    .chats
+                    .get_mut(&path)
+                    .unwrap()
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .unwrap();
+                chat.checking_pi = checking;
+                chat.run_state = phase;
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &mut vctx);
+        let projects = std::fs::read(state.join("projects.json")).unwrap();
+        let drafts = std::fs::read(state.join("drafts.json")).unwrap();
+        click(&mut vctx, "remove-project-0");
+        settle(cx, &mut vctx);
+        assert!(tree(cx, *window).contains("Deletion blocked:"));
+        click(&mut vctx, "confirm-delete");
+        settle(cx, &mut vctx);
+        assert!(vctx.debug_bounds("delete-popup").is_some());
+        assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+        assert_eq!(
+            std::fs::read(state.join("projects.json")).unwrap(),
+            projects
+        );
+        assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), drafts);
+        vctx.simulate_keystrokes("escape");
+        settle(cx, &mut vctx);
+        assert!(vctx.debug_bounds("delete-popup").is_none());
+        assert_eq!(
+            window.read_with(cx, |root, _| root.projects.len()).unwrap(),
+            1
+        );
+        window
+            .update(cx, |root, _, cx| {
+                let (path, id) = root.selected_chat.clone().unwrap();
+                let chat = root
+                    .chats
+                    .get_mut(&path)
+                    .unwrap()
+                    .iter_mut()
+                    .find(|c| c.id == id)
+                    .unwrap();
+                chat.checking_pi = false;
+                chat.run_state = RunState::Idle;
+                cx.notify();
+            })
+            .unwrap();
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
 }

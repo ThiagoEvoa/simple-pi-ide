@@ -90,7 +90,7 @@ def main():
                 app = subprocess.Popen([str(args.app_binary or repo / "target/debug/simple-pi-ide")],
                                        env=env, stdout=log, stderr=log)
                 wait_for(lambda: "SPI014 close fixture" in action("tree"), "owned window")
-                for label in ["SPI014 close fixture", "New Chat", "Message composer"]:
+                for label in ["SPI014 close fixture", "New Chat in SPI014 close fixture", "Message composer"]:
                     action("click", label)
                 subprocess.run(["osascript", "-e", 'tell application "System Events" to keystroke "SPI014 close draft"'],
                                check=True, capture_output=True)

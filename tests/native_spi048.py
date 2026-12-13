@@ -155,7 +155,7 @@ def main():
 
         observe('native window', lambda t: 'SPI048 project' in t)
         action('click', 'SPI048 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI048 project')
         observe('Pi default preview ready', lambda t: 'Next prompt model: spi035-local/plain' in t)
         subprocess.run(['/usr/bin/pbcopy'], input=b'SPI048 preexisting clipboard sentinel', check=True)
         before = clipboard_snapshot()
@@ -194,7 +194,7 @@ def main():
         assert clipboard_snapshot() == before_empty_reply
         paste_and_assert(expected)
         # A new empty chat must not copy a previous chat's response or clear it.
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI048 project')
         observe('second empty chat ready', lambda t: 'Unsent chat 2 in SPI048 project' in t)
         after_copy = clipboard_snapshot()
         draft('/copy')

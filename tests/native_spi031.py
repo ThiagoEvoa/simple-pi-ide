@@ -165,7 +165,7 @@ def main():
         start()
         observe('launch selects no chat', lambda t: 'No chat selected' in t)
         action('click', 'SPI031 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI031 project')
         observe('new chat defaults differ from saved intent', lambda t: 'Next prompt model: spi031-local/plain' in t)
         action('click', 'Choose next prompt model')
         observe('reasoner offered', lambda t: 'Use spi031-local/reasoner for next prompt' in t)

@@ -191,7 +191,7 @@ def main():
         start()
         observe('launch selects no chat', lambda t: 'No chat selected' in t)
         action('click', 'SPI034 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI034 project')
         observe('isolated chat ready', lambda t: 'Next prompt model: spi031-local/plain' in t and '\nIsolated\n' in t)
         action('click', 'Message composer')
         text('SPI031 IDEseed')
@@ -228,7 +228,7 @@ def main():
         assert 0 < bounds[2] <= 560 and 0 < bounds[3] <= 480, bounds
         observations.append({'stage': 'compact in-window deletion popup', 'bounds': bounds})
         save()
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI034 project')
         observe('popup backdrop blocks background New Chat', lambda t: 'Delete chat?' in t)
         assert history.read_bytes() == original
         action('click', 'Close deletion popup')

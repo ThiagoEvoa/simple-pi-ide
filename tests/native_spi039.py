@@ -146,7 +146,7 @@ def main():
 
         observe('native window', lambda t: 'SPI039 project' in t)
         action('click', 'SPI039 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI039 project')
         tree = observe('effective cwd A ready', lambda t: 'Effective working path: /' in t and
                        'Next prompt model: spi035-local/plain' in t)
         cwd_a = cwd_from(tree)
@@ -198,7 +198,7 @@ def main():
             head_a = git_at(cwd_a, 'rev-parse', 'HEAD').strip()
             index = git_at(cwd_a, 'ls-files', '--stage', '-z')
             # Keep A open while selecting B's separate worktree and same path.
-            action('click', 'New Chat')
+            action('click', 'New Chat in SPI039 project')
             tree = observe('effective cwd B ready', lambda t: 'New chat · not sent' in t and
                            'Next prompt model: spi035-local/plain' in t)
             cwd_b = cwd_from(tree)

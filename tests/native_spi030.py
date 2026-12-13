@@ -239,7 +239,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
         action('click', 'Cancel')
         tree = observe('cancel CLI listing without sidebar import', lambda t: 'No chat selected' in t)
         assert 'SPI030 CLI A' not in tree and 'SPI030 Custom CLI A' not in tree and 'Unsent chat' not in tree
-        action('click', 'New Chat')
+        action('click', f'New Chat in {project.name}')
         tree = observe('prepared working context and Pi defaults', lambda t:
                        'Next prompt model: spi030-local/fixture-reader' in t and
                        ('Shared · isolation unavailable' if args.shared else '\nIsolated\n') in t)

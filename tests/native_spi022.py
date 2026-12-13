@@ -167,7 +167,7 @@ def main():
 
                 observe('owned production window', lambda t: all(name in t for name in NAMES.values()))
                 action('click', NAMES['A'])
-                action('click', 'New Chat')
+                action('click', f"New Chat in {NAMES['A']}")
                 send('A')
                 if not args.actual_pi:
                     observe('A checking before navigation', lambda t: f'Checking Pi · Unsent chat 1 in {NAMES["A"]}' in t)
@@ -178,11 +178,11 @@ def main():
                     action('click', NAMES['A'])
                 release('A-chunk-1')
                 visible('A', 'A-first ', {'A'})
-                action('click', 'New Chat')
+                action('click', f"New Chat in {NAMES['A']}")
                 observe('idle chat has no run and no A transcript', lambda t:
                         IDLE in t and indicators(t, {'A'}) and 'A-first ' not in t and 'SPI022 run A' not in t)
                 action('click', NAMES['B'])
-                action('click', 'New Chat')
+                action('click', f"New Chat in {NAMES['B']}")
                 send('B')
                 release('B-chunk-1')
                 visible('B', 'B-first ', {'A', 'B'})

@@ -131,7 +131,7 @@ def main():
 
                 wait_for(lambda: 'SPI021 tools fixture' in action('tree'), 'owned native window')
                 action('click', 'SPI021 tools fixture')
-                action('click', 'New Chat')
+                action('click', 'New Chat in SPI021 tools fixture')
                 action('click', 'Message composer')
                 subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "Harmless long tool and error"'],
                                check=True, capture_output=True)

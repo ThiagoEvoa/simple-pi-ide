@@ -130,7 +130,7 @@ def main():
 
         observe('native window', lambda t: 'SPI051 project' in t)
         action('click', 'SPI051 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI051 project')
         observe('unsent real Pi defaults', lambda t: 'Next prompt model: spi051-local/plain' in t)
         slash('/resume')
         observe('slash resume lists CLI source', lambda t: 'Open session SPI051 source' in t)
@@ -189,7 +189,7 @@ def main():
         draft('SPI051 retained A draft')
         key(36)
         observe('running draft Enter never sends', lambda t: '\nSPI051 retained A draft\n' in t and '\nStop\n' in t)
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI051 project')
         observe('B unsent real Pi defaults', lambda t: 'Write a message…' in t and 'Next prompt model:' in t)
         draft('SPI051 active B')
         action('click', 'Send')

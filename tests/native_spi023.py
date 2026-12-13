@@ -108,7 +108,7 @@ def main():
 
                 observe('production window', lambda t: 'SPI023 fixture' in t)
                 action('click', 'SPI023 fixture')
-                action('click', 'New Chat')
+                action('click', 'New Chat in SPI023 fixture')
                 observe('context ready', lambda t: 'Shared · isolation unavailable' in t)
                 type_text('Initial SPI023 prompt')
                 observe('initial prompt entered', lambda t: 'Initial SPI023 prompt' in t)
@@ -120,7 +120,7 @@ def main():
                 action('click', 'Running…')
                 attempt_keys()
                 # A and B in the same project exercise chat-keyed, not project-keyed drafts.
-                action('click', 'New Chat')
+                action('click', 'New Chat in SPI023 fixture')
                 type_text(OTHER)
                 observe('B owns its draft', lambda t: OTHER in t and DRAFT not in t)
                 for _ in range(2):

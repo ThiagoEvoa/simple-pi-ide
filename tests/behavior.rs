@@ -38,7 +38,7 @@
 //! The user-visible assertions in
 //! `window_opens_and_closes_through_the_production_path` hard-code the
 //! expected empty-state strings ("No projects yet", "No chat selected",
-//! "Open a project to start a chat"). If the expected empty state in
+//! "Choose Chat or a project to start a chat"). If the expected empty state in
 //! `src/app.rs` is changed (for example "No chat selected" renamed), the
 //! test fails with the observed a11y text. This was demonstrated on the
 //! delivery branch by temporarily changing the production string, running
@@ -144,7 +144,7 @@ async fn window_opens_and_closes_through_the_production_path(cx: &mut TestAppCon
         "Projects",
         "No projects yet",
         "No chat selected",
-        "Open a project to start a chat",
+        "Choose Chat or a project to start a chat",
     ] {
         assert!(
             texts.iter().any(|text| text == expected),
@@ -461,7 +461,9 @@ async fn removing_project_preserves_files_and_worktree_across_restart_and_allows
 
     let project_name = "project-with-worktree";
     let state_dir = fixture.root().join("state");
-    let task = cx.update(|cx| app::open_main_window_with_state_dir(&state_dir, cx));
+    install_spi030_sdk(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state_dir, launch, cx));
     let window = task.await.expect("window should open");
     cx.run_until_parked();
     let window_entity = *window;
@@ -490,6 +492,7 @@ async fn removing_project_preserves_files_and_worktree_across_restart_and_allows
     );
     vctx.simulate_click(click_position, gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "confirm-delete");
     assert!(
         !read_a11y_texts(cx, window_entity)
             .iter()
@@ -693,7 +696,7 @@ async fn project_list_persists_across_restart_without_selecting_a_chat(cx: &mut 
         "first-project",
         "second-project",
         "No chat selected",
-        "Open a project to start a chat",
+        "Choose Chat or a project to start a chat",
     ] {
         assert!(
             texts.iter().any(|text| text == expected),
@@ -961,7 +964,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     );
     settle_for_a11y(cx, &mut vctx);
     let new_chat = vctx
-        .debug_bounds("new-chat-action")
+        .debug_bounds("new-chat-project-0")
         .expect("selected project exposes New Chat");
     vctx.simulate_click(
         gpui::point(
@@ -1422,7 +1425,7 @@ async fn composer_preedit_updates_selection_unmark_and_context_reset(cx: &mut Te
             assert!(root.selected_text_range(false, window, cx).is_none());
         })
         .unwrap();
-    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    let action = vctx.debug_bounds("new-chat-project-1").unwrap();
     vctx.simulate_click(action.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -1473,7 +1476,7 @@ async fn removing_other_project_preserves_active_composer_and_selection(cx: &mut
             .unwrap();
         vctx.simulate_click(row.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
-        let action = vctx.debug_bounds("new-chat-action").unwrap();
+        let action = vctx.debug_bounds(if other_first { "new-chat-project-1" } else { "new-chat-project-0" }).unwrap();
         vctx.simulate_click(action.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
         let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -1595,8 +1598,8 @@ async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestA
     cx.simulate_path_prompt_response(|_| Some(vec![c.clone()]));
     std::fs::remove_dir_all(&c).unwrap();
     settle_for_a11y(cx, &mut vctx);
-    // Restore A so its draft and New Chat footer are both present while the
-    // unavailable B entry wraps below it.
+    // Restore A while the unavailable B entry wraps below it. New chats
+    // are created by section plus buttons, without a separate footer.
     let row = vctx.debug_bounds("project-entry-0").unwrap();
     vctx.simulate_click(row.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
@@ -1612,11 +1615,7 @@ async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestA
         "unavailable state belongs inside the growing header"
     );
     let list = vctx.debug_bounds("project-list").unwrap();
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
-    assert!(
-        list.bottom() <= new_chat.top(),
-        "scroll content must not cover the action"
-    );
+    assert!(vctx.debug_bounds("new-chat-action").is_none());
     let b_before = b_header.top();
     vctx.simulate_event(gpui::ScrollEvent {
         position: list.center(),
@@ -1636,11 +1635,7 @@ async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestA
         unavailable.top() >= list.top() && unavailable.bottom() <= list.bottom(),
         "scrolled unavailable state must be reachable"
     );
-    assert_eq!(
-        vctx.debug_bounds("new-chat-action").unwrap(),
-        new_chat,
-        "scrolling the list must not move its sibling action"
-    );
+    assert!(vctx.debug_bounds("new-chat-action").is_none());
 }
 
 /// SE-7: each rendered chat row must recover its own draft, including an
@@ -1679,7 +1674,7 @@ async fn multiple_unsent_chats_restore_exact_drafts_through_sidebar_selection(
     let first = "FIRST ORIGINAL DRAFT é🙂";
     let second = "SECOND DISTINCT DRAFT 漢";
     for draft in [first, second] {
-        let action = vctx.debug_bounds("new-chat-action").unwrap();
+        let action = vctx.debug_bounds("new-chat-project-0").unwrap();
         vctx.simulate_click(action.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
         let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -1769,7 +1764,7 @@ async fn multiple_unsent_chats_restore_exact_drafts_through_sidebar_selection(
         vctx.debug_bounds("chat-composer").is_none(),
         "B cannot display A's draft"
     );
-    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    let action = vctx.debug_bounds("new-chat-project-1").unwrap();
     vctx.simulate_click(action.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -2034,7 +2029,7 @@ async fn open_fixture_composer(
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle_for_a11y(cx, &mut vctx);
-    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    let action = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(action.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -2229,7 +2224,7 @@ async fn open_readiness_composer(
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle_for_a11y(cx, &mut vctx);
-    let action = vctx.debug_bounds("new-chat-action").unwrap();
+    let action = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(action.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -2567,7 +2562,7 @@ async fn spi014_readiness_errors_stay_with_their_own_draft(cx: &mut TestAppConte
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     click_send_and_assert(cx, &window, &mut vctx, "Pi executable not found.");
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     assert!(
@@ -3154,7 +3149,7 @@ async fn worktree_chat_scenario(
     let (window, mut vctx) = open_readiness_composer(cx, fixture, launch).await;
     let a = effective_path(cx, &window);
     assert_ne!(a, original);
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let b = effective_path(cx, &window);
@@ -3356,7 +3351,7 @@ async fn spi016_linked_worktree_root_is_eligible_and_checkout_hooks_are_not_run(
     let mut vctx = VisualTestContext::from_window(*window, cx);
     settle_for_a11y(cx, &mut vctx);
     click_sidebar_item(cx, &mut vctx, "project-entry-0");
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let isolated = effective_path(cx, &window);
@@ -3462,7 +3457,7 @@ async fn spi016_context_metadata_and_edits_survive_relaunch_without_reusing_an_o
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle_for_a11y(cx, &mut vctx);
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let old = effective_path(cx, &window);
@@ -3483,7 +3478,7 @@ async fn spi016_context_metadata_and_edits_survive_relaunch_without_reusing_an_o
     assert!(texts.iter().any(|text| text == "No chat selected"));
     assert!(vctx.debug_bounds("chat-composer").is_none());
     click_sidebar_item(cx, &mut vctx, "project-entry-0");
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let new = effective_path(cx, &reopened);
@@ -3566,7 +3561,7 @@ async fn open_nested_composer(
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![project.to_path_buf()]));
     settle_for_a11y(cx, &mut vctx);
-    let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+    let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
     vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -4559,7 +4554,7 @@ async fn spi019_failed_runs_release_folder_for_another_chat(cx: &mut TestAppCont
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
         for chat in 0..2 {
             if chat == 1 {
-                let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+                let new_chat = vctx.debug_bounds("new-chat-project-0").unwrap();
                 vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
                 settle_for_a11y(cx, &mut vctx);
                 let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -5063,7 +5058,7 @@ async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with
         for (project, owner) in [("project-entry-0", "A"), ("project-entry-1", "B")] {
             click_sidebar_item(cx, &mut vctx, project);
             settle_for_a11y(cx, &mut vctx);
-            let new_chat = vctx.debug_bounds("new-chat-action").unwrap();
+            let new_chat = vctx.debug_bounds(if owner == "A" { "new-chat-project-0" } else { "new-chat-project-1" }).unwrap();
             vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
             settle_for_a11y(cx, &mut vctx);
             let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -5986,7 +5981,7 @@ fn install_spi029_boundary(fixture: &DisposableFixture) {
 /// The UI creates/sends two isolated chats; external durable records, not
 /// private storage helpers, must retain their original parent across restart.
 #[gpui::test]
-async fn spi029_session_bindings_survive_restart_and_project_remove_readd(cx: &mut TestAppContext) {
+async fn spi029_session_bindings_survive_restart_and_metadata_detachment_readd(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
     dirty_git_fixture(&fixture);
     install_spi029_boundary(&fixture);
@@ -6003,7 +5998,7 @@ async fn spi029_session_bindings_survive_restart_and_project_remove_readd(cx: &m
     let mut saved_histories = Vec::new();
     for turn in 0..2 {
         if turn > 0 {
-            let button = vctx.debug_bounds("new-chat-action").unwrap();
+            let button = vctx.debug_bounds("new-chat-project-0").unwrap();
             vctx.simulate_click(button.center(), gpui::Modifiers::none());
             settle_for_a11y(cx, &mut vctx);
             let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -6059,7 +6054,10 @@ async fn spi029_session_bindings_survive_restart_and_project_remove_readd(cx: &m
     );
     // SPI-030 listing/resume UI does not exist yet. Assert the retained mapping
     // available to that future flow; don't implement or pretend to drive it.
-    click_sidebar_item(cx, &mut vctx, "remove-project-control");
+    // Exercise metadata-only detachment here. The user-facing delete action
+    // now intentionally trashes every project session after confirmation.
+    reopened.update(cx, |root, _, cx| root.remove_project(&project, cx)).unwrap();
+    settle_for_a11y(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *reopened)
             .iter()
@@ -6403,7 +6401,10 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
     let reopened = task.await.unwrap();
     let mut vctx = VisualTestContext::from_window(*reopened, cx);
     settle_for_a11y(cx, &mut vctx);
-    click_sidebar_item(cx, &mut vctx, "remove-project-control");
+    // Exercise metadata-only detachment here. The user-facing delete action
+    // now intentionally trashes every project session after confirmation.
+    reopened.update(cx, |root, _, cx| root.remove_project(&project, cx)).unwrap();
+    settle_for_a11y(cx, &mut vctx);
     reopened
         .update(cx, |root, _, cx| root.add_project(cx))
         .unwrap();
@@ -7713,7 +7714,7 @@ async fn spi035_explicit_paths_open_read_only_and_report_disappeared_or_unreadab
         std::fs::read_to_string(&external).unwrap(),
         "SPI035 outside content"
     );
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     let texts = read_a11y_texts(cx, *window);
     assert!(
         !texts
@@ -8171,7 +8172,7 @@ async fn spi036_successful_reported_paths_open_live_contents_in_their_chat(
             .iter()
             .any(|t| t.contains("no longer exists"))
     );
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     assert!(
         !read_a11y_texts(cx, *window)
             .iter()
@@ -8438,7 +8439,7 @@ async fn spi037_head_to_disk_net_changes_ignore_index_and_stay_with_each_worktre
     // Open the equivalent relative path through a second chat/worktree.
     std::fs::write(&path_a, "first WORKTREE A\nretained\nlast HEAD\n").unwrap();
     spi030_click(cx, &mut vctx, "file-link-nested/compare.txt");
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     let cwd_b = effective_path(cx, &window);
     assert_ne!(cwd_a, cwd_b);
     std::fs::write(
@@ -8974,7 +8975,7 @@ async fn spi039_refresh_stays_with_chat_worktree_and_original_link_and_stops_on_
     );
     // Switching the file cancels the previous refresh loop.
     spi030_click(cx, &mut vctx, "file-link-visible.txt");
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     let cwd_b = effective_path(cx, &window);
     assert_ne!(cwd_a, cwd_b);
     let path_b = cwd_b.join("visible.txt");
@@ -9199,7 +9200,7 @@ async fn spi040_browsing_wraps_scrolls_and_dismissal_stays_with_its_chat(cx: &mu
     }
     vctx.simulate_keystrokes("escape");
     settle_for_a11y(cx, &mut vctx);
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     let composer = vctx.debug_bounds("chat-composer").unwrap();
     vctx.simulate_click(composer.center(), gpui::Modifiers::none());
     vctx.simulate_input("/model");
@@ -9355,7 +9356,7 @@ async fn spi041_pointer_uses_same_pickers_preserves_newer_draft_and_chat_ownersh
     assert!(vctx.debug_bounds("model-picker").is_some());
     // Clicking another chat dismisses the popup without losing the source
     // command draft; returning requires explicitly reopening the picker.
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     assert!(vctx.debug_bounds("model-picker").is_none());
     assert!(
         read_a11y_texts(cx, *window)
@@ -9435,7 +9436,7 @@ async fn spi042_new_uses_selected_project_and_allocates_one_unsent_worktree(
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
     settle_for_a11y(cx, &mut vctx);
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-1");
     spi030_click(cx, &mut vctx, "chat-composer");
     vctx.simulate_input("B draft stays in B");
     spi030_click(cx, &mut vctx, "project-entry-0");
@@ -11372,7 +11373,7 @@ async fn delete_confirmation_is_a_popup_over_chat_and_blocks_background_input(cx
     assert!(vctx.debug_bounds("delete-popup").is_none());
     assert_eq!(std::fs::read(&history).unwrap(), original);
     spi030_click(cx, &mut vctx, "delete-session");
-    spi030_click(cx, &mut vctx, "new-chat-action");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
     vctx.simulate_input("must not reach the composer");
     vctx.simulate_keystrokes("escape");
     settle_for_a11y(cx, &mut vctx);
@@ -11398,7 +11399,7 @@ async fn sidebar_opens_sessions_without_a_resume_button(cx: &mut TestAppContext)
     assert!(!read_a11y_texts(cx, *window).iter().any(|t| t.starts_with("Resume Pi Session")));
     spi030_click(cx, &mut vctx, "saved-session-0-0");
     assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
-    assert!(vctx.debug_bounds("new-chat-action").is_some());
+    assert!(vctx.debug_bounds("new-chat-project-0").is_some());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
@@ -11494,6 +11495,717 @@ async fn sidebar_sessions_are_indented_and_separated(cx: &mut TestAppContext) {
     assert_eq!(first.right(), saved.right());
     spi030_click(cx, &mut vctx, "unsent-chat-0");
     assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn standalone_chat_section_works_without_projects_and_restores_drafts(
+    cx: &mut TestAppContext,
+) {
+    fn chat_path(
+        cx: &mut TestAppContext,
+        window: &gpui::WindowHandle<app::RootView>,
+    ) -> std::path::PathBuf {
+        read_a11y_texts(cx, **window)
+            .iter()
+            .find_map(|text| text.strip_prefix("Effective working path: "))
+            .unwrap()
+            .into()
+    }
+    let fixture = DisposableFixture::create();
+    install_spi031_history(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch.clone(), cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "Chat"));
+    assert!(vctx.debug_bounds("remove-project-chat").is_none());
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Independent draft");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Independent draft", 17);
+    assert_eq!(read_project_state(cx, &window), (0, None));
+    let cwd = chat_path(cx, &window);
+    assert_eq!(cwd, state.canonicalize().unwrap().join("chat-workspace"));
+    spi030_click(cx, &mut vctx, "project-entry-chat");
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    spi030_click(cx, &mut vctx, "project-entry-chat");
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    assert!(vctx.debug_bounds("unsent-chat-1").is_some());
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
+    assert_eq!(read_project_state(cx, &window).0, 1);
+    let chat_header = vctx.debug_bounds("project-entry-chat").unwrap();
+    let project_header = vctx.debug_bounds("project-entry-0").unwrap();
+    assert!(chat_header.bottom() <= project_header.top());
+    spi030_click(cx, &mut vctx, "project-entry-0");
+    assert!(vctx.debug_bounds("unsent-chat-2").is_none());
+    assert!(
+        vctx.debug_bounds("unsent-chat-0").is_some(),
+        "project collapse is independent of Chat"
+    );
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Independent draft", 17);
+    assert_eq!(read_project_state(cx, &window), (1, None));
+    spi030_click(cx, &mut vctx, "remove-project-control");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("chat-composer").is_none());
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(cx, &mut vctx, &reopened, "Independent draft", 17);
+    assert_eq!(chat_path(cx, &reopened), cwd);
+    assert_eq!(read_project_state(cx, &reopened), (0, None));
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn standalone_chat_sent_session_returns_only_in_chat_after_restart(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch.clone(), cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Standalone request");
+    spi030_click(cx, &mut vctx, "send-message");
+    let delivered: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("delivered.json")).unwrap())
+            .unwrap();
+    let cwd = state.canonicalize().unwrap().join("chat-workspace");
+    assert_eq!(delivered["cwd"], cwd.display().to_string());
+    assert_eq!(delivered["prompt"], "Standalone request");
+    assert_eq!(
+        delivered["binding_at_delivery"]["project_path"],
+        cwd.display().to_string()
+    );
+    let history = std::path::PathBuf::from(delivered["sessionFile"].as_str().unwrap());
+    let bytes = std::fs::read(&history).unwrap();
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("saved-session-chat-0").is_some());
+    assert!(vctx.debug_bounds("saved-session-chat-1").is_none());
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    assert!(vctx.debug_bounds("chat-composer").is_none());
+    assert_eq!(read_project_state(cx, &reopened), (0, None));
+    assert_eq!(std::fs::read(&history).unwrap(), bytes);
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn standalone_chat_saved_history_opens_and_sends_without_a_project(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let project_history = install_spi031_history(&fixture);
+    let original_project = std::fs::read(&project_history).unwrap();
+    let state = fixture.root().join("state");
+    let chat_dir = state.join("chat-workspace");
+    std::fs::create_dir_all(&chat_dir).unwrap();
+    let chat_dir = chat_dir.canonicalize().unwrap();
+    let id = "00000000-0000-4000-8000-000000000099";
+    let history = spi030_cli_history(&fixture, &chat_dir, id, "Standalone saved history");
+    let mut entries: Vec<serde_json::Value> = std::str::from_utf8(&original_project)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    entries[0]["id"] = serde_json::json!(id);
+    entries[0]["cwd"] = serde_json::json!(chat_dir);
+    entries[0]["name"] = serde_json::json!("Standalone saved history");
+    std::fs::write(
+        &history,
+        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let original_chat = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Standalone saved history")
+    );
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Resume fixture")
+    );
+    spi030_click(cx, &mut vctx, "saved-session-chat-0");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "SPI031 saved answer")
+    );
+    assert_eq!(
+        std::fs::read(&history).unwrap(),
+        original_chat,
+        "opening is read-only"
+    );
+    assert_eq!(read_project_state(cx, &window), (0, None));
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Continue standalone history");
+    spi030_click(cx, &mut vctx, "send-message");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "SPI031 resumed response")
+    );
+    let updated = std::fs::read_to_string(&history).unwrap();
+    assert!(updated.contains("Continue standalone history"));
+    assert_eq!(std::fs::read(&project_history).unwrap(), original_project);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn standalone_chat_restart_does_not_recreate_a_missing_working_folder(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch.clone(), cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    let folder = state.join("chat-workspace");
+    assert!(
+        !folder.exists(),
+        "launch does not allocate a working folder"
+    );
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Keep me without recreating my folder");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(folder.is_dir());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    std::fs::rename(&folder, state.join("moved-chat-folder")).unwrap();
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert!(
+        !folder.exists(),
+        "opening a restored draft must not recreate its missing folder"
+    );
+    let texts = read_a11y_texts(cx, *reopened);
+    assert!(texts.iter().any(|text| text == "Missing working folder"));
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Keep me without recreating my folder")
+    );
+    spi030_click(cx, &mut vctx, "send-message");
+    assert!(!fixture.root().join("delivered.json").exists());
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn unsent_chats_can_be_deleted_without_removing_other_drafts_or_folders(
+    cx: &mut TestAppContext,
+) {
+    for standalone in [false, true] {
+        for draft in ["", "Discard only this draft"] {
+            let fixture = DisposableFixture::create();
+            let history = install_spi031_history(&fixture);
+            let history_bytes = std::fs::read(&history).unwrap();
+            let state = fixture.root().join("state");
+            let launch =
+                isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+            let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch.clone(), cx));
+            let window = task.await.unwrap();
+            let mut vctx = VisualTestContext::from_window(*window, cx);
+            settle_for_a11y(cx, &mut vctx);
+            if !standalone {
+                window
+                    .update(cx, |root, _, cx| root.add_project(cx))
+                    .unwrap();
+                cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+                settle_for_a11y(cx, &mut vctx);
+            }
+            let plus = if standalone {
+                "new-chat-project-chat"
+            } else {
+                "new-chat-project-0"
+            };
+            spi030_click(cx, &mut vctx, plus);
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            vctx.simulate_input(draft);
+            settle_for_a11y(cx, &mut vctx);
+            let cwd = std::path::PathBuf::from(
+                read_a11y_texts(cx, *window)
+                    .iter()
+                    .find_map(|text| text.strip_prefix("Effective working path: "))
+                    .unwrap(),
+            );
+            spi030_click(cx, &mut vctx, plus);
+            let composer = vctx.debug_bounds("chat-composer").unwrap();
+            vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+            vctx.simulate_input("Keep the other draft");
+            spi030_click(cx, &mut vctx, "unsent-chat-0");
+            spi030_click(cx, &mut vctx, "delete-session");
+            assert!(
+                vctx.debug_bounds("delete-popup").is_some(),
+                "unsent chats have a working delete control"
+            );
+            spi030_click(cx, &mut vctx, "cancel-delete");
+            assert_composer_text_and_caret(
+                cx,
+                &mut vctx,
+                &window,
+                draft,
+                draft.encode_utf16().count(),
+            );
+            spi030_click(cx, &mut vctx, "delete-session");
+            spi030_click(cx, &mut vctx, "confirm-delete");
+            assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+            assert!(vctx.debug_bounds("unsent-chat-1").is_some());
+            assert!(vctx.debug_bounds("delete-popup").is_none());
+            assert!(vctx.debug_bounds("chat-composer").is_none());
+            assert!(
+                cwd.is_dir(),
+                "deleting a draft must not remove its working folder"
+            );
+            assert_eq!(std::fs::read(&history).unwrap(), history_bytes);
+            let drafts: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(state.join("drafts.json")).unwrap()).unwrap();
+            assert_eq!(drafts.as_array().unwrap().len(), 1);
+            assert_eq!(drafts[0]["message"], "Keep the other draft");
+            window.update(cx, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+            let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+            let reopened = task.await.unwrap();
+            let mut vctx = VisualTestContext::from_window(*reopened, cx);
+            settle_for_a11y(cx, &mut vctx);
+            assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+            spi030_click(cx, &mut vctx, "unsent-chat-0");
+            assert_composer_text_and_caret(cx, &mut vctx, &reopened, "Keep the other draft", 20);
+            reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui::test]
+async fn unsent_chat_failed_delete_keeps_the_draft_and_can_retry(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Keep until deletion is saved");
+    settle_for_a11y(cx, &mut vctx);
+    let file = state.join("drafts.json");
+    let bytes = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap(); // Deterministic atomic-rename failure, even as root.
+    spi030_click(cx, &mut vctx, "delete-session");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(vctx.debug_bounds("delete-popup").is_some());
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text.starts_with("Could not save draft deletion."))
+    );
+    spi030_click(cx, &mut vctx, "cancel-delete");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep until deletion is saved", 28);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    spi030_click(cx, &mut vctx, "delete-session");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(vctx.debug_bounds("delete-popup").is_none());
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn standalone_chat_is_a_separate_section_above_the_projects_heading(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi031_history(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    let chat = vctx.debug_bounds("project-entry-chat").unwrap();
+    let projects = vctx.debug_bounds("add-project-control").unwrap();
+    assert!(
+        chat.bottom() <= projects.top(),
+        "Chat must appear above the Projects heading, not below it"
+    );
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    let session = vctx.debug_bounds("unsent-chat-0").unwrap();
+    let projects = vctx.debug_bounds("add-project-control").unwrap();
+    assert!(session.bottom() <= projects.top());
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    let project = vctx.debug_bounds("project-entry-0").unwrap();
+    let projects = vctx.debug_bounds("add-project-control").unwrap();
+    assert!(projects.bottom() <= project.top());
+    spi030_click(cx, &mut vctx, "project-entry-chat");
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    assert!(vctx.debug_bounds("project-entry-0").is_some());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn project_delete_requires_confirmation_and_discards_its_drafts(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch.clone()).await;
+    let original_projects = std::fs::read(state.join("projects.json")).unwrap();
+    let original_drafts = std::fs::read(state.join("drafts.json")).unwrap();
+    spi030_click(cx, &mut vctx, "remove-project-control");
+    assert!(vctx.debug_bounds("delete-popup").is_some());
+    assert_eq!(read_project_state(cx, &window).0, 1);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Delete project and all sessions?")
+    );
+    spi030_click(cx, &mut vctx, "cancel-delete");
+    assert_eq!(
+        std::fs::read(state.join("projects.json")).unwrap(),
+        original_projects
+    );
+    assert_eq!(
+        std::fs::read(state.join("drafts.json")).unwrap(),
+        original_drafts
+    );
+    spi030_click(cx, &mut vctx, "remove-project-control");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert_eq!(read_project_state(cx, &window), (0, None));
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    assert_eq!(
+        std::fs::read_to_string(state.join("drafts.json")).unwrap(),
+        "[]"
+    );
+    assert!(fixture.project_dir().is_dir());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(read_project_state(cx, &reopened).0, 0);
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn project_delete_trashes_all_owned_histories_and_preserves_other_groups_and_files(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let opened = install_spi031_history(&fixture);
+    let state = fixture.root().join("state");
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let other = fixture.root().join("other-project");
+    let worktree = fixture.root().join("retained-worktree");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::create_dir_all(&worktree).unwrap();
+    std::fs::write(worktree.join("sentinel"), "keep this working file").unwrap();
+    let foreign = spi030_cli_history(&fixture, &other, "foreign-session", "Foreign session");
+    let foreign_bytes = std::fs::read(&foreign).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch.clone()).await;
+    spi030_click(cx, &mut vctx, "saved-session-0-0");
+    let writer: libc::pid_t = std::fs::read_to_string(fixture.root().join("resume-active"))
+        .unwrap()
+        .parse()
+        .unwrap();
+    let unopened = spi030_cli_history(&fixture, &owner, "unopened-session", "Unopened session");
+    let associated = spi030_cli_history(
+        &fixture,
+        &worktree,
+        "00000000-0000-4000-8000-000000000060",
+        "Worktree session",
+    );
+    std::fs::create_dir_all(state.join("session-associations")).unwrap();
+    std::fs::write(
+        state.join("session-associations/00000000-0000-4000-8000-000000000060.json"),
+        serde_json::json!({"version":1,"session_id":"00000000-0000-4000-8000-000000000060",
+            "session_file":associated, "project_path":owner, "effective_cwd":worktree})
+        .to_string(),
+    )
+    .unwrap();
+    spi030_click(cx, &mut vctx, "new-chat-project-0"); // id 2, plus the original unsent chat 0.
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "new-chat-project-1"); // id 3.
+    spi030_click(cx, &mut vctx, "new-chat-project-chat"); // id 4, kept active throughout deletion.
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Keep standalone draft");
+    spi030_click(cx, &mut vctx, "remove-project-0");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(vctx.debug_bounds("delete-popup").is_none());
+    assert_eq!(read_project_state(cx, &window), (1, None));
+    assert!(!opened.exists());
+    assert!(
+        !unopened.exists(),
+        "fresh discovery must include histories absent from the sidebar cache"
+    );
+    assert!(
+        !associated.exists(),
+        "associated worktree histories are part of the project"
+    );
+    assert_eq!(
+        unsafe { libc::kill(writer, 0) },
+        -1,
+        "owned idle Pi writer must be reaped before Trash"
+    );
+    assert_eq!(std::fs::read(&foreign).unwrap(), foreign_bytes);
+    assert_eq!(
+        std::fs::read_to_string(worktree.join("sentinel")).unwrap(),
+        "keep this working file"
+    );
+    assert!(owner.is_dir());
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    assert!(vctx.debug_bounds("unsent-chat-2").is_none());
+    assert!(vctx.debug_bounds("unsent-chat-3").is_some());
+    assert!(vctx.debug_bounds("unsent-chat-4").is_some());
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep standalone draft", 21);
+    let drafts: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("drafts.json")).unwrap()).unwrap();
+    assert!(
+        drafts
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|draft| draft["project"] != owner.display().to_string())
+    );
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("saved-session-1-0").is_none(),
+        "readding a project must not resurrect deleted sessions"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("saved-session-1-0").is_none());
+    assert_eq!(std::fs::read(&foreign).unwrap(), foreign_bytes);
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn project_delete_discovery_failure_keeps_everything_and_can_retry(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let bytes = std::fs::read(&history).unwrap();
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let drafts = std::fs::read(state.join("drafts.json")).unwrap();
+    let projects = std::fs::read(state.join("projects.json")).unwrap();
+    std::fs::write(fixture.root().join("sdk-fail"), "").unwrap();
+    spi030_click(cx, &mut vctx, "remove-project-0");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text.starts_with("Could not verify the complete session list."))
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), bytes);
+    assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), drafts);
+    assert_eq!(
+        std::fs::read(state.join("projects.json")).unwrap(),
+        projects
+    );
+    assert_eq!(read_project_state(cx, &window).0, 1);
+    std::fs::remove_file(fixture.root().join("sdk-fail")).unwrap();
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert_eq!(read_project_state(cx, &window).0, 0);
+    assert!(!history.exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn project_delete_storage_failures_report_actual_state_and_allow_retry(
+    cx: &mut TestAppContext,
+) {
+    for blocked in ["drafts.json", "projects.json"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        let state = fixture.root().join("state");
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let store = state.join(blocked);
+        let original = std::fs::read(&store).unwrap();
+        std::fs::remove_file(&store).unwrap();
+        std::fs::create_dir(&store).unwrap();
+        spi030_click(cx, &mut vctx, "remove-project-0");
+        spi030_click(cx, &mut vctx, "confirm-delete");
+        assert_eq!(
+            read_project_state(cx, &window).0,
+            1,
+            "project stays until both stores are saved"
+        );
+        assert!(
+            !history.exists(),
+            "already-completed Trash operations are reported, not rolled back or hidden"
+        );
+        let texts = read_a11y_texts(cx, *window);
+        if blocked == "drafts.json" {
+            assert!(texts.iter().any(|text| text.starts_with(
+                "Saved sessions were moved to Trash, but draft deletion could not be saved."
+            )));
+            assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+        } else {
+            assert!(texts.iter().any(|text| text.starts_with(
+                "All sessions were deleted, but removing the project from projects.json failed."
+            )));
+            assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+        }
+        std::fs::remove_dir(&store).unwrap();
+        std::fs::write(&store, &original).unwrap();
+        spi030_click(cx, &mut vctx, "confirm-delete");
+        assert_eq!(read_project_state(cx, &window).0, 0);
+        assert_eq!(
+            std::fs::read_to_string(state.join("drafts.json")).unwrap(),
+            "[]"
+        );
+        assert_eq!(
+            std::fs::read_to_string(state.join("projects.json")).unwrap(),
+            "[]"
+        );
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn project_delete_partial_trash_failure_keeps_remaining_sessions_and_retries(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let state = fixture.root().join("state");
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let mut histories = Vec::new();
+    for (folder, suffix) in [("a-store", "000000000081"), ("z-store", "000000000082")] {
+        let id = format!("00000000-0000-4000-8000-{suffix}");
+        let source = spi030_cli_history(&fixture, &owner, &id, folder);
+        let directory = fixture.root().join(folder);
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("{id}.jsonl"));
+        std::fs::rename(source, &path).unwrap();
+        std::fs::create_dir_all(state.join("session-associations")).unwrap();
+        std::fs::write(
+            state
+                .join("session-associations")
+                .join(format!("{id}.json")),
+            serde_json::json!({"version":1,"session_id":id,"session_file":path,
+                "project_path":owner,"effective_cwd":owner})
+            .to_string(),
+        )
+        .unwrap();
+        histories.push(path);
+    }
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let blocked_dir = histories[1].parent().unwrap();
+    std::fs::set_permissions(blocked_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    spi030_click(cx, &mut vctx, "remove-project-0");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    std::fs::set_permissions(blocked_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(!histories[0].exists());
+    assert!(histories[1].exists());
+    assert_eq!(read_project_state(cx, &window).0, 1);
+    assert!(
+        vctx.debug_bounds("unsent-chat-0").is_some(),
+        "drafts are retained after partial Trash failure"
+    );
+    assert!(read_a11y_texts(cx, *window).iter().any(|text| {
+        text.starts_with("1 saved session(s) moved to Trash; 1 could not be deleted.")
+    }));
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(!histories[1].exists());
+    assert_eq!(read_project_state(cx, &window).0, 0);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn sidebar_uses_section_plus_buttons_without_a_duplicate_new_chat_footer(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi031_history(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    assert!(vctx.debug_bounds("new-chat-action").is_none());
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
+    assert!(vctx.debug_bounds("unsent-chat-1").is_some());
+    assert!(vctx.debug_bounds("new-chat-action").is_none());
+    spi030_click(cx, &mut vctx, "new-chat-project-chat");
+    assert!(vctx.debug_bounds("unsent-chat-2").is_some());
+    assert!(vctx.debug_bounds("new-chat-action").is_none());
+    assert_eq!(read_project_state(cx, &window).1, None);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }

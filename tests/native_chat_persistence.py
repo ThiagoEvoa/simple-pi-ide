@@ -59,7 +59,7 @@ def main():
             observe('launch selects no chat', lambda t: 'No chat selected' in t)
             if launch == 0:
                 action('click', 'Persistence project')
-                action('click', 'New Chat')
+                action('click', 'New Chat in Persistence project')
                 observe('working folder prepared', lambda t: 'Effective working path:' in t)
                 action('click', 'Message composer')
                 subprocess.run(['osascript', '-e', f'tell application "System Events" to keystroke "{draft}"'], check=True, capture_output=True)

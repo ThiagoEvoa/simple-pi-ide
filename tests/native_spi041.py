@@ -125,7 +125,7 @@ def main():
 
         observe('native window', lambda t: 'SPI041 project' in t)
         action('click', 'SPI041 project')
-        action('click', 'New Chat')
+        action('click', 'New Chat in SPI041 project')
         observe('Pi default preview ready', lambda t: 'Next prompt model: spi041-local/reasoner' in t
                 and 'Next thinking: off' in t)
         draft('/m')

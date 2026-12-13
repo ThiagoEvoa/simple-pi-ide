@@ -137,7 +137,7 @@ for line in sys.stdin:
                     wait_for(lambda: label in tree(), 'draft ' + label)
                 def new_chat(project):
                     click(project)
-                    click('New Chat')
+                    click(f'New Chat in {project}')
                     wait_for(lambda: 'Effective working path: Not ready' not in tree(), 'working context')
                     wait_for(lambda: 'Next prompt model: ' in tree(), 'read-only defaults preview completed')
                 def active(label):

@@ -14,19 +14,19 @@ pub(super) struct DraftStore {
 
 pub(super) type DraftBytes = Arc<DraftStore>;
 
-pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) {
+pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) -> Result<(), ()> {
     // The quit hook awaits a final flush. Pending writers take this same lock.
     if latest
         .restore_failed
         .load(std::sync::atomic::Ordering::Acquire)
     {
-        return;
+        return Err(());
     }
     let _writer = latest.writer.lock().unwrap();
     // Do not hold the UI snapshot lock during disk I/O.
     let bytes = latest.latest.lock().unwrap().clone();
     if bytes.is_empty() {
-        return;
+        return Ok(());
     }
     let result = (|| -> std::io::Result<()> {
         use std::io::Write;
@@ -43,9 +43,9 @@ pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) {
         file.sync_all()?;
         std::fs::rename(temporary, state.join("drafts.json"))
     })();
-    if let Err(error) = result {
+    result.map_err(|error| {
         eprintln!("Could not save chat drafts: {error}");
-    }
+    })
 }
 
 impl RootView {
@@ -120,30 +120,39 @@ impl RootView {
         }
     }
 
+    pub(super) fn cache_drafts(&self) -> bool {
+        let mut rows = Vec::new();
+        for (project, chats) in &self.chats {
+            for chat in chats
+                .iter()
+                .filter(|c| c.history_key.is_none() && !c.deleting)
+            {
+                rows.push(json!({"order": chat.id, "project": project, "message": chat.message, "title": chat.title,
+                    "cwd": chat.working_context.as_ref().and_then(|c| c.as_ref().ok()).map(|c| &c.path)}));
+            }
+        }
+        // Stable ordering prevents unrelated UI notifications from writing.
+        rows.sort_by_key(|row| row["order"].as_u64().unwrap_or(0));
+        let bytes = serde_json::to_vec_pretty(&rows).expect("JSON draft values");
+        let mut pending = self.draft_bytes.latest.lock().unwrap();
+        if *pending == bytes {
+            return false;
+        }
+        *pending = bytes;
+        true
+    }
+
     pub(super) fn watch_drafts(&self, cx: &mut Context<Self>) {
         let latest = self.draft_bytes.clone();
         cx.observe(&cx.entity(), move |this, _, cx| {
             if latest.restore_failed.load(std::sync::atomic::Ordering::Acquire) { return; }
-            let mut rows = Vec::new();
-            for (project, chats) in &this.chats {
-                for chat in chats.iter().filter(|c| c.history_key.is_none()) {
-                    rows.push(json!({"order": chat.id, "project": project, "message": chat.message, "title": chat.title,
-                        "cwd": chat.working_context.as_ref().and_then(|c| c.as_ref().ok()).map(|c| &c.path)}));
-                }
-            }
-            // Stable ordering prevents unrelated UI notifications from writing.
-            rows.sort_by_key(|row| row["order"].as_u64().unwrap_or(0));
-            let bytes = serde_json::to_vec_pretty(&rows).expect("JSON draft values");
-            let mut pending = latest.latest.lock().unwrap();
-            if *pending == bytes { return; }
-            *pending = bytes;
-            drop(pending);
+            if !this.cache_drafts() { return; }
             let latest = latest.clone();
             let state = this.state_dir.clone();
             cx.background_spawn(async move {
                 // Serialize writers and read the newest snapshot under the same
                 // lock, so a delayed task cannot overwrite newer input.
-                write_drafts(&state, &latest);
+                let _ = write_drafts(&state, &latest);
             }).detach();
         }).detach();
     }
@@ -190,15 +199,11 @@ impl RootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(ix) = self
-            .projects
-            .iter()
-            .position(|p| p.path == project && p.is_available())
-        else {
+        let Some(ix) = self.group_for_path(project) else {
             return;
         };
         if self.resume_pending { return; }
-        self.select_project(ix, cx);
+        self.select_group(ix, cx);
         self.open_sidebar_session(project.to_path_buf(), row, window, cx);
     }
 }
