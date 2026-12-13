@@ -974,8 +974,8 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
 
     let opened = read_a11y_texts(cx, entity);
     assert!(
-        opened.iter().any(|text| text == "project-a · Unsent chat"),
-        "draft should open in project A context: {opened:?}"
+        opened.iter().any(|text| text == "Unsent chat 1"),
+        "draft should open in project A context with its synced name: {opened:?}"
     );
     let canonical_first = std::fs::canonicalize(&first).expect("fixture project A canonicalizes");
     assert!(
@@ -993,7 +993,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
         "the editable composer should be labeled for accessibility: {opened:?}"
     );
     assert!(
-        opened.iter().any(|text| text == "Unsent chat"),
+        opened.iter().any(|text| text == "Unsent chat 1"),
         "draft should appear under project A in the sidebar: {opened:?}"
     );
     assert!(
@@ -1163,7 +1163,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     settle_for_a11y(cx, &mut vctx);
     let switched = read_a11y_texts(cx, entity);
     assert!(
-        switched.iter().any(|text| text == "Unsent chat"),
+        switched.iter().any(|text| text == "Unsent chat 1"),
         "A's unsent draft remains in its project sidebar context: {switched:?}"
     );
     assert!(
@@ -9347,11 +9347,12 @@ async fn spi042_new_uses_selected_project_and_allocates_one_unsent_worktree(
     assert!(output.status.success());
     assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), head);
     assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
-    // The fresh chat belongs to the selected project: its header names it.
+    // The fresh chat belongs to the selected project: header and sidebar
+    // render the same chat name.
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
-            .any(|t| t == "disposable-project · Unsent chat")
+            .any(|t| t == "Unsent chat 3")
     );
     assert!(vctx.debug_bounds("unsent-chat-2").is_some());
     assert!(vctx.debug_bounds("unsent-chat-3").is_none());

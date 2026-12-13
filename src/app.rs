@@ -481,6 +481,19 @@ impl RunState {
 }
 
 impl Chat {
+    /// The chat name rendered in the sidebar and the chat header. Both must
+    /// stay in sync: the renamed title when set, otherwise the default
+    /// "Unsent chat {n}" / "Chat {n}" derived from the chat id.
+    fn name(&self) -> String {
+        self.title.clone().unwrap_or_else(|| {
+            format!(
+                "{} {}",
+                if self.messages.is_empty() { "Unsent chat" } else { "Chat" },
+                self.id + 1
+            )
+        })
+    }
+
     fn empty(id: u64, cx: &mut Context<RootView>) -> Self {
         Chat {
             id,
@@ -2198,7 +2211,7 @@ impl RootView {
                 .child(
                     div().flex().flex_none().items_center().gap_2()
                         .child(div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
-                            .child(text!(format!("{} · {}", project_name, chat.title.as_deref().unwrap_or(if has_messages { "Chat" } else { "Unsent chat" })))))
+                            .child(text!(chat.name())))
                         .child(self.rename_control(chat, cx))
                         .child(self.delete_control(chat, cx)),
                 )
@@ -2723,7 +2736,7 @@ impl RootView {
                                         let keyboard_owner = owner.clone();
                                         let selected = self.selected_chat.as_ref()
                                             .is_some_and(|(path, selected_id)| path == &owner && *selected_id == id);
-                                        let label = chat.title.clone().unwrap_or_else(|| format!("{} {}", if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }, id + 1));
+                                        let label = chat.name();
                                         let title = format!("{label} in {}", project.name);
                                         // Read the owning chat even when another project/chat is
                                         // selected. Checking counts as activity, but a dismissed
@@ -2747,10 +2760,7 @@ impl RootView {
                                             .when(selected, |row| row
                                                 .bg(rgb(0x454851))
                                                 .border_color(rgb(TEXT_PRIMARY)))
-                                            .when(chat.title.is_some(), |row| row.child(div().flex_1().min_w_0().truncate().child(text!(label))))
-                                            .when(chat.title.is_none(), |row| row
-                                                .child(text!(if chat.messages.is_empty() { "Unsent chat" } else { "Chat" }))
-                                                .child(text!(format!(" {}", id + 1))))
+                                            .child(div().flex_1().min_w_0().truncate().child(text!(label)))
                                             .when_some(activity, |row, activity| row.child(
                                                 div()
                                                     .text_xs()
