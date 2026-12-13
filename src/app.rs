@@ -131,6 +131,16 @@ pub const WINDOW_TITLE: &str = "Simple Pi IDE";
 /// The app-local state file name inside the state directory (SPI-010).
 const STATE_FILE_NAME: &str = "projects.json";
 
+/// The bin icon drawn at the end of each sidebar project row (vendored from
+/// the user-supplied trash-can-outline.svg); GPUI tints it with the element's
+/// text color.
+const TRASH_ICON_SVG: &[u8] = include_bytes!("../assets/trash-can-outline.svg");
+
+/// The plus icon drawn beside the sidebar's "Projects" header as the Add
+/// Project action (vendored from the user-supplied plus.svg); GPUI tints it
+/// with the element's text color.
+const PLUS_ICON_SVG: &[u8] = include_bytes!("../assets/plus.svg");
+
 // Current dark-shell palette. GPUI itself supplies no application theme;
 // required labels must not fall back to its default black foreground.
 const TEXT_PRIMARY: u32 = 0xd7dade;
@@ -2581,9 +2591,11 @@ impl RootView {
 
     /// Sidebar entries for the added projects. The selected entry is
     /// highlighted; each project name carries a unique [`ElementId`] so every
-    /// row keeps its own accessibility node. Missing directories retain their
-    /// saved path and display an unavailable state. Each row also exposes its
-    /// own Remove Project action, which updates only the saved project list.
+    /// row keeps its own accessibility node. An available directory is
+    /// identified by its folder name alone; a missing directory additionally
+    /// shows its saved path and an unavailable state. The row ends with a bin
+    /// icon carrying the established accessible "Remove Project" name, which
+    /// updates only the saved project list.
     fn project_entries(&self, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
         self.projects
             .iter()
@@ -2613,15 +2625,69 @@ impl RootView {
                             .cursor_pointer()
                             .flex()
                             .flex_col()
-                            .flex_none()
                             .child(
-                                text!(project.name.clone()).with_id(ElementId::Integer(ix as u64)),
-                            )
-                            .child(
+                                // The name row: the folder name fills the
+                                // row and the bin icon ends it, vertically
+                                // centered against the name line.
                                 div()
-                                    .child(text!(saved_path))
-                                    .debug_selector(move || format!("project-path-{ix}")),
+                                    .w_full()
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .child(
+                                                text!(project.name.clone())
+                                                    .with_id(ElementId::Integer(ix as u64)),
+                                            ),
+                                    )
+                                    // The bin icon keeps the established
+                                    // accessible "Remove Project" name; its
+                                    // click must not also select the project
+                                    // behind it.
+                                    .child(
+                                        div()
+                                            .flex_none()
+                                            // The name's line box carries more
+                                            // empty space above the glyphs
+                                            // than below them, so exact box
+                                            // centering reads as the icon
+                                            // floating high; nudge it onto the
+                                            // name's visual center.
+                                            .mt(px(2.))
+                                            .cursor_pointer()
+                                            .child(
+                                                gpui::svg()
+                                                    .data(TRASH_ICON_SVG)
+                                                    .size(px(16.))
+                                                    .text_color(rgb(TEXT_SECONDARY)),
+                                            )
+                                            .id(format!("remove-project-{ix}"))
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Remove Project")
+                                            .debug_selector(|| "remove-project-control".to_string())
+                                            .on_click(cx.listener(move |this, _, _window, cx| {
+                                                cx.stop_propagation();
+                                                this.remove_project(&path, cx);
+                                            })),
+                                    ),
                             )
+                            // The folder name is the row's only project
+                            // identifier; the entire saved path is shown
+                            // solely on unavailable entries (SPI-012), so an
+                            // available project is never labelled by its full
+                            // path.
+                            .when(!available, |entry| {
+                                entry.child(
+                                    div()
+                                        .child(text!(saved_path))
+                                        .debug_selector(move || format!("project-path-{ix}")),
+                                )
+                            })
                             .when(!available, |entry| {
                                 entry.child(
                                     div().child(text!("Project unavailable")).debug_selector(
@@ -2717,18 +2783,6 @@ impl RootView {
                                     }),
                             ),
                     )
-                    .child(
-                        div()
-                            .cursor_pointer()
-                            .text_xs()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(text!("Remove Project"))
-                            .id(format!("remove-project-{ix}"))
-                            .debug_selector(|| "remove-project-control".to_string())
-                            .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.remove_project(&path, cx);
-                            })),
-                    )
             })
             .collect()
     }
@@ -2780,7 +2834,8 @@ impl Render for RootView {
             .bg(rgb(0x1e1f22))
             .child(
                 // Sidebar: the project list (SPI-009) and the Add Project
-                // action.
+                // action, rendered as a plus icon beside the "Projects"
+                // header.
                 div()
                     .w(px(260.0))
                     .h_full()
@@ -2794,23 +2849,48 @@ impl Render for RootView {
                     .border_r_1()
                     .border_color(rgb(0x33343a))
                     .child(
+                        // The sidebar header: the "Projects" label with the
+                        // Add Project action as a plus icon beside it, drawn
+                        // the same way as the bin icon on project rows.
                         div()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(text!("Projects")),
-                    )
-                    .child(
-                        // "Add Project" action: opens the system folder picker
-                        // for one existing directory. `.id(..)` makes the div
-                        // stateful so the fluent `on_click` is available.
-                        div()
-                            .cursor_pointer()
-                            .text_sm()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(text!("Add Project"))
-                            .id("add-project")
-                            .on_click(cx.listener(|this, _, _window, cx| this.add_project(cx))),
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(text!("Projects")),
+                            )
+                            // The icon keeps the established accessible
+                            // "Add Project" name and the "add-project" id;
+                            // `.id(..)` makes the div stateful so the fluent
+                            // `on_click` is available.
+                            .child(
+                                div()
+                                    .flex_none()
+                                    // Same line-box asymmetry as the project
+                                    // rows: exact box centering reads as the
+                                    // icon floating high against the header
+                                    // text, so nudge it onto the visual center.
+                                    .mt(px(2.))
+                                    .cursor_pointer()
+                                    .child(
+                                        gpui::svg()
+                                            .data(PLUS_ICON_SVG)
+                                            .size(px(16.))
+                                            .text_color(rgb(TEXT_SECONDARY)),
+                                    )
+                                    .id("add-project")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Add Project")
+                                    .debug_selector(|| "add-project-control".to_string())
+                                    .on_click(cx.listener(
+                                        |this, _, _window, cx| this.add_project(cx),
+                                    )),
+                            ),
                     )
                     .child(if self.projects.is_empty() {
                         div()

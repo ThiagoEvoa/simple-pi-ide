@@ -1557,21 +1557,43 @@ async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestA
     let fixture = DisposableFixture::create();
     let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
     let header = vctx.debug_bounds("project-entry-0").unwrap();
-    let path = vctx.debug_bounds("project-path-0").unwrap();
-    let chat = vctx.debug_bounds("unsent-chat-0").unwrap();
+    // An available project is labelled by its folder name alone; the entire
+    // saved path must not appear on its row.
     assert!(
-        path.bottom() <= header.bottom(),
-        "wrapped path must be contained: {path:?} vs {header:?}"
+        vctx.debug_bounds("project-path-0").is_none(),
+        "available project must not show its entire path"
     );
+    let chat = vctx.debug_bounds("unsent-chat-0").unwrap();
     assert!(header.bottom() <= chat.top(), "chat must follow header");
 
-    let b = fixture.root().join("another-project-with-a-long-name");
+    let segment = "another project with a very long name";
+    let b = fixture
+        .root()
+        .join(segment)
+        .join(segment)
+        .join(segment)
+        .join(segment);
     std::fs::create_dir_all(&b).unwrap();
     window
         .update(cx, |root, _, cx| root.add_project(cx))
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![b.clone()]));
-    std::fs::remove_dir(&b).unwrap();
+    std::fs::remove_dir_all(&b).unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    // A third unavailable project keeps the sidebar list overflowing after the
+    // Projects header and its add control were merged into one row, so the
+    // scroll assertions below still exercise a genuinely scrollable region.
+    let c = fixture
+        .root()
+        .join(segment)
+        .join(segment)
+        .join("yet another project with a very long name");
+    std::fs::create_dir_all(&c).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![c.clone()]));
+    std::fs::remove_dir_all(&c).unwrap();
     settle_for_a11y(cx, &mut vctx);
     // Restore A so its draft and New Chat footer are both present while the
     // unavailable B entry wraps below it.
@@ -1579,7 +1601,12 @@ async fn sidebar_headers_contain_wrapped_paths_before_chat_labels(cx: &mut TestA
     vctx.simulate_click(row.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let b_header = vctx.debug_bounds("project-entry-1").unwrap();
+    let b_path = vctx.debug_bounds("project-path-1").unwrap();
     let unavailable = vctx.debug_bounds("project-unavailable-1").unwrap();
+    assert!(
+        b_path.bottom() <= b_header.bottom(),
+        "wrapped saved path must be contained: {b_path:?} vs {b_header:?}"
+    );
     assert!(
         unavailable.bottom() <= b_header.bottom(),
         "unavailable state belongs inside the growing header"
