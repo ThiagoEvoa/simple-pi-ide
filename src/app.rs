@@ -62,7 +62,7 @@ use gpui::{
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
     WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, text,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use unicode_segmentation::UnicodeSegmentation;
@@ -154,6 +154,10 @@ const STATE_FILE_NAME: &str = "projects.json";
 /// the user-supplied trash-can-outline.svg); GPUI tints it with the element's
 /// text color.
 const TRASH_ICON_SVG: &[u8] = include_bytes!("../assets/trash-can-outline.svg");
+
+/// User-supplied disclosure icons for the project's session list.
+const CHEVRON_RIGHT_ICON_SVG: &[u8] = include_bytes!("../assets/chevron-right.svg");
+const CHEVRON_DOWN_ICON_SVG: &[u8] = include_bytes!("../assets/chevron-down.svg");
 
 /// The plus icon drawn beside the sidebar's "Projects" header as the Add
 /// Project action (vendored from the user-supplied plus.svg); GPUI tints it
@@ -362,6 +366,8 @@ impl Project {
 /// never reopens a selected chat.
 pub struct RootView {
     projects: Vec<Project>,
+    // Runtime-only, keyed by path so removing another project cannot shift it.
+    collapsed_projects: HashSet<PathBuf>,
     selected: Option<usize>,
     state_dir: PathBuf,
     chats: HashMap<PathBuf, Vec<Chat>>,
@@ -1382,6 +1388,7 @@ impl RootView {
         });
         let mut view = Self {
             projects,
+            collapsed_projects: HashSet::new(),
             pi_launch,
             pi_checks,
             _pi_lifecycle: [closed, quit],
@@ -1576,6 +1583,7 @@ impl RootView {
             return;
         }
         let path = project.path.clone();
+        self.collapsed_projects.remove(&path);
         let id = self.next_chat_id;
         self.next_chat_id += 1;
         self.chats
@@ -1633,6 +1641,7 @@ impl RootView {
             return;
         };
         self.projects.remove(index);
+        self.collapsed_projects.remove(path);
         // Removing B is not a switch away from A. Only the owning context's
         // removal ends the active editor; preserve A's selection/preedit too.
         if self
@@ -1689,6 +1698,18 @@ impl RootView {
         }
         self.reset_composer_selection();
         cx.notify();
+    }
+
+    /// Toggle only sidebar visibility; chats and their ongoing runs stay alive.
+    fn toggle_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(project) = self.projects.get(ix) else {
+            return;
+        };
+        let path = project.path.clone();
+        if !self.collapsed_projects.remove(&path) {
+            self.collapsed_projects.insert(path);
+        }
+        self.select_project(ix, cx);
     }
 
     /// Restore the project's last selected draft, without creating or running
@@ -3083,8 +3104,8 @@ impl RootView {
         }
     }
 
-    /// Sidebar entries for the added projects. The selected entry is
-    /// highlighted; each project name carries a unique [`ElementId`] so every
+    /// Sidebar entries for the added projects. Session rows have distinct
+    /// rounded backgrounds; each project name carries a unique [`ElementId`] so every
     /// row keeps its own accessibility node. An available directory is
     /// identified by its folder name alone; a missing directory additionally
     /// shows its saved path and an unavailable state. The row ends with a bin
@@ -3098,7 +3119,8 @@ impl RootView {
             .enumerate()
             .map(|(ix, project)| {
                 let path = project.path.clone();
-                let mut entry = div()
+                let expanded = !self.collapsed_projects.contains(&path);
+                let entry = div()
                     .w_full()
                     .px_2()
                     .py_1()
@@ -3108,9 +3130,6 @@ impl RootView {
                     .flex_none()
                     .items_start()
                     .gap_1();
-                if self.selected == Some(ix) {
-                    entry = entry.bg(rgb(0x33343a));
-                }
                 let available = project.is_available();
                 let saved_path = project.path.display().to_string();
                 entry
@@ -3131,6 +3150,13 @@ impl RootView {
                                     .flex_row()
                                     .items_center()
                                     .gap_2()
+                                    .child(
+                                        gpui::svg()
+                                            .data(if expanded { CHEVRON_DOWN_ICON_SVG } else { CHEVRON_RIGHT_ICON_SVG })
+                                            .size(px(16.))
+                                            .flex_none()
+                                            .text_color(rgb(TEXT_SECONDARY)),
+                                    )
                                     .child(
                                         div()
                                             .flex_1()
@@ -3224,17 +3250,30 @@ impl RootView {
                                 )
                             })
                             .id(format!("project-entry-{ix}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(format!("{} sessions", project.name))
+                            .aria_expanded(expanded)
+                            .tab_index(0).tab_stop(true)
+                            .focus_visible(|style| style.bg(rgb(0x454851)))
+                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.toggle_project(ix, cx);
+                                    cx.stop_propagation();
+                                }
+                            }))
                             .debug_selector(move || format!("project-entry-{ix}"))
                             .on_click(cx.listener(move |this, _, _window, cx| {
-                                this.select_project(ix, cx);
+                                this.toggle_project(ix, cx);
                             })),
                     )
-                    .child(
+                    .when(expanded, |entry| entry.child(
                         div()
                             .flex()
                             .flex_col()
                             .w_full()
                             .flex_none()
+                            .pl_4()
+                            .gap_1()
                             .id(format!("project-chats-{ix}"))
                             .role(gpui::accesskit::Role::TabList)
                             .aria_label(format!("{} chats", project.name))
@@ -3265,16 +3304,16 @@ impl RootView {
                                             .flex_none()
                                             .w_full()
                                             .px_2()
-                                            .py_1()
+                                            .py(px(2.))
                                             .flex()
-                                            .rounded_sm()
-                                            .border_l_2()
-                                            .border_color(rgb(0x33343a))
+                                            .rounded_md()
+                                            .border_1().border_color(gpui::rgba(0x00000000))
+                                            .bg(rgb(0x2f3138))
+                                            .hover(|style| style.bg(rgb(0x3a3d44)))
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .cursor_pointer()
                                             .when(selected, |row| row
-                                                .bg(rgb(0x454851))
-                                                .border_color(rgb(TEXT_PRIMARY)))
+                                                .bg(rgb(0x454851)))
                                             .child(div().flex_1().min_w_0().truncate().child(text!(label)))
                                             .when_some(activity, |row, activity| row.child(
                                                 div()
@@ -3311,14 +3350,17 @@ impl RootView {
                                 let owner = project.path.clone();
                                 let keyboard_owner = owner.clone();
                                 let keyboard_row = row.clone();
-                                div().flex_none().px_2().py_1().text_color(rgb(TEXT_PRIMARY))
+                                div().flex_none().w_full().px_2().py(px(2.)).rounded_md()
+                                    .border_1().border_color(gpui::rgba(0x00000000))
+                                    .bg(rgb(0x2f3138)).text_color(rgb(TEXT_PRIMARY))
+                                    .hover(|style| style.bg(rgb(0x3a3d44)))
                                     .id(format!("saved-session-{ix}-{index}"))
                                     .debug_selector(move || format!("saved-session-{ix}-{index}"))
                                     .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
                                     .tab_index(0).tab_stop(true).cursor_pointer()
-                                    .focus_visible(|s| s.bg(rgb(0x454851)))
+                                    .focus_visible(|s| s.border_color(rgb(TEXT_PRIMARY)))
                                     .flex().flex_col()
-                                    .child(text!(row.title.clone()))
+                                    .child(div().w_full().min_w_0().truncate().child(text!(row.title.clone())))
                                     .when_some(self.sidebar_resume_status(&project.path, &row), |view, status| view.child(
                                         div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(text!(status))
                                     ))
@@ -3330,7 +3372,7 @@ impl RootView {
                                         }
                                     }))
                             })),
-                    )
+                    ))
             })
             .collect()
     }

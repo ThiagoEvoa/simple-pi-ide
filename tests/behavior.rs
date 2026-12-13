@@ -1781,6 +1781,10 @@ async fn multiple_unsent_chats_restore_exact_drafts_through_sidebar_selection(
     // Returning by the project header restores A's selected first chat, not
     // merely the most recently created chat. B retains its own association.
     click_sidebar_item(cx, &mut vctx, "project-entry-0");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("unsent-chat-0").is_none());
+    // The header now also collapses A; expand it again before inspecting rows.
+    click_sidebar_item(cx, &mut vctx, "project-entry-0");
     assert_composer_text_and_caret(
         cx,
         &mut vctx,
@@ -5079,6 +5083,17 @@ async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with
             ] {
                 click_sidebar_item(cx, &mut vctx, selector);
                 settle_for_a11y(cx, &mut vctx);
+                // Header navigation also toggles visibility. Restore expanded
+                // rows so the next step can exercise chat-row navigation.
+                let hidden_row = match selector {
+                    "project-entry-0" => Some("unsent-chat-0"),
+                    "project-entry-1" => Some("unsent-chat-1"),
+                    _ => None,
+                };
+                if hidden_row.is_some_and(|row| vctx.debug_bounds(row).is_none()) {
+                    click_sidebar_item(cx, &mut vctx, selector);
+                    settle_for_a11y(cx, &mut vctx);
+                }
                 let visible = read_a11y_texts(cx, *window);
                 let answer = format!("{owner}-first {owner}-second {owner}-last.");
                 assert_eq!(
@@ -11384,6 +11399,101 @@ async fn sidebar_opens_sessions_without_a_resume_button(cx: &mut TestAppContext)
     spi030_click(cx, &mut vctx, "saved-session-0-0");
     assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
     assert!(vctx.debug_bounds("new-chat-action").is_some());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn project_name_row_toggles_all_sessions_without_losing_the_active_draft(
+    cx: &mut TestAppContext,
+) {
+    fn assert_expanded(cx: &mut TestAppContext, window: gpui::AnyWindowHandle, expected: bool) {
+        let json = cx
+            .update_window(window, |_, w, _| w.debug_a11y_tree_json())
+            .unwrap()
+            .unwrap();
+        let tree: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let row = tree["nodes"]
+            .as_object()
+            .unwrap()
+            .values()
+            .find(|node| node["element_id"] == "Name(\"project-entry-0\")")
+            .unwrap();
+        assert_eq!(row["aria"]["expanded"], expected);
+    }
+
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    settle_for_a11y(cx, &mut vctx);
+    assert_expanded(cx, *window, true);
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    assert!(vctx.debug_bounds("saved-session-0-0").is_some());
+
+    spi030_click(cx, &mut vctx, "project-entry-0");
+    assert_expanded(cx, *window, false);
+    assert!(
+        vctx.debug_bounds("unsent-chat-0").is_none(),
+        "collapsed project hides drafts"
+    );
+    assert!(
+        vctx.debug_bounds("saved-session-0-0").is_none(),
+        "collapsed project hides saved sessions"
+    );
+    assert!(
+        vctx.debug_bounds("chat-composer").is_some(),
+        "collapse does not close the active chat"
+    );
+
+    spi030_click(cx, &mut vctx, "project-entry-0");
+    assert_expanded(cx, *window, true);
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    assert!(vctx.debug_bounds("saved-session-0-0").is_some());
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+
+    spi030_click(cx, &mut vctx, "project-entry-0");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
+    assert_expanded(cx, *window, true);
+    assert!(vctx.debug_bounds("unsent-chat-0").is_some());
+    assert!(
+        vctx.debug_bounds("unsent-chat-1").is_some(),
+        "new chat reveals the project's sessions"
+    );
+    assert!(vctx.debug_bounds("saved-session-0-0").is_some());
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn sidebar_sessions_are_indented_and_separated(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi031_history(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
+    let project = vctx.debug_bounds("project-entry-0").unwrap();
+    let first = vctx.debug_bounds("unsent-chat-0").unwrap();
+    let second = vctx.debug_bounds("unsent-chat-1").unwrap();
+    let saved = vctx.debug_bounds("saved-session-0-0").unwrap();
+    assert!(
+        first.left() >= project.left() + gpui::px(16.),
+        "sessions are indented under their project"
+    );
+    assert!(
+        second.top() >= first.bottom() + gpui::px(4.),
+        "draft sessions have a visible gap"
+    );
+    assert!(
+        saved.top() >= second.bottom() + gpui::px(4.),
+        "saved sessions use the same separation"
+    );
+    assert_eq!(first.left(), saved.left());
+    assert_eq!(first.right(), saved.right());
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
