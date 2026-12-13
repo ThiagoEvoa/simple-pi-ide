@@ -137,7 +137,7 @@ def main():
                                 '-e', 'tell application "System Events" to key code 36'],
                                check=True, capture_output=True)
                 observe('A future thinking changed, current response remains off', lambda t:
-                        'Next thinking: high' in t and 'Pi · spi028-local/reasoner · thinking off' in t
+                        'Next thinking: high' in t and 'Pi' in t.splitlines()
                         and 'A1 response from reasoner' in t and 'thinking high' not in t)
                 inbox('A1', 'reasoner', 'off')
                 action('click', 'Chat 2 in SPI028 project B')
@@ -152,8 +152,8 @@ def main():
                         'Pi response complete.' in t and 'Next thinking: high' in t)
                 send('A2')
                 observe('A second response captures high, first label remains off', lambda t:
-                        'A2 response from reasoner' in t and 'Pi · spi028-local/reasoner · thinking high' in t
-                        and 'Pi · spi028-local/reasoner · thinking off' in t)
+                        'A2 response from reasoner' in t and 'Pi' in t.splitlines()
+                        and 'Pi' in t.splitlines())
                 inbox('A2', 'reasoner', 'high')
                 if not args.actual_pi:
                     # Hold an external support response, select a newer model,
@@ -178,7 +178,7 @@ def main():
                 action('click', 'Use spi028-local/plain for next prompt')
                 observe('plain cannot silently replace high with off', lambda t:
                         'Next thinking unavailable: high' in t and 'Next prompt model: spi028-local/plain' in t
-                        and 'Pi · spi028-local/reasoner · thinking high' in t)
+                        and 'Pi' in t.splitlines())
                 action('click', 'Choose next prompt thinking')
                 tree = observe('plain support queried from Pi: only off', lambda t:
                                'Use thinking off for next prompt' in t)
@@ -202,7 +202,7 @@ def main():
                 action('click', 'Use thinking off for next prompt')
                 action('click', 'Send')
                 observe('explicit off permits plain next turn', lambda t:
-                        'A3 response from plain' in t and 'Pi · spi028-local/plain · thinking off' in t)
+                        'A3 response from plain' in t and 'Pi' in t.splitlines())
                 delivered = inbox('A3', 'plain', 'off')
                 if args.actual_pi:
                     assert 'SPI028 A1' in str(delivered['messages']) and 'SPI028 A2' in str(delivered['messages'])

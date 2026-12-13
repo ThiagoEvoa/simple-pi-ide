@@ -142,7 +142,17 @@ def main():
                     action('click', 'New Chat')
                     observe(f'{owner} context ready', lambda t: 'Shared · isolation unavailable' in t)
                     type_text(f'SPI024 run {owner}')
-                    action('click', 'Send')
+                    if owner == 'A':
+                        # Exercise the native editor shortcuts, not AX Send.
+                        key(123)  # left
+                        key(124)  # right
+                        key(0, ' using command down')  # select all
+                        key(8, ' using command down')  # copy
+                        assert subprocess.check_output(['/usr/bin/pbpaste'], text=True) == f'SPI024 run {owner}'
+                        key(9, ' using command down')  # paste over selection
+                        key(36)  # Enter sends
+                    else:
+                        action('click', 'Send')
                     observe(f'{owner} active', lambda t: f'SPI024 sentinel {owner}' in t and 'Running…' in t)
                 action('click', ROWS['A'])
                 release('A-t1-chunk')

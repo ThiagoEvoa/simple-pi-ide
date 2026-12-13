@@ -5177,8 +5177,7 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
         assert!(initial.iter().any(|t| t == expected), "{initial:?}");
     }
     assert!(!fixture.root().join("inbox.json").exists());
-    let inspect = vctx.debug_bounds("inspect-pi-choices").unwrap();
-    vctx.simulate_click(inspect.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("cmd-i");
     settle_for_a11y(cx, &mut vctx);
     let offered = read_a11y_texts(cx, *window);
     for expected in [
@@ -5294,15 +5293,15 @@ async fn spi026_choices_are_keyboard_inspectable_without_changing_defaults(
     install_spi026_profile(&fixture, profile);
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    // From the composer, Shift-Tab reaches the read-only disclosure.
-    vctx.simulate_keystrokes("shift-tab space");
+    // Read-only diagnostics remain available without a footer disclosure.
+    vctx.simulate_keystrokes("cmd-i");
     settle_for_a11y(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
-            .any(|t| t == "Hide Pi choices")
+            .any(|t| t == "Pi available choices")
     );
-    vctx.simulate_keystrokes("tab end");
+    vctx.simulate_keystrokes("end");
     settle_for_a11y(cx, &mut vctx);
     let viewport = vctx.debug_bounds("pi-choices").unwrap();
     let last = vctx.debug_bounds("pi-choice-23").unwrap();
@@ -5356,10 +5355,12 @@ async fn spi027_picker_applies_available_model_to_prompt_and_labels_response(
     vctx.simulate_click(send.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let after = read_a11y_texts(cx, *window);
+    assert!(!after.iter().any(|text| text.starts_with("Pi · ")),
+        "answer headers show only Pi, not model/thinking metadata");
     assert!(
         after
             .iter()
-            .any(|t| t == "Pi · spi027-local/next-model · thinking off"),
+            .any(|t| t == "Pi"),
         "{after:?}"
     );
     let inbox: serde_json::Value = serde_json::from_slice(
@@ -5458,7 +5459,7 @@ async fn spi027_keyboard_browses_long_pi_catalog_and_only_confirm_changes_next_m
     install_spi026_profile(&fixture, profile);
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    vctx.simulate_keystrokes("shift-tab shift-tab shift-tab space tab end");
+    vctx.simulate_keystrokes("shift-tab shift-tab space tab end");
     settle_for_a11y(cx, &mut vctx);
     let viewport = vctx.debug_bounds("model-picker").unwrap();
     let last = vctx.debug_bounds("model-option-21").unwrap();
@@ -5701,7 +5702,7 @@ async fn spi028_thinking_picker_delivers_explicit_selection(cx: &mut TestAppCont
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
-            .any(|t| t == "Pi · spi028-local/reasoner · thinking high")
+            .any(|t| t == "Pi")
     );
     window
         .update(cx, |_, window, _| window.remove_window())
@@ -5777,6 +5778,10 @@ async fn spi028_model_specific_choices_keep_incompatible_intent_until_explicit_r
                 .any(|t| t.starts_with("Pi's selected thinking level is unavailable"))
         );
     }
+    // Send is outside the menu, so explicitly reopen before recovering.
+    let picker = vctx.debug_bounds("choose-next-thinking").unwrap();
+    vctx.simulate_click(picker.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
     let off = vctx.debug_bounds("thinking-option-0").unwrap();
     vctx.simulate_click(off.center(), gpui::Modifiers::none());
     let send = vctx.debug_bounds("send-message").unwrap();
@@ -7755,8 +7760,8 @@ async fn spi035_text_formats_keyboard_and_replaced_or_unsupported_targets(cx: &m
         if case == "dotless" {
             let composer = vctx.debug_bounds("chat-composer").unwrap();
             vctx.simulate_click(composer.center(), gpui::Modifiers::none());
-            // Inspect choices, thinking, model, then the actual file link.
-            vctx.simulate_keystrokes("shift-tab shift-tab shift-tab shift-tab enter");
+            // Thinking, model, then the actual file link.
+            vctx.simulate_keystrokes("shift-tab shift-tab shift-tab enter");
             settle_for_a11y(cx, &mut vctx);
         } else {
             let selector = Box::leak(format!("file-link-{name}").into_boxed_str());
@@ -9253,8 +9258,8 @@ async fn spi041_pointer_uses_same_pickers_preserves_newer_draft_and_chat_ownersh
     settle_for_a11y(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "slash-option-0");
     assert!(vctx.debug_bounds("model-picker").is_some());
-    // Pending picker/draft belong to this chat, not a second chat opened while
-    // it is visible. Returning retains its graphical selection flow.
+    // Clicking another chat dismisses the popup without losing the source
+    // command draft; returning requires explicitly reopening the picker.
     spi030_click(cx, &mut vctx, "new-chat-action");
     assert!(vctx.debug_bounds("model-picker").is_none());
     assert!(
@@ -9263,6 +9268,11 @@ async fn spi041_pointer_uses_same_pickers_preserves_newer_draft_and_chat_ownersh
             .any(|t| t == "Next prompt model: spi028-local/reasoner")
     );
     spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert!(vctx.debug_bounds("model-picker").is_none());
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "/model", 6);
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("ctrl-space enter");
+    settle_for_a11y(cx, &mut vctx);
     assert!(vctx.debug_bounds("model-picker").is_some());
     spi030_click(cx, &mut vctx, "model-option-1");
     assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
@@ -9275,12 +9285,14 @@ async fn spi041_pointer_uses_same_pickers_preserves_newer_draft_and_chat_ownersh
     settle_for_a11y(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "slash-option-1");
     assert!(vctx.debug_bounds("thinking-picker").is_some());
-    // If the user edits the composer while the picker is open, confirmation
-    // must not erase the newer draft as if it were the originating command.
+    // Clicking the editor dismisses the picker. Reopening from the trigger
+    // must preserve newer text rather than consuming the old slash command.
     spi030_click(cx, &mut vctx, "chat-composer");
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input("Keep this newer draft");
     settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("thinking-picker").is_none());
+    spi030_click(cx, &mut vctx, "choose-next-thinking");
     spi030_click(cx, &mut vctx, "thinking-option-2");
     assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this newer draft", 21);
     assert!(
@@ -10900,4 +10912,178 @@ async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut 
     );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn composer_grows_then_scrolls_without_consuming_transcript(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    let initial = vctx.debug_bounds("chat-composer").unwrap();
+    cx.simulate_input(*window, "first\nsecond\nthird\nfourth\nfifth\nsixth");
+    settle_for_a11y(cx, &mut vctx);
+    let grown = vctx.debug_bounds("chat-composer").unwrap();
+    assert!(
+        grown.size.height > initial.size.height,
+        "composer grows: {initial:?} -> {grown:?}"
+    );
+    let long = (0..60)
+        .map(|i| format!("line {i} 🙂\n"))
+        .collect::<String>();
+    // Replace the draft through native selection/input callbacks.
+    vctx.simulate_keystrokes("cmd-a");
+    cx.simulate_input(*window, &long);
+    settle_for_a11y(cx, &mut vctx);
+    let capped = vctx.debug_bounds("chat-composer").unwrap();
+    assert!(
+        capped.size.height <= gpui::px(310.),
+        "bounded composer: {capped:?}"
+    );
+    assert!(vctx.debug_bounds("chat-transcript").unwrap().size.height > gpui::px(0.));
+    let area = vctx.debug_bounds("composer-text-area").unwrap();
+    let bottom_index = window
+        .update(cx, |root, window, cx| {
+            root.character_index_for_point(
+                gpui::point(area.left() + gpui::px(4.), area.bottom() - gpui::px(8.)),
+                window,
+                cx,
+            )
+            .unwrap()
+        })
+        .unwrap();
+    assert!(
+        bottom_index > long.encode_utf16().count() / 2,
+        "typing reveals the tail, got UTF-16 index {bottom_index}"
+    );
+
+    cx.simulate_input(*window, &long);
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(
+        vctx.debug_bounds("chat-composer").unwrap().size.height,
+        capped.size.height
+    );
+    vctx.simulate_keystrokes("cmd-a backspace");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(
+        vctx.debug_bounds("chat-composer").unwrap().size.height,
+        initial.size.height
+    );
+}
+
+#[gpui::test]
+async fn composer_clipboard_and_vertical_arrows_edit_the_draft(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    cx.simulate_input(*window, "abcd\nabcd\nabcd");
+    vctx.simulate_keystrokes("up down");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "abcd\nabcd\nabcd", 14);
+    vctx.simulate_keystrokes("up left shift-up cmd-c");
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text()));
+    assert_eq!(copied.as_deref(), Some("d\nabc"));
+    vctx.simulate_keystrokes("cmd-a cmd-v");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "d\nabc", 5);
+    vctx.simulate_keystrokes("shift-enter");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "d\nabc\n", 6);
+    vctx.simulate_keystrokes("cmd-a cmd-x");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    vctx.simulate_keystrokes("cmd-v");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "d\nabc\n", 6);
+}
+
+#[gpui::test]
+async fn composer_enter_sends_the_prompt_without_adding_a_newline(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    let inbox: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("inbox.json")).expect("Enter delivers the prompt"),
+    )
+    .unwrap();
+    assert_eq!(inbox["message"], "Keep this retry draft");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn composer_footer_keeps_settings_inside_card_and_popup_above_text(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let card = vctx.debug_bounds("chat-composer").unwrap();
+    for selector in ["choose-next-model", "choose-next-thinking", "send-message"] {
+        let control = vctx.debug_bounds(selector).unwrap();
+        assert!(card.contains(&control.center()), "{selector} belongs inside composer");
+    }
+    let model = vctx.debug_bounds("choose-next-model").unwrap();
+    vctx.simulate_click(model.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let popup = vctx.debug_bounds("model-picker").unwrap();
+    assert!(popup.bottom() <= card.top(), "popup must not cover editor: {popup:?}, {card:?}");
+    vctx.simulate_keystrokes("escape");
+    assert!(!fixture.root().join("inbox.json").exists(), "settings do not send a prompt");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn folder_icon_opens_working_directory_without_expanding_context_or_touching_draft(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    assert_eq!(vctx.debug_bounds("working-context-details").unwrap().size.height, gpui::px(0.));
+    let folder = vctx.debug_bounds("open-working-folder").unwrap();
+    let rename = vctx.debug_bounds("rename-chat").unwrap();
+    assert!(folder.right() <= rename.left(), "folder sits beside rename");
+    assert!((folder.center().y - rename.center().y).abs() <= gpui::px(2.));
+    vctx.simulate_click(folder.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(cx.opened_path(), Some(fixture.project_dir().canonicalize().unwrap()),
+        "open the session directory itself, not its parent");
+    assert_eq!(vctx.debug_bounds("working-context-details").unwrap().size.height, gpui::px(0.));
+    vctx.simulate_keystrokes("space");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(vctx.debug_bounds("working-context-details").unwrap().size.height, gpui::px(0.));
+    assert!(!fixture.root().join("inbox.json").exists());
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn composer_pickers_dismiss_outside_without_changing_settings_or_blocking_clicks(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    for (trigger, popup) in [("choose-next-model", "model-picker"), ("choose-next-thinking", "thinking-picker")] {
+        let bounds = vctx.debug_bounds(trigger).unwrap();
+        vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds(popup).is_some());
+        // Clicking inside the menu header must not dismiss it.
+        let menu = vctx.debug_bounds(popup).unwrap();
+        vctx.simulate_click(gpui::point(menu.left() + gpui::px(10.), menu.top() + gpui::px(10.)), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds(popup).is_some());
+        let editor = vctx.debug_bounds("composer-text-area").unwrap();
+        vctx.simulate_click(editor.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds(popup).is_none());
+        vctx.simulate_input("x");
+        settle_for_a11y(cx, &mut vctx);
+        assert!(read_a11y_texts(cx, *window).iter().any(|text| text.contains('x') && text.contains("Keep this retry")), "outside click still focuses editor");
+        let bounds = vctx.debug_bounds(trigger).unwrap();
+        vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds(popup).is_some());
+        vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds(popup).is_none(), "trigger toggles closed, not reopened by outside handler");
+    }
+    assert!(!fixture.root().join("inbox.json").exists());
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|text| text == "Next prompt model: profile-provider/distinct-default"));
+    assert!(texts.iter().any(|text| text == "Next thinking: high"));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }

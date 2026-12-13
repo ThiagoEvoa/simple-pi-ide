@@ -89,6 +89,10 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
             })
             .unwrap();
         settle(cx, &mut vctx);
+        let send = vctx.debug_bounds("send-message").unwrap();
+        let stop = vctx.debug_bounds("stop-run").unwrap();
+        assert_eq!(send.center(), stop.center(), "stop replaces send in place");
+        assert!(vctx.debug_bounds("chat-composer").unwrap().contains(&stop.center()));
         let draft = "  exact e\u{301}🙂 A draft  ";
         click(&mut vctx, "chat-composer");
         vctx.simulate_input(draft);
@@ -103,8 +107,10 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         assert!(rendered.contains(reason), "{rendered}");
         assert!(rendered.contains("Nothing is sent, steered, or queued."));
         let a11y: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        // The reason is both visible text and the Send control's own accessible
-        // description, not only an unrelated label elsewhere in the window.
+        assert_eq!(vctx.debug_bounds("composer-activity-guidance").unwrap().size.height, px(0.),
+            "routine running/stopping guidance must not flash below the composer");
+        // Keep the reason in the Send control's accessible description without
+        // painting a redundant footer below the composer.
         assert!(a11y["nodes"].as_object().unwrap().values().any(|node| {
             node["element_id"] == "Name(\"send-message\")"
                 && node["aria"]["description"]
@@ -162,10 +168,12 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         assert!(contains_text(&rendered, draft), "{rendered}");
         assert!(!rendered.contains(reason));
         assert!(!fixture.root().join("inbox.json").exists(), "no auto-send");
-        // Suppression is scoped to the busy chat, not a global editing change:
-        // idle Enter retains its existing newline behavior and does not send.
+        assert!(vctx.debug_bounds("stop-run").is_none(), "idle restores send");
+        assert!(vctx.debug_bounds("send-message").is_some());
+        // Newline editing works both while busy and idle. Enter sends now;
+        // Shift-Enter inserts a newline without delivering the draft.
         click(&mut vctx, "chat-composer");
-        vctx.simulate_keystrokes("enter");
+        vctx.simulate_keystrokes("shift-enter");
         settle(cx, &mut vctx);
         assert!(contains_text(&tree(cx, *window), &format!("{draft}\n")));
         assert!(!fixture.root().join("inbox.json").exists());
@@ -196,4 +204,55 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
             .unwrap();
         cx.run_until_parked();
     }
+}
+
+/// Feed successive streaming snapshots through the production update path;
+/// observe actual rendered rows and pointer scrolling, not scroll calculations.
+#[gpui::test]
+async fn transcript_follows_updates_but_keeps_scrolled_history_readable(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let launch = PiLaunch::isolated(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), fixture.root().as_os_str().to_owned()),
+        ("PI_CODING_AGENT_DIR".into(), fixture.root().as_os_str().to_owned()),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window.update(cx, |root, _, cx| root.add_project(cx)).unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-action");
+    settle(cx, &mut vctx);
+    for count in [40, 50] {
+        window.update(cx, |root, _, cx| {
+            let chat = &mut root.chats.values_mut().next().unwrap()[0];
+            chat.replace_turn_entries(0, (0..count).map(|i| TranscriptEntry::Text(format!("Streamed message {i}"))).collect());
+            cx.notify();
+        }).unwrap();
+        settle(cx, &mut vctx);
+        let viewport = vctx.debug_bounds("chat-transcript").unwrap();
+        let last = vctx.debug_bounds(if count == 40 { "transcript-message-39" } else { "transcript-message-49" }).unwrap();
+        assert!(viewport.contains(&last.center()), "latest update must be visible: {last:?}, {viewport:?}");
+    }
+    let viewport = vctx.debug_bounds("chat-transcript").unwrap();
+    vctx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(10000.))),
+        modifiers: gpui::Modifiers::none(), touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    settle(cx, &mut vctx);
+    let first = vctx.debug_bounds("transcript-message-0").unwrap();
+    window.update(cx, |root, _, cx| {
+        let chat = &mut root.chats.values_mut().next().unwrap()[0];
+        chat.replace_turn_entries(0, (0..60).map(|i| TranscriptEntry::Text(format!("Streamed message {i}"))).collect());
+        chat.completed_pi = true;
+        cx.notify();
+    }).unwrap();
+    settle(cx, &mut vctx);
+    assert_eq!(vctx.debug_bounds("transcript-message-0").unwrap().origin, first.origin,
+        "new tokens must not pull the reader away from history");
+    assert!(vctx.debug_bounds("inspect-pi-choices").is_none(), "no three-dot footer control");
+    assert_eq!(vctx.debug_bounds("pi-run-complete").unwrap().size.height, px(0.), "no visible completion footer");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }

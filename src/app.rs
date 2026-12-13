@@ -80,6 +80,15 @@ gpui::actions!(
         SelectRight,
         SelectAll,
         HoldDraft,
+        SendPrompt,
+        InsertNewline,
+        CopyDraft,
+        CutDraft,
+        PasteDraft,
+        Up,
+        Down,
+        SelectUp,
+        SelectDown,
         SlashUp,
         SlashDown,
         SlashHome,
@@ -87,7 +96,13 @@ gpui::actions!(
         SlashActivate,
         SlashDismiss,
         SlashOpen,
+        InspectPiChoices,
         CancelSettingsPicker,
+        PickerConfirm,
+        PickerUp,
+        PickerDown,
+        PickerHome,
+        PickerEnd,
         StopRun,
         FocusNext,
         FocusPrevious,
@@ -140,6 +155,12 @@ const TRASH_ICON_SVG: &[u8] = include_bytes!("../assets/trash-can-outline.svg");
 /// Project action (vendored from the user-supplied plus.svg); GPUI tints it
 /// with the element's text color.
 const PLUS_ICON_SVG: &[u8] = include_bytes!("../assets/plus.svg");
+
+/// User-supplied folder icon for opening the session working directory.
+const FOLDER_ICON_SVG: &[u8] = include_bytes!("../assets/folder-outline.svg");
+
+/// User-supplied stop icon embedded in the binary for the active-run control.
+const STOP_ICON_SVG: &[u8] = include_bytes!("../assets/stop-circle.svg");
 
 /// The pencil icon drawn as the chat header's Rename chat action (vendored
 /// from the user-supplied pencil.svg); GPUI tints it with the element's text
@@ -366,6 +387,12 @@ pub struct RootView {
     quit_generation: u64,
     quit_focus: FocusHandle,
     composer_layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
+    // The composer text area grows with the draft to a maximum height, then
+    // scrolls internally; this handle tracks that scroll for caret visibility
+    // and hit-testing.
+    composer_scroll: gpui::ScrollHandle,
+    composer_reveal_caret: bool,
+    composer_goal_x: Option<gpui::Pixels>,
 }
 
 /// Runtime chat and Pi conversation. Activity/transcript state belongs here,
@@ -428,6 +455,7 @@ struct Chat {
     choices_scroll: gpui::ScrollHandle,
     choices_focus: FocusHandle,
     messages: Vec<ChatMessage>,
+    transcript_scroll: gpui::ScrollHandle,
     tool_details: HashMap<usize, ToolDetails>,
     files: files::Files,
     run_error: Option<TurnError>,
@@ -545,6 +573,7 @@ impl Chat {
             choices_scroll: gpui::ScrollHandle::new(),
             choices_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             messages: Vec::new(),
+            transcript_scroll: gpui::ScrollHandle::new(),
             tool_details: HashMap::new(),
             files: files::Files::new(),
             run_error: None,
@@ -663,8 +692,9 @@ impl Chat {
                     .position(|model| Some(model) == self.selected_model())
             })
             .unwrap_or(0);
+        // The popup's non-interactive header row occupies the first 28px.
         self.model_scroll
-            .set_offset(gpui::point(px(0.), -px(self.model_cursor as f32 * 28.)));
+            .set_offset(gpui::point(px(0.), -px((self.model_cursor as f32 + 1.) * 28.)));
     }
 
     fn align_thinking_cursor(&mut self) {
@@ -674,8 +704,9 @@ impl Chat {
             .iter()
             .position(|level| Some(level.as_str()) == self.selected_thinking())
             .unwrap_or(0);
+        // The popup's non-interactive header row occupies the first 28px.
         self.thinking_scroll
-            .set_offset(gpui::point(px(0.), -px(self.thinking_cursor as f32 * 28.)));
+            .set_offset(gpui::point(px(0.), -px((self.thinking_cursor as f32 + 1.) * 28.)));
     }
 
     fn thinking_levels(&self) -> Option<&[String]> {
@@ -690,6 +721,11 @@ impl Chat {
     }
 
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
+        // Follow streamed updates only while the reader is already at the
+        // tail; scrolling up to inspect history must not be interrupted.
+        if (self.transcript_scroll.offset().y + self.transcript_scroll.max_offset().y).abs() <= px(24.) {
+            self.transcript_scroll.scroll_to_bottom();
+        }
         self.files.dirty = true;
         self.messages.truncate(start);
         self.messages
@@ -710,54 +746,164 @@ impl Chat {
 }
 
 impl RootView {
-    fn render_model_picker(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn dismiss_picker_outside(&mut self, model: bool, point: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else { return; };
+        let Some(chat) = self.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id)) else { return; };
+        let (expanded, scroll) = if model {
+            (chat.model_picker_expanded, &chat.model_scroll)
+        } else {
+            (chat.thinking_picker_expanded, &chat.thinking_scroll)
+        };
+        // The trigger's outside handler already excludes the trigger. Also
+        // exclude its popup; everything else dismisses without consuming clicks.
+        if expanded && !scroll.bounds().contains(&point) {
+            self.dismiss_settings_pickers(cx);
+        }
+    }
+
+    fn dismiss_settings_pickers(&mut self, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self.chats.get_mut(path).and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+        {
+            chat.model_picker_expanded = false;
+            chat.thinking_picker_expanded = false;
+            chat.slash.picker_draft = None;
+            cx.notify();
+        }
+    }
+
+    /// Send control at the card's bottom-right. Stop mouse propagation so
+    /// clicking it never moves the caret in the text area.
+    fn render_composer_footer(
+        &self,
+        cx: &mut Context<Self>,
+        can_send: bool,
+        send_label: &'static str,
+        activity_reason: Option<&'static str>,
+        stop_control: Option<(bool, &'static str)>,
+    ) -> impl IntoElement {
+        div().w_full().flex_none().mt_2().flex().items_center().justify_end().gap_2()
+            .child(div().id("send-message")
+                .role(if stop_control.is_some() { gpui::Role::Group } else { gpui::Role::Button })
+                .aria_label(send_label)
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .tab_index(0).tab_stop(can_send)
+                .aria_description(activity_reason.unwrap_or(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" }))
+                .flex_none().size(px(28.)).rounded_full()
+                .flex().items_center().justify_center()
+                .bg(if can_send { rgb(0x3d6fe0) } else { rgb(0x3a3c42) })
+                .text_color(rgb(0xf2f3f5))
+                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .when(stop_control.is_none(), |view| view.child(text!("↑")))
+                .when_some(stop_control, |view, (enabled, description)| view.child(
+                    div().id("stop-run").role(gpui::Role::Button).aria_label("Stop")
+                        .aria_description(description).tab_index(0).tab_stop(enabled)
+                        .size_full().flex().items_center().justify_center().rounded_full()
+                        .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                        .child(gpui::svg().data(STOP_ICON_SVG).size(px(24.))
+                            .text_color(rgb(if enabled { TEXT_PRIMARY } else { TEXT_DISABLED })))
+                        .debug_selector(|| "stop-run".to_owned())
+                        .when(enabled, |button| button.cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| { this.stop_run(cx); cx.stop_propagation(); }))
+                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.stop_run(cx); cx.stop_propagation();
+                                }
+                            })))
+                ))
+                .debug_selector(|| "send-message".to_string())
+                .when(can_send, |button| button.cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                            this.send(cx);
+                            cx.stop_propagation();
+                        }
+                    }))))
+    }
+
+    fn render_model_trigger(
+        &self,
+        chat: &Chat,
+        cx: &mut Context<Self>,
+        label: &str,
+    ) -> impl IntoElement {
+        let expanded = chat.model_picker_expanded;
+        div().id("choose-next-model").role(gpui::Role::Button)
+            .aria_label("Choose next prompt model").aria_expanded(expanded)
+            .aria_description("Changes only this chat's future prompts, never its current response")
+            .tab_index(0).tab_stop(true).cursor_pointer()
+            .px_2().py_1().rounded_md().bg(rgb(0x2f3138)).text_color(rgb(TEXT_SECONDARY))
+            .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
+            .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+            .child(text!(label))
+            .debug_selector(|| "choose-next-model".to_owned())
+            .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                this.dismiss_picker_outside(true, event.position, cx);
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if expanded { this.dismiss_settings_pickers(cx); } else { this.toggle_model_picker(cx); }
+            }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.toggle_model_picker(cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn render_model_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let choices = chat.pi_selections.as_ref();
         let models = choices.map(|c| c.models.clone()).unwrap_or_default();
-        let expanded = chat.model_picker_expanded;
-        div().flex().flex_col()
-            .child(div().id("choose-next-model").role(gpui::Role::Button)
-                .aria_label("Choose next prompt model").aria_expanded(expanded)
-                .aria_description("Changes only this chat's future prompts, never its current response")
-                .tab_index(0).tab_stop(true).cursor_pointer()
-                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .child(text!(if expanded { "Hide models" } else { "Model…" }))
-                .debug_selector(|| "choose-next-model".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_model_picker(cx)))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.toggle_model_picker(cx);
+        let selected = chat.selected_model();
+        div().id("model-picker").role(gpui::Role::Group)
+            .aria_label("Available models for next prompt")
+            .aria_description("Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.")
+            .tab_index(0).tab_stop(true).track_focus(&chat.model_focus)
+            .track_scroll(&chat.model_scroll)
+            .absolute().bottom_full().right_0()
+            // Lift above the editor as well as the footer trigger.
+            .mb(self.composer_scroll.bounds().size.height + px(24.))
+            .w(px(280.)).max_h(px(224.)).overflow_y_scroll()
+            .flex().flex_col().py_1()
+            .bg(rgb(0x1b1c20)).rounded_lg().border_1().border_color(rgb(0x3a3d44))
+            .shadow_lg()
+            .debug_selector(|| "model-picker".to_owned())
+            .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some((path, id)) = &this.selected_chat
+                    && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
+                { chat.model_focus.focus(window, cx); }
+            }))
+            // Clicks inside the popup must not move the caret in the card.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .key_context("SettingsPicker")
+            .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| this.model_picker_key("enter", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerUp, window, cx| this.model_picker_key("up", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerDown, window, cx| this.model_picker_key("down", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerHome, window, cx| this.model_picker_key("home", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerEnd, window, cx| this.model_picker_key("end", window, cx)))
+            .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.model_picker_key(&event.keystroke.key, window, cx)))
+            .when(models.is_empty(), |view| view.child(text!("No models offered by Pi. Retry Send or open a new chat after configuring Pi.")))
+            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x8b8f98)).child(text!("Select model")))
+            .children(models.into_iter().enumerate().map(|(index, model)| {
+                let label = model.label();
+                let is_selected = selected.is_some_and(|selected| selected.label() == label);
+                div().id(format!("model-option-{index}")).role(gpui::Role::Button)
+                    .aria_label(format!("Use {label} for next prompt"))
+                    .cursor_pointer().h(px(28.)).flex_none().px_3()
+                    .flex().items_center().justify_between().gap_2()
+                    .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
+                    .child(text!(label))
+                    .when(is_selected, |s| s.child(text!("✓")))
+                    .debug_selector(move || format!("model-option-{index}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_model(index, window, cx);
                         cx.stop_propagation();
-                    }
-                })))
-            .when(expanded, |view| view.child(div().id("model-picker").role(gpui::Role::Group)
-                .aria_label("Available models for next prompt")
-                .aria_description("Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.")
-                .tab_index(0).tab_stop(true).track_focus(&chat.model_focus)
-                .track_scroll(&chat.model_scroll).max_h(px(112.)).overflow_y_scroll()
-                .debug_selector(|| "model-picker".to_owned())
-                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some((path, id)) = &this.selected_chat
-                        && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    { chat.model_focus.focus(window, cx); }
-                }))
-                .key_context("SettingsPicker")
-                .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.model_picker_key(&event.keystroke.key, window, cx)))
-                .when(models.is_empty(), |view| view.child(text!("No models offered by Pi. Retry Send or open a new chat after configuring Pi.")))
-                .children(models.into_iter().enumerate().map(|(index, model)| {
-                    let label = model.label();
-                    div().id(format!("model-option-{index}")).role(gpui::Role::Button)
-                        .aria_label(format!("Use {label} for next prompt"))
-                        .cursor_pointer().h(px(28.)).flex_none()
-                        .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
-                        .child(text!(label))
-                        .debug_selector(move || format!("model-option-{index}"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_model(index, window, cx);
-                            cx.stop_propagation();
-                        }))
-                }))))
+                    }))
+            }))
     }
 
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
@@ -829,68 +975,102 @@ impl RootView {
             _ => return,
         }
         // Keep the keyboard cursor visible without submitting a selection.
-        let top = chat.model_cursor as f32 * 28.;
+        // The popup's non-interactive header row occupies the first 28px.
+        let top = (chat.model_cursor as f32 + 1.) * 28.;
         let offset = chat.model_scroll.offset().y;
         if px(top) < -offset {
             chat.model_scroll.set_offset(gpui::point(px(0.), -px(top)));
-        } else if px(top + 28.) > -offset + px(112.) {
+        } else if px(top + 28.) > -offset + px(224.) {
             chat.model_scroll
-                .set_offset(gpui::point(px(0.), -px(top + 28. - 112.)));
+                .set_offset(gpui::point(px(0.), -px(top + 28. - 224.)));
         }
         cx.stop_propagation();
         cx.notify();
     }
 
-    fn render_thinking_picker(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
-        let levels = chat.thinking_levels().unwrap_or_default().to_vec();
+    fn render_thinking_trigger(
+        &self,
+        chat: &Chat,
+        cx: &mut Context<Self>,
+        label: &str,
+    ) -> impl IntoElement {
         let expanded = chat.thinking_picker_expanded;
-        div().flex().flex_col()
-            .child(div().id("choose-next-thinking").role(gpui::Role::Button)
-                .aria_label("Choose next prompt thinking").aria_expanded(expanded)
-                .aria_description("Changes only this chat's future prompts, never its current response")
-                .tab_index(0).tab_stop(true).cursor_pointer()
-                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .child(text!(chat.thinking_label()))
-                .debug_selector(|| "choose-next-thinking".to_owned())
-                .on_click(cx.listener(|this, _, window, cx| this.toggle_thinking_picker(window, cx)))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.toggle_thinking_picker(window, cx);
+        div().id("choose-next-thinking").role(gpui::Role::Button)
+            .aria_label("Choose next prompt thinking").aria_expanded(expanded)
+            .aria_description("Changes only this chat's future prompts, never its current response")
+            .tab_index(0).tab_stop(true).cursor_pointer()
+            .px_2().py_1().rounded_md().bg(rgb(0x2f3138)).text_color(rgb(TEXT_SECONDARY))
+            .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
+            .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+            .child(text!(label))
+            .debug_selector(|| "choose-next-thinking".to_owned())
+            .on_mouse_down_out(cx.listener(|this, event: &gpui::MouseDownEvent, _, cx| {
+                this.dismiss_picker_outside(false, event.position, cx);
+            }))
+            .on_click(cx.listener(move |this, _, window, cx| {
+                if expanded { this.dismiss_settings_pickers(cx); } else { this.toggle_thinking_picker(window, cx); }
+            }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                    this.toggle_thinking_picker(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+    }
+
+    fn render_thinking_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+        let levels = chat.thinking_levels().unwrap_or_default().to_vec();
+        let selected = chat.selected_thinking();
+        div().id("thinking-picker").role(gpui::Role::Group)
+            .aria_label("Available thinking for next prompt")
+            .aria_description("Pi choices for the next-prompt model. Up/Down, Home/End browse; Enter or Space selects.")
+            .tab_index(0).tab_stop(true).track_focus(&chat.thinking_focus)
+            .track_scroll(&chat.thinking_scroll)
+            .absolute().bottom_full().right_0()
+            // Lift above the editor as well as the footer trigger.
+            .mb(self.composer_scroll.bounds().size.height + px(24.))
+            .w(px(280.)).max_h(px(224.)).overflow_y_scroll()
+            .flex().flex_col().py_1()
+            .bg(rgb(0x1b1c20)).rounded_lg().border_1().border_color(rgb(0x3a3d44))
+            .shadow_lg()
+            .debug_selector(|| "thinking-picker".to_owned())
+            .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+            .on_click(cx.listener(|this, _, window, cx| {
+                if let Some((path, id)) = &this.selected_chat
+                    && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
+                { chat.thinking_focus.focus(window, cx); }
+            }))
+            // Clicks inside the popup must not move the caret in the card.
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .key_context("SettingsPicker")
+            .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| this.thinking_picker_key("enter", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerUp, window, cx| this.thinking_picker_key("up", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerDown, window, cx| this.thinking_picker_key("down", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerHome, window, cx| this.thinking_picker_key("home", window, cx)))
+            .on_action(cx.listener(|this, _: &PickerEnd, window, cx| this.thinking_picker_key("end", window, cx)))
+            .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.thinking_picker_key(&event.keystroke.key, window, cx)))
+            .when(levels.is_empty(), |view| view.child(text!(if chat.thinking_pending {
+                "Reading thinking choices from Pi for the next-prompt model…"
+            } else {
+                "No verified thinking choices for this model. Retry Send or choose an available model. No replacement was selected by the IDE."
+            })))
+            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x8b8f98)).child(text!("Select thinking")))
+            .children(levels.into_iter().enumerate().map(|(index, level)| {
+                let is_selected = selected.is_some_and(|selected| selected == level);
+                div().id(format!("thinking-option-{index}")).role(gpui::Role::Button)
+                    .aria_label(format!("Use thinking {level} for next prompt"))
+                    .cursor_pointer().h(px(28.)).flex_none().px_3()
+                    .flex().items_center().justify_between().gap_2()
+                    .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x365782)))
+                    .child(text!(level))
+                    .when(is_selected, |s| s.child(text!("✓")))
+                    .debug_selector(move || format!("thinking-option-{index}"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.choose_thinking(index, window, cx);
                         cx.stop_propagation();
-                    }
-                })))
-            .when(expanded, |view| view.child(div().id("thinking-picker").role(gpui::Role::Group)
-                .aria_label("Available thinking for next prompt")
-                .aria_description("Pi choices for the next-prompt model. Up/Down, Home/End browse; Enter or Space selects.")
-                .tab_index(0).tab_stop(true).track_focus(&chat.thinking_focus)
-                .track_scroll(&chat.thinking_scroll).max_h(px(112.)).overflow_y_scroll()
-                .debug_selector(|| "thinking-picker".to_owned())
-                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .on_click(cx.listener(|this, _, window, cx| {
-                    if let Some((path, id)) = &this.selected_chat
-                        && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    { chat.thinking_focus.focus(window, cx); }
-                }))
-                .key_context("SettingsPicker")
-                .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.thinking_picker_key(&event.keystroke.key, window, cx)))
-                .when(levels.is_empty(), |view| view.child(text!(if chat.thinking_pending {
-                    "Reading thinking choices from Pi for the next-prompt model…"
-                } else {
-                    "No verified thinking choices for this model. Retry Send or choose an available model. No replacement was selected by the IDE."
-                })))
-                .children(levels.into_iter().enumerate().map(|(index, level)| {
-                    div().id(format!("thinking-option-{index}")).role(gpui::Role::Button)
-                        .aria_label(format!("Use thinking {level} for next prompt"))
-                        .cursor_pointer().h(px(28.)).flex_none()
-                        .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x365782)))
-                        .child(text!(level))
-                        .debug_selector(move || format!("thinking-option-{index}"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.choose_thinking(index, window, cx);
-                            cx.stop_propagation();
-                        }))
-                }))))
+                    }))
+            }))
     }
 
     fn toggle_thinking_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -957,14 +1137,15 @@ impl RootView {
             "end" => chat.thinking_cursor = count.saturating_sub(1),
             _ => return,
         }
-        let top = chat.thinking_cursor as f32 * 28.;
+        // The popup's non-interactive header row occupies the first 28px.
+        let top = (chat.thinking_cursor as f32 + 1.) * 28.;
         let offset = chat.thinking_scroll.offset().y;
         if px(top) < -offset {
             chat.thinking_scroll
                 .set_offset(gpui::point(px(0.), -px(top)));
-        } else if px(top + 28.) > -offset + px(112.) {
+        } else if px(top + 28.) > -offset + px(224.) {
             chat.thinking_scroll
-                .set_offset(gpui::point(px(0.), -px(top + 28. - 112.)));
+                .set_offset(gpui::point(px(0.), -px(top + 28. - 224.)));
         }
         cx.stop_propagation();
         cx.notify();
@@ -1053,6 +1234,30 @@ impl RootView {
         .detach();
     }
 
+    fn render_composer_controls(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+        let model_label = chat
+            .selected_model()
+            .map(|model| model.label())
+            .unwrap_or_else(|| "Model…".to_owned());
+        // Keep the full status text: native tests assert this exact string.
+        let thinking_label = chat.thinking_label();
+        // Render before the input for keyboard traversal, but align visually
+        // with the send/stop control at the bottom of the card.
+        div().absolute().inset_0().pb(px(12.)).pr(px(48.)).pl(px(12.))
+            .flex().justify_end().items_end().gap_1().text_sm()
+
+            .child(div().flex().flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(self.render_model_trigger(chat, cx, &model_label))
+                .when(chat.model_picker_expanded, |view| view.child(self.render_model_picker_popup(chat, cx))))
+            .child(div().flex().flex_col()
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .child(self.render_thinking_trigger(chat, cx, &thinking_label))
+                .when(chat.thinking_picker_expanded, |view| view.child(self.render_thinking_picker_popup(chat, cx))))
+    }
+
     fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
@@ -1111,29 +1316,18 @@ impl RootView {
         let expanded = chat.choices_expanded;
         div().id("composer-pi-selections").role(gpui::Role::Group)
             .aria_label("Composer Pi selections").flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
+            .when(!expanded && chat.pi_selection_error.is_none() && chat.thinking_error.is_none()
+                && chat.pi_selections.as_ref().is_some_and(|choices| choices.available())
+                && chat.thinking_levels().is_some_and(|levels| levels.iter().any(|level| Some(level.as_str()) == chat.selected_thinking())),
+                |view| view.h(px(0.)).overflow_hidden())
             .child(div().flex().flex_wrap().gap_1().items_center()
-            .child(self.render_model_picker(chat, cx))
-            .child(self.render_thinking_picker(chat, cx))
-            .children(lines.into_iter().enumerate().map(|(index, line)| div().id(format!("selection-{index}")).child(text!(line))))
-            .child(div().id("inspect-pi-choices").role(gpui::Role::Button)
-                .aria_label("Inspect Pi choices").aria_expanded(expanded)
-                .aria_description("Read-only choices reported by Pi. This does not change model or thinking level.")
-                .tab_index(0).tab_stop(true).cursor_pointer()
-                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .child(text!(if expanded { "Hide Pi choices" } else { "Inspect Pi choices" }))
-                .debug_selector(|| "inspect-pi-choices".to_owned())
-                .on_click(cx.listener(|this, _, _, cx| this.toggle_pi_choices(cx)))
-                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                        this.toggle_pi_choices(cx);
-                        cx.stop_propagation();
-                    }
-                }))))
+            .children(lines.into_iter().enumerate().map(|(index, line)| div().id(format!("selection-{index}")).child(text!(line)))))
             .when(chat.pi_selections.as_ref().is_some_and(|choices| !choices.available())
                 || chat.thinking_levels().is_some_and(|levels| !levels.iter().any(|l| Some(l.as_str()) == chat.selected_thinking())), |view| view.child(div().child(text!("No replacement was selected by the IDE. Inspect Pi choices for guidance."))))
             .when(expanded, |view| view.child(div().id("pi-choices").role(gpui::Role::Group)
                 .aria_label("Pi available choices").aria_description("Read-only Pi choices; scroll with arrows, Page Up/Down, Home or End. Tab returns to the composer.")
                 .tab_index(0).tab_stop(true).track_focus(&chat.choices_focus)
+                .on_action(cx.listener(|this, _: &FocusNext, window, cx| this.composer_focus.focus(window, cx)))
                 .track_scroll(&chat.choices_scroll)
                 .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -1201,6 +1395,9 @@ impl RootView {
             composer_marked_range: None,
             composer_selection_anchor: None,
             composer_layout: None,
+            composer_scroll: gpui::ScrollHandle::new(),
+            composer_reveal_caret: false,
+            composer_goal_x: None,
         }
     }
     /// The projects added through the folder picker, in the order they were
@@ -1535,6 +1732,9 @@ impl RootView {
         self.composer_selection_anchor = None;
         self.composer_marked_range = None;
         self.composer_layout = None;
+        self.composer_goal_x = None;
+        self.composer_scroll.set_offset(gpui::point(px(0.), px(0.)));
+        self.composer_reveal_caret = true;
     }
 
     // Native replacement ranges are UTF-16; editor state is byte-based.
@@ -1564,6 +1764,7 @@ impl RootView {
             return None;
         }
         message.replace_range(replace.clone(), replacement);
+        self.composer_goal_x = None;
         self.slash_edited();
         Some(replace.start..replace.start + replacement.len())
     }
@@ -1590,6 +1791,7 @@ impl RootView {
         } else {
             self.composer_selection.start
         };
+        self.composer_goal_x = None;
         self.composer_selection = anchor.min(head)..anchor.max(head);
         self.composer_selection_reversed = head < anchor;
         window.notify_text_selection_changed(&self.composer_focus);
@@ -1626,6 +1828,90 @@ impl RootView {
                 .unwrap_or(0)
         };
         self.select_composer_to(head, extend, window, cx);
+        self.composer_reveal_caret = true;
+        cx.notify();
+    }
+
+    fn copy_draft(&self, cx: &mut Context<Self>) {
+        if !self.composer_selection.is_empty()
+            && let Some(message) = self.active_message()
+            && let Some(selected) = message.get(self.composer_selection.clone())
+        {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(selected.to_owned()));
+        }
+    }
+
+    fn move_composer_vertical(
+        &mut self,
+        down: bool,
+        extend: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
+            return;
+        };
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        let run = gpui::TextRun {
+            len: message.len(),
+            font,
+            color: window.text_style().color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let Ok(lines) = window.text_system().shape_text(
+            message.to_owned().into(),
+            font_size,
+            &[run],
+            Some((bounds.size.width - px(24.)).max(px(1.))),
+            None,
+        ) else {
+            return;
+        };
+        let cursor = self.composer_cursor();
+        let mut offset = 0;
+        let mut y = px(0.);
+        let mut position = gpui::point(px(0.), px(0.));
+        for line in &lines {
+            if cursor <= offset + line.len() {
+                if let Some(point) = line.position_for_index(cursor - offset, line_height) {
+                    position = gpui::point(point.x, y + point.y);
+                }
+                break;
+            }
+            offset += line.len() + 1;
+            y += line_height * (line.wrap_boundaries().len() + 1) as f32;
+        }
+        let x = self.composer_goal_x.unwrap_or(position.x);
+        let total_height = lines
+            .iter()
+            .map(|line| line_height * (line.wrap_boundaries().len() + 1) as f32)
+            .fold(px(0.), |sum, height| sum + height);
+        let target_y = (position.y + if down { line_height } else { -line_height })
+            .clamp(px(0.), (total_height - line_height).max(px(0.)));
+        let mut row_y = px(0.);
+        let mut byte_offset = 0;
+        let mut head = message.len();
+        for (i, line) in lines.iter().enumerate() {
+            let height = line_height * (line.wrap_boundaries().len() + 1) as f32;
+            if target_y < row_y + height || i + 1 == lines.len() {
+                let point = gpui::point(x, (target_y - row_y).max(px(0.)) + line_height * 0.5);
+                let index = line
+                    .closest_index_for_position(point, line_height)
+                    .unwrap_or_else(|index| index);
+                head = byte_offset + index;
+                break;
+            }
+            row_y += height;
+            byte_offset += line.len() + 1;
+        }
+        self.select_composer_to(head, extend, window, cx);
+        self.composer_goal_x = Some(x);
+        self.composer_reveal_caret = true;
+        cx.notify();
     }
 
     fn delete_composer(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -1640,6 +1926,77 @@ impl RootView {
             self.composer_selection = 0..message.len();
             self.composer_selection_reversed = false;
             window.notify_text_selection_changed(&self.composer_focus);
+            cx.notify();
+        }
+    }
+
+    /// The composer text area grows with the draft to a maximum height, then
+    /// scrolls internally so further typing never consumes transcript space.
+    /// Whenever the caret moves (edits, IME, keyboard navigation), keep it
+    /// visible: shape the text the same way `composer_index_for_point` does,
+    /// then convert the caret from content space into the scroll-adjusted
+    /// viewport that `composer_scroll` tracks.
+    fn ensure_composer_caret_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
+            return;
+        };
+        let Some(message) = self.active_message() else {
+            return;
+        };
+        let text_width = (bounds.size.width - px(24.)).max(px(1.));
+        let run = gpui::TextRun {
+            len: message.len(),
+            font,
+            color: window.text_style().color,
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let Ok(lines) = window.text_system().shape_text(
+            message.to_owned().into(),
+            font_size,
+            &[run],
+            Some(text_width),
+            None,
+        ) else {
+            return;
+        };
+        let cursor_byte = self.composer_cursor();
+        let mut caret_top = px(0.);
+        let mut y = px(0.);
+        let mut byte_offset = 0;
+        for (index, line) in lines.iter().enumerate() {
+            let line_height_total = line_height * (line.wrap_boundaries().len() + 1) as f32;
+            let line_start = byte_offset;
+            let line_end = line_start + line.len();
+            if (line_start..=line_end).contains(&cursor_byte) || index + 1 == lines.len() {
+                let index_in_line = cursor_byte.saturating_sub(line_start).min(line.len());
+                if let Some(position) = line.position_for_index(index_in_line, line_height) {
+                    caret_top = y + position.y;
+                }
+            }
+            y += line_height_total;
+            byte_offset += line.len();
+            if byte_offset < message.len() && message.as_bytes()[byte_offset] == b'\n' {
+                byte_offset += 1;
+            }
+        }
+        let caret_bottom = caret_top + line_height;
+        let offset = self.composer_scroll.offset();
+        let visible_height = self.composer_scroll.bounds().size.height;
+        // The viewport shows the content band [-offset.y, -offset.y + height];
+        // scroll the smallest distance that brings the whole caret line back.
+        let margin = px(8.);
+        let desired = if caret_bottom > -offset.y + visible_height - margin {
+            -(caret_bottom - visible_height + margin)
+        } else if caret_top < -offset.y + margin {
+            -(caret_top - margin)
+        } else {
+            offset.y
+        };
+        let desired = desired.clamp(-(y - visible_height).max(px(0.)), px(0.));
+        if desired != offset.y {
+            self.composer_scroll.set_offset(gpui::point(px(0.), desired));
             cx.notify();
         }
     }
@@ -1904,6 +2261,7 @@ impl RootView {
                     let turn_serial = chat.turn_serial;
                     let user_index = chat.messages.len();
                     chat.files.dirty = true;
+                    chat.transcript_scroll.scroll_to_bottom();
                     chat.messages.push(ChatMessage {
                         role: "You".to_owned(),
                         entry: TranscriptEntry::Text(prompt.clone()),
@@ -2085,7 +2443,19 @@ impl RootView {
         cx.notify();
     }
 
-    fn workspace(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn open_working_folder(&self, cx: &mut Context<Self>) {
+        let Some((path, id)) = &self.selected_chat else { return; };
+        let Some(context) = self.chats.get(path)
+            .and_then(|chats| chats.iter().find(|chat| chat.id == *id))
+            .and_then(|chat| chat.working_context.as_ref())
+            .and_then(|context| context.as_ref().ok())
+            .filter(|context| !context.missing && context.path.is_absolute() && context.path.is_dir())
+        else { return; };
+        // Open the directory itself, rather than selecting it in its parent.
+        cx.open_with_system(&context.path);
+    }
+
+    fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.discover_file_links(cx);
         let Some(project) = self.selected_project() else {
             return div()
@@ -2164,15 +2534,9 @@ impl RootView {
                 .as_ref()
                 .map(|pending| pending.cwd.display().to_string());
             let has_messages = !chat.messages.is_empty();
-            // A settled, healthy isolated context on an unsent chat collapses
-            // to zero height so the pane stays clean until the first message.
-            // The lines remain in the element tree (accessibility), and every
-            // diagnostic state keeps them visible.
-            let context_quiet = !has_messages
-                && matches!(
-                    &chat.working_context,
-                    Some(Ok(context)) if context.isolated && !context.missing
-                );
+            // Routine folder metadata is represented by the header icon;
+            // preparation and actionable context failures remain visible.
+            let context_quiet = context_ready && !context_missing;
             let run_error = chat.run_error;
             let readiness = chat.readiness;
             let stop = chat.stop.clone();
@@ -2229,14 +2593,28 @@ impl RootView {
                     div().flex().flex_none().items_center().gap_2()
                         .child(div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
                             .child(text!(chat.name())))
+                        .child(div().id("open-working-folder").role(gpui::Role::Button)
+                            .aria_label("Open working folder in Finder")
+                            .aria_description(if context_ready && !context_missing { format!("Open this session’s effective working folder in Finder: {effective_path}") } else { "Unavailable: the session working folder is not ready or is missing".to_owned() })
+                            .tab_index(0).tab_stop(context_ready && !context_missing)
+                            .when(context_ready && !context_missing, |view| view.cursor_pointer())
+                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                            .child(gpui::svg().data(FOLDER_ICON_SVG).size(px(16.)).text_color(rgb(if context_ready && !context_missing { TEXT_SECONDARY } else { TEXT_DISABLED })))
+                            .debug_selector(|| "open-working-folder".to_owned())
+                            .on_click(cx.listener(|this, _, _, cx| this.open_working_folder(cx)))
+                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                    this.open_working_folder(cx); cx.stop_propagation();
+                                }
+                            })))
                         .child(self.rename_control(chat, cx))
                         .child(self.delete_control(chat, cx)),
                 )
-                // The working-context block collapses on a clean unsent chat;
-                // see context_quiet above. Diagnostic and shared-folder states
-                // always render it.
+                // The folder icon opens Finder instead of expanding routine
+                // metadata. Actionable context failures remain visible.
                 .child(
                     div().flex().flex_col().gap_3()
+                        .debug_selector(|| "working-context-details".to_owned())
                         .when(context_quiet, |view| view.h(px(0.)).overflow_hidden())
                         .child(
                             div()
@@ -2251,7 +2629,8 @@ impl RootView {
                         .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .child(text!(format!("Effective working path: {effective_path}"))))
                 )
-                .when_some(shared_reason, |view, reason| view.child(div().text_sm().text_color(rgb(TEXT_SECONDARY)).child(text!(reason))))
+                .when_some(shared_reason, |view, reason| view.child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
+                    .when(context_quiet, |view| view.h(px(0.)).overflow_hidden()).child(text!(reason))))
                 .when(context_failed, |view| view.child(
                     div().id("retry-working-context").role(gpui::Role::Button).aria_label("Retry working context")
                         .aria_description("Retry Git setup for this chat without sending or clearing the draft")
@@ -2270,17 +2649,21 @@ impl RootView {
                 ))
                 .child(
                     div().id("chat-transcript").role(gpui::Role::Group).aria_label("Chat transcript").debug_selector(|| "chat-transcript".to_string())
-                        .flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
+                        .flex_1().min_h_0().when(has_messages, |view| view.min_h(px(80.)))
+                        .overflow_y_scroll().track_scroll(&chat.transcript_scroll).flex().flex_col().gap_3()
                         .text_sm().text_color(rgb(TEXT_PRIMARY))
                         // Same collapse as the context block: the unsent
                         // marker stays in the accessibility tree but is not
                         // painted on an otherwise clean chat pane.
                         .when(!has_messages, |view| view.child(div().h(px(0.)).overflow_hidden().child(text!("New chat · not sent"))))
                         .children(chat.messages.iter().enumerate().map(|(index, message)| {
-                            let row = div().id(format!("message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
+                            let row = div().id(format!("message-{index}"))
+                                .debug_selector(move || format!("transcript-message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
                             match &message.entry {
                                 TranscriptEntry::Text(value) => row
-                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(message.role.clone())))
+                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(
+                                        if message.role.starts_with("Pi · ") { "Pi".to_owned() } else { message.role.clone() }
+                                    )))
                                     .child(text!(value.clone()))
                                     .children(self.text_file_links(chat, value, index, cx)),
                                 TranscriptEntry::Tool(tool) => {
@@ -2346,10 +2729,10 @@ impl RootView {
                         .bg(rgb(0x24252a))
                         .border_1()
                         .border_color(rgb(0x44464d))
-                        .focus(|style| style.border_color(rgb(0x4f8cff)))
+                        .rounded_xl()
+                        .when(focus.is_focused(window), |style| style.border_color(rgb(0x4f8cff)))
                         .text_sm()
                         .text_color(rgb(TEXT_PRIMARY))
-                        .track_focus(&focus)
                         .key_context(match (busy, slash::is_command_draft(&chat.message), chat.slash.open(&chat.message)) {
                             (true, true, true) => "ChatComposer PiBusy SlashDraft SlashOpen",
                             (true, true, false) => "ChatComposer PiBusy SlashDraft",
@@ -2368,6 +2751,33 @@ impl RootView {
                         // Consume submission keys while busy without inserting a
                         // newline or touching the draft. Shift-Enter still edits.
                         .on_action(cx.listener(|_, _: &HoldDraft, _, _| {}))
+                        .on_action(cx.listener(|this, _: &InspectPiChoices, window, cx| {
+                            this.toggle_pi_choices(cx);
+                            if let Some((path, id)) = &this.selected_chat
+                                && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
+                                && chat.choices_expanded
+                            { chat.choices_focus.focus(window, cx); }
+                        }))
+                        .on_action(cx.listener(|this, _: &SendPrompt, _, cx| this.send(cx)))
+                        .on_action(cx.listener(|this, _: &InsertNewline, window, cx| {
+                            this.replace_text_in_range(None, "\n", window, cx);
+                        }))
+                        .on_action(cx.listener(|this, _: &CopyDraft, _, cx| this.copy_draft(cx)))
+                        .on_action(cx.listener(|this, _: &CutDraft, window, cx| {
+                            this.copy_draft(cx);
+                            if !this.composer_selection.is_empty() {
+                                this.replace_text_in_range(None, "", window, cx);
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &PasteDraft, window, cx| {
+                            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                                this.replace_text_in_range(None, &text.replace("\r\n", "\n").replace('\r', "\n"), window, cx);
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &Up, window, cx| this.move_composer_vertical(false, false, window, cx)))
+                        .on_action(cx.listener(|this, _: &Down, window, cx| this.move_composer_vertical(true, false, window, cx)))
+                        .on_action(cx.listener(|this, _: &SelectUp, window, cx| this.move_composer_vertical(false, true, window, cx)))
+                        .on_action(cx.listener(|this, _: &SelectDown, window, cx| this.move_composer_vertical(true, true, window, cx)))
                         .on_action(cx.listener(|this, _: &Backspace, window, cx| {
                             this.delete_composer(false, window, cx)
                         }))
@@ -2394,17 +2804,38 @@ impl RootView {
                         .aria_label("Message composer")
                         .accessibility_id("chat.composer")
                         .cursor(gpui::CursorStyle::IBeam)
-                        .child(gpui::InteractiveText::new("composer-text", text))
+                        .flex()
+                        .flex_col()
+                        .child(self.render_composer_controls(chat, cx))
+                        // The text area grows with the draft to a maximum
+                        // height (also capped at a quarter of the window), then
+                        // scrolls internally to preserve transcript space.
                         .child(
-                            canvas(
+                            div().id("composer-text-area").track_focus(&focus).w_full().flex_grow_1().min_h_0().max_h(px(240.).min(window.viewport_size().height * 0.25))
+                                .overflow_y_scroll().track_scroll(&self.composer_scroll)
+                                .debug_selector(|| "composer-text-area".to_owned())
+                                .child(div().relative().flex_none().w_full()
+                                .child(gpui::InteractiveText::new("composer-text", text))
+                                .child(canvas(
                                 move |bounds, window, cx| {
                                     let style = window.text_style();
                                     let font_size = style.font_size.to_pixels(window.rem_size());
                                     let line_height =
                                         style.line_height_in_pixels(window.rem_size());
-                                    layout_view.update(cx, |this, _| {
-                                        this.composer_layout =
-                                            Some((bounds, style.font(), font_size, line_height));
+                                    layout_view.update(cx, |this, cx| {
+                                        // Keep the existing padded hit-test contract,
+                                        // but derive it from the scroll-adjusted text bounds.
+                                        this.composer_layout = Some((
+                                            Bounds::new(
+                                                bounds.origin - gpui::point(px(12.), px(12.)),
+                                                bounds.size + size(px(24.), px(24.)),
+                                            ),
+                                            style.font(), font_size, line_height,
+                                        ));
+                                        if this.composer_reveal_caret {
+                                            this.composer_reveal_caret = false;
+                                            this.ensure_composer_caret_visible(window, cx);
+                                        }
                                     });
                                 },
                                 move |bounds, _, window, cx| {
@@ -2429,8 +2860,17 @@ impl RootView {
                                 },
                             )
                             .absolute()
-                            .inset_0(),
+                            .inset_0()))
                         )
+                        // Footer controls sit above the canvas so their clicks
+                        // are hit before the card's caret-placement listener.
+                        .child(self.render_composer_footer(
+                            cx,
+                            can_send,
+                            send_label,
+                            activity_reason,
+                            stoppable.then_some((stop_enabled, stop_description)),
+                        ))
                         .debug_selector(|| "chat-composer".to_string())
                         .on_mouse_down(
                             gpui::MouseButton::Left,
@@ -2524,42 +2964,11 @@ impl RootView {
                         })))
                 ))
                 .child(
-                    div().w_full().flex().gap_3().items_center()
-                        .child(div().id("send-message").role(gpui::Role::Button)
-                            .aria_label(send_label)
-                            .tab_index(0).tab_stop(can_send)
-                            .aria_description(activity_reason.unwrap_or(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" }))
-                            .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
-                            .text_color(rgb(TEXT_PRIMARY))
-                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                            .child(text!(send_label))
-                            .debug_selector(|| "send-message".to_string())
-                            .when(can_send, |button| button.cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.send(cx)))
-                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                        this.send(cx);
-                                        cx.stop_propagation();
-                                    }
-                                }))))
-                        .when(stoppable, |view| view.child(
-                            div().id("stop-run").role(gpui::Role::Button)
-                                .aria_label("Stop")
-                                .aria_description(stop_description)
-                                .tab_index(0).tab_stop(stop_enabled)
-                                .flex_none().px_3().py_1().rounded_sm().bg(rgb(0x454851))
-                                .text_color(rgb(TEXT_PRIMARY))
-                                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                                .child(text!("Stop"))
-                                .debug_selector(|| "stop-run".to_string())
-                                .when(stop_enabled, |button| button.cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.stop_run(cx)))
-                                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                            this.stop_run(cx);
-                                            cx.stop_propagation();
-                                        }
-                                    })))))
+                    // The send/stop icon conveys routine activity. Keep its
+                    // explanation accessible without flashing a footer below
+                    // the composer whenever readiness or run state changes.
+                    div().w_full().h(px(0.)).overflow_hidden().flex().gap_3().items_center()
+                        .debug_selector(|| "composer-activity-guidance".to_owned())
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
                             .child(text!(if chat.connection_lost && chat.session_notice.is_some() {
@@ -2568,6 +2977,7 @@ impl RootView {
                 )
                 .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .when(stop_outcome != Some(StopOutcome::Failed), |view| view.h(px(0.)).overflow_hidden())
                         .id("run-stop-status").role(gpui::Role::Status)
                         .child(text!(if stop_outcome == Some(StopOutcome::Failed) {
                             "Stop could not be confirmed — the run stays visible. Press Esc or click Stop to retry."
@@ -2583,7 +2993,7 @@ impl RootView {
                         .debug_selector(|| "pi-run-stopped".to_string()),
                 ))
                 .when(chat.completed_pi && !busy, |view| view.child(
-                    div().w_full().flex_none().text_sm().text_color(rgb(TEXT_SECONDARY))
+                    div().h(px(0.)).overflow_hidden().w_full().flex_none()
                         .id("pi-run-complete").role(gpui::Role::Status)
                         .child(text!("Pi response complete."))
                         .debug_selector(|| "pi-run-complete".to_string()),
@@ -2993,7 +3403,7 @@ impl Render for RootView {
                             )
                     }),
             )
-            .child(self.workspace(cx))
+            .child(self.workspace(window, cx))
             .children(self.render_file_pane(cx))
             .into_any_element()
     }
@@ -3030,6 +3440,7 @@ fn composer_index_for_point(
 ) -> Option<usize> {
     let (bounds, font, font_size, line_height) = layout?;
     let text_width = (bounds.size.width - px(24.)).max(px(1.));
+    // Bounds come from the text content and already include its scroll offset.
     let text_point = gpui::point(
         (point.x - bounds.origin.x - px(12.)).max(px(0.)),
         (point.y - bounds.origin.y - px(12.)).max(px(0.)),
@@ -3135,6 +3546,7 @@ impl EntityInputHandler for RootView {
         self.composer_marked_range = None;
         let focus = self.composer_focus.clone();
         window.notify_text_input_changed(&focus);
+        self.composer_reveal_caret = true;
         cx.notify();
     }
 
@@ -3163,6 +3575,7 @@ impl EntityInputHandler for RootView {
         self.composer_selection_reversed = selection.start > selection.end;
         self.composer_selection_anchor = None;
         window.notify_text_input_changed(&self.composer_focus);
+        self.composer_reveal_caret = true;
         cx.notify();
     }
 
@@ -3183,7 +3596,12 @@ impl EntityInputHandler for RootView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let message = self.active_message()?;
-        composer_index_for_point(message, self.composer_layout.as_ref(), point, window)
+        composer_index_for_point(
+            message,
+            self.composer_layout.as_ref(),
+            point,
+            window,
+        )
     }
 
     fn set_selected_text_range(
@@ -3198,8 +3616,10 @@ impl EntityInputHandler for RootView {
             self.composer_selection = start.min(end)..start.max(end);
             self.composer_selection_reversed = start > end;
             self.composer_selection_anchor = None;
+            self.composer_goal_x = None;
             let focus = self.composer_focus.clone();
             window.notify_text_selection_changed(&focus);
+            self.composer_reveal_caret = true;
             cx.notify();
         }
     }
@@ -3273,6 +3693,18 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("shift-left", SelectLeft, Some("ChatComposer")),
             gpui::KeyBinding::new("shift-right", SelectRight, Some("ChatComposer")),
             gpui::KeyBinding::new("cmd-a", SelectAll, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-i", InspectPiChoices, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-c", CopyDraft, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-x", CutDraft, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-v", PasteDraft, Some("ChatComposer")),
+            gpui::KeyBinding::new("up", Up, Some("ChatComposer")),
+            gpui::KeyBinding::new("down", Down, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-up", SelectUp, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-down", SelectDown, Some("ChatComposer")),
+            gpui::KeyBinding::new("enter", SendPrompt, Some("ChatComposer")),
+            gpui::KeyBinding::new("cmd-enter", SendPrompt, Some("ChatComposer")),
+            gpui::KeyBinding::new("ctrl-enter", SendPrompt, Some("ChatComposer")),
+            gpui::KeyBinding::new("shift-enter", InsertNewline, Some("ChatComposer")),
             gpui::KeyBinding::new("enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("cmd-enter", HoldDraft, Some("ChatComposer && PiBusy")),
             gpui::KeyBinding::new("ctrl-enter", HoldDraft, Some("ChatComposer && PiBusy")),
@@ -3304,6 +3736,12 @@ pub fn open_main_window_with_pi(
             gpui::KeyBinding::new("escape", StopRun, None),
             gpui::KeyBinding::new("escape", CloseFilePane, Some("FilePane")),
             gpui::KeyBinding::new("escape", CancelSettingsPicker, Some("SettingsPicker")),
+            gpui::KeyBinding::new("enter", PickerConfirm, Some("SettingsPicker")),
+            gpui::KeyBinding::new("space", PickerConfirm, Some("SettingsPicker")),
+            gpui::KeyBinding::new("up", PickerUp, Some("SettingsPicker")),
+            gpui::KeyBinding::new("down", PickerDown, Some("SettingsPicker")),
+            gpui::KeyBinding::new("home", PickerHome, Some("SettingsPicker")),
+            gpui::KeyBinding::new("end", PickerEnd, Some("SettingsPicker")),
             gpui::KeyBinding::new("escape", SlashDismiss, Some("ChatComposer && SlashOpen")),
         ]);
         cx.set_menus([gpui::Menu {

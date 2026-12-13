@@ -179,8 +179,8 @@ def main():
                     observe('offered picker', lambda t: 'Use spi027-local/next-model for next prompt' in t)
                     action('click', 'Use spi027-local/next-model for next prompt')
                     observe('A next selection changed, current response original', lambda t:
-                            'Next prompt model: spi027-local/next-model' in t and 'Pi · spi027-local/original' in t
-                            and 'A1 response from original' in t and 'Pi · spi027-local/next-model' not in t)
+                            'Next prompt model: spi027-local/next-model' in t and 'Pi' in t.splitlines()
+                            and 'A1 response from original' in t and 'A2 response from next-model' not in t)
                     inbox('A1', 'original')
                     action('click', 'Chat 2 in SPI027 project B')
                     observe('B selection and current response unchanged', lambda t:
@@ -196,8 +196,8 @@ def main():
                     subprocess.run(['osascript', '-e', 'tell application "System Events" to keystroke "SPI027 A2"'], check=True, capture_output=True)
                     action('click', 'Send')
                     observe('A next response uses new model', lambda t:
-                            'A2 response from next-model' in t and 'Pi · spi027-local/next-model' in t
-                            and 'Pi · spi027-local/original' in t)
+                            'A2 response from next-model' in t and 'Pi' in t.splitlines()
+                            and 'Pi' in t.splitlines())
                     inbox('A2', 'next-model')
                     (root / 'A2-release').touch()
                     observe('A second turn settled', lambda t: 'Pi response complete.' in t)
