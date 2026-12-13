@@ -21,9 +21,18 @@ impl RootView {
             .aria_description(if enabled { "Rename this saved Pi session" } else {
                 "Unavailable: open a saved session with its working folder, and wait for Pi to settle before renaming"
             })
-            .tab_index(0).tab_stop(enabled).text_sm().text_color(rgb(TEXT_SECONDARY))
+            .tab_index(0).tab_stop(enabled)
+            // The pencil icon carries the established accessible "Rename chat"
+            // name; GPUI tints it with this text color, dimming it while the
+            // control is unavailable.
+            .child(
+                gpui::svg()
+                    .data(PENCIL_ICON_SVG)
+                    .size(px(16.))
+                    .text_color(rgb(if enabled { TEXT_SECONDARY } else { TEXT_DISABLED })),
+            )
+            .debug_selector(|| "rename-chat".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-            .child(text!("Rename chat")).debug_selector(|| "rename-chat".to_owned())
             .when(enabled, |button| button.cursor_pointer()
                 .on_click(cx.listener(|this, _, window, cx| this.show_rename(window, cx)))
                 .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {

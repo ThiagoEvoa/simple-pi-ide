@@ -16,8 +16,17 @@ impl RootView {
         let enabled = chat.history_key.is_some();
         div().id("delete-session").role(gpui::Role::Button).aria_label("Delete session")
             .aria_description("Move only this saved session to macOS Trash after confirmation; running sessions must be stopped first")
-            .tab_index(0).tab_stop(enabled).text_sm().text_color(rgb(TEXT_SECONDARY))
-            .child(text!("Delete session")).debug_selector(|| "delete-session".to_owned())
+            .tab_index(0).tab_stop(enabled)
+            // The bin icon carries the established accessible "Delete session"
+            // name; GPUI tints it with this text color, dimming it while the
+            // control is unavailable.
+            .child(
+                gpui::svg()
+                    .data(TRASH_ICON_SVG)
+                    .size(px(16.))
+                    .text_color(rgb(if enabled { TEXT_SECONDARY } else { TEXT_DISABLED })),
+            )
+            .debug_selector(|| "delete-session".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .when(enabled, |v| v.cursor_pointer()
                 .on_click(cx.listener(|this, _, _, cx| this.show_delete(cx)))

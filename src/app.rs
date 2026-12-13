@@ -141,10 +141,18 @@ const TRASH_ICON_SVG: &[u8] = include_bytes!("../assets/trash-can-outline.svg");
 /// with the element's text color.
 const PLUS_ICON_SVG: &[u8] = include_bytes!("../assets/plus.svg");
 
+/// The pencil icon drawn as the chat header's Rename chat action (vendored
+/// from the user-supplied pencil.svg); GPUI tints it with the element's text
+/// color, so the disabled state dims it like the other controls.
+const PENCIL_ICON_SVG: &[u8] = include_bytes!("../assets/pencil.svg");
+
 // Current dark-shell palette. GPUI itself supplies no application theme;
 // required labels must not fall back to its default black foreground.
 const TEXT_PRIMARY: u32 = 0xd7dade;
 const TEXT_SECONDARY: u32 = 0x9ca0a8;
+/// Dimmer than TEXT_SECONDARY: marks a control that is present but currently
+/// unavailable (e.g. Rename/Delete on an unsent chat).
+const TEXT_DISABLED: u32 = 0x62666e;
 
 /// The app-local state directory (SPI-010).
 ///
