@@ -160,7 +160,7 @@ def main():
 
         observe('native window', lambda t: 'SPI045 project' in t)
         action('click', 'SPI045 project')
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('source is listed', lambda t: 'Open session SPI045 source' in t)
         action('click', 'Open session SPI045 source')
         observe('source handoff', lambda t: 'CLI writer closed — Open session' in t)
@@ -309,7 +309,7 @@ def main():
         invariant()
         # Open the untouched source as a separate session, then hold its model
         # response. Attempting to Send the fork must warn before any append.
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('original remains independently resumable', lambda t: 'Open session SPI045 source' in t)
         action('click', 'Open session SPI045 source')
         observe('original second handoff', lambda t: 'CLI writer closed — Open session' in t)

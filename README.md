@@ -15,6 +15,39 @@ Requires the Rust toolchain (rustup) and the Xcode command line tools. The app
 uses GPUI's `runtime_shaders` mode, so no separate Metal Toolchain component is
 needed.
 
+## Chats survive relaunch and rebuilds
+
+Unsent chats now save their text and original working folder to app-local
+`drafts.json`, alongside `projects.json`. Changes are written atomically off the
+UI thread, with a final flush on normal quit. Sent histories remain owned by Pi.
+On launch, saved Pi sessions are discovered under their original projects and
+shown in the sidebar without opening a writer or selecting a chat. Click a saved
+row to open it directly in the workspace; loading and retryable failures stay
+inline in the sidebar, without a confirmation dialog. Already-open histories
+select their existing chat instead of opening another writer. Missing working
+folders are never silently recreated. Pi cannot detect external writers: close
+the same session in other IDE/CLI instances before opening it here. The separate
+`/resume` chooser retains its explicit external-writer handoff. The redundant
+Resume Pi Session sidebar button is removed; **Command-Shift-O** opens session
+discovery without changing the current draft, including when no chat is selected.
+
+Discovery supports the verified Pi **1.9.x and 1.10.x** Node SDK contracts.
+Previously the 1.9-only guard rejected installed Pi 1.10, hiding saved histories.
+If discovery fails, use **Command-Shift-O** (or `/resume` in a chat) for recovery
+details and **Retry listing**.
+Previously discarded unsent drafts cannot be recovered retroactively. Text typed
+for a subsequent turn in an already-sent chat remains runtime-only. An unreadable
+or malformed draft store is preserved, with a warning and autosave disabled for
+that launch; repair the file and restart. Disk-write failures are logged to stderr.
+
+Verification:
+
+```sh
+cargo test --locked --test behavior persisted_chats
+python3 tests/native_chat_persistence.py --evidence-dir /tmp/chat-persistence
+python3 tests/native_spi031.py --actual-pi /opt/homebrew/bin/pi --check-sidebar-open --evidence-dir /tmp/chat-resume
+```
+
 ## Copy the last response (SPI-048)
 
 Enter `/copy` in an idle chat (or click its slash-chooser row). Pi selects the
@@ -415,15 +448,22 @@ directory or FIFO. No remote-model, VoiceOver or file-watching claim is made.
 
 ## Delete a saved session (SPI-034)
 
-Open the saved chat (use **Resume Pi Session** for a closed history), then
-choose **Delete session** in its header. The confirmation shows its name and
-history path and explains that it will disappear from both IDE and CLI history.
-**Cancel deletion** or Escape leaves it untouched. A running/busy IDE session
+Open the saved chat by clicking its sidebar row, then
+choose **Delete session** in its header. A compact, centered confirmation popup
+overlays the existing chat instead of replacing the workspace. The dimmed
+backdrop blocks background input, and Tab/Shift-Tab stay within the popup.
+The reference-style dark popup has a **Delete chat?** heading, a top-right close
+icon, a muted description naming the session, and right-aligned **Cancel** and
+red **Delete** buttons with blue keyboard-focus borders. Unlike the reference's
+permanent-deletion wording, the description accurately explains the Trash operation.
+**Cancel**, the close icon, or Escape returns to the unchanged chat and leaves
+its history untouched.
+Blocking or storage-failure details appear in the chat's status, not in the popup. A running/busy IDE session
 cannot be deleted: cancel, **Stop**, and wait for settlement first. Close the
 same history in Pi CLI and any other IDE instance before confirming; Pi cannot
 reliably detect external writers, and the IDE never stops them.
 
-**Move session to Trash** closes/reaps this history's owned idle Pi writer,
+**Delete** closes/reaps this history's owned idle Pi writer,
 then asks macOS Foundation to move **only the history file** to Trash. There is
 no permanent-delete fallback. The chat disappears only on success. Project
 files, edits, working folders, Git worktrees and IDE ownership metadata are
@@ -508,7 +548,7 @@ claim is made.
 
 ## Open a saved session (SPI-031)
 
-Select its parent project → **Resume Pi Session** → **Open session**. Before
+Select its parent project → **Command-Shift-O** → **Open session**. Before
 confirming **CLI writer closed — Open session**, finish/stop the turn in Pi CLI,
 exit with `/quit` or Ctrl-D, and wait for that process to exit. Also close the
 same history in any other IDE instance. **Pi provides no reliable external
@@ -584,7 +624,8 @@ integration is not claimed. No remote-provider, VoiceOver or concurrent-external
 
 ## Resume Pi Session listing (SPI-030)
 
-Select a project, then **Resume Pi Session**. The project-level chooser lists
+Select a project, then press **Command-Shift-O**, or use `/resume` from an idle
+chat. There is no separate Resume button in the sidebar. The project-level chooser lists
 Pi sessions whose canonical cwd is exactly that project, plus surviving
 IDE sessions bound to that original parent by the saved SPI-029 mapping
 (including isolated/nested worktree cwd paths). Each row shows Pi's name or
@@ -601,9 +642,9 @@ the app does not erase saved worktree/session associations. Launch still
 selects no chat.
 
 Discovery runs off the UI thread through the **Node SDK bundled with the
-PATH-selected Pi 1.9 installation** (`SessionManager.listAll`), not a second
+PATH-selected Pi 1.9/1.10 installation** (`SessionManager.listAll`), not a second
 history parser or a writable RPC conversation. `node` must also be on that
-PATH. The adapter checks the package’s 1.9.x version before relying on its
+PATH. The adapter checks the package’s 1.9.x/1.10.x version before relying on its
 store convention. Other versions, standalone binaries or wrappers without a
 discoverable SDK report an error; the IDE never guesses their session store. Pi's startup session-dir
 precedence is retained (`PI_CODING_AGENT_SESSION_DIR`, then Pi's `sessionDir`
@@ -928,8 +969,8 @@ shows **Pi response complete.** Provider failure, malformed output, or process
 exit retains already received text and shows safe failure guidance. Session
 association is persisted as described above; Resume lists sessions, while
 session opening/history restore remain later work.
-The displayed transcript and unsent drafts are runtime-only; Pi history, project
-lists, working-context metadata, and session associations are persisted.
+The displayed live transcript is runtime-only; Pi history, unsent-chat drafts,
+project lists, working-context metadata, and session associations are persisted.
 
 Sidebar chats show **Checking Pi…** during readiness and **Running…** until
 settlement or failure, including when another chat or project is selected.
@@ -1156,8 +1197,9 @@ but Send is unavailable with a visible status explanation and the same reason
 in its accessible description. Enter, Command-Enter, and Control-Enter in a busy
 composer leave its exact draft unchanged; Shift-Enter remains an editing key.
 Idle Enter retains its existing newline behavior (no new Send shortcut).
-Drafts remain in memory keyed to their chat, not persisted across app restarts;
-settlement never auto-sends them. A later explicit Send uses the exact text,
+Drafts remain keyed to their chat; unsent-chat drafts now survive app restarts
+(see above), while drafts in already-sent chats remain runtime-only. Settlement
+never auto-sends them. A later explicit Send uses the exact text,
 including whitespace.
 
 The SPI-023 native script drives the production composer/Send and same-project

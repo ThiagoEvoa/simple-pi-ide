@@ -132,7 +132,7 @@ def main():
 
         observe('native window', lambda t: 'SPI047 project' in t)
         action('click', 'SPI047 project')
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('source is listed', lambda t: 'Open session SPI047 source' in t)
         action('click', 'Open session SPI047 source')
         observe('source handoff', lambda t: 'CLI writer closed — Open session' in t)
@@ -156,7 +156,7 @@ def main():
         (root / 'provider-error').unlink()
 
         # Hold another actual IDE run in the same folder and check the guard.
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('guard session available', lambda t: 'Open session SPI047 guard session' in t)
         action('click', 'Open session SPI047 guard session')
         observe('guard session handoff', lambda t: 'CLI writer closed — Open session' in t)

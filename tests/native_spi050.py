@@ -326,8 +326,7 @@ def main():
             for label, outcome in [
                     ('Message composer', 'typing reaches composer'),
                     ('Send', 'Pi response complete.'),
-                    ('Open file: sentinel.txt', 'Read-only file pane'),
-                    ('Resume Pi Session', 'Associated Pi sessions')]:
+                    ('Open file: sentinel.txt', 'Read-only file pane')]:
                 draft('SPI050 VoiceOver probe' if label == 'Send' else '')
                 steps = [{'setup': 'labeled pointer click composer; Cmd-A; replace draft'}]
                 key(124, ' using {control down, option down}')  # VO-Right
@@ -508,16 +507,15 @@ def main():
         # Delete-dialog flow (spi034 pattern): open the confirmation for the
         # open session, record its controls, then cancel. Nothing is deleted.
         action('click', 'Delete session')
-        tree = observe('delete dialog confirmation', lambda t: 'Delete Pi session?' in t and SEED in t and
-                       'both IDE and CLI history' in t)
-        assert str(source) in tree, tree
-        cancel = kbd('describe', 'Cancel deletion')
-        confirm = kbd('describe', 'Move session to Trash')
+        tree = observe('delete dialog confirmation', lambda t: 'Delete chat?' in t and '\nDelete\n' in t and '\nCancel\n' in t)
+        assert 'both IDE and CLI history' not in tree, tree
+        cancel = kbd('describe', 'Cancel')
+        confirm = kbd('describe', 'Delete')
         record('delete dialog controls', 'AXButton tab stops for confirm and cancel',
                f'cancel: {cancel}; confirm: {confirm}',
                'role=AXButton' not in cancel or 'role=AXButton' not in confirm)
         key(53)
-        observe('cancel retains sidebar and history', lambda t: SEED in t and 'Delete Pi session?' not in t)
+        observe('cancel retains sidebar and history', lambda t: SEED in t and 'Delete chat?' not in t)
         record('cancel destructive dialog', 'Escape cancels without changing source history or Trash',
                'Dialog dismissed; sidebar/history retained and source bytes verified below', False)
         assert source.read_bytes() == original

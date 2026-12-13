@@ -163,7 +163,7 @@ def main():
             save()
 
         def ide_history(stage, present):
-            action('click', 'Resume Pi Session')
+            action('resume')
             tree = observe(stage + ' IDE list', lambda t:
                            ('Open session ' + title in t) if present else 'No Pi sessions associated with this project.' in t)
             assert ('Open session ' + title in tree) == present
@@ -216,9 +216,27 @@ def main():
 
         action('click', 'Delete session')
         tree = observe('named history impact confirmation', lambda t:
-                       'Delete Pi session?' in t and title in t and 'both IDE and CLI history' in t)
-        assert str(history) in tree and 'does not undo edits' in tree and 'worktrees' in tree
-        action('click', 'Cancel deletion')
+                       'Delete chat?' in t and '\nDelete\n' in t and '\nCancel\n' in t)
+        assert 'both IDE and CLI history' not in tree and f'History: {history}' not in tree
+        assert 'SPI034 project chats' in tree and 'Chat transcript' in tree, 'popup must retain the underlying workspace'
+        assert f'This moves “{title}” to Trash.' in tree and 'Close deletion popup' in tree
+        assert 'permanently deletes' not in tree, 'confirmation must describe the actual Trash operation'
+        cancel_bounds = json.loads(action('bounds', 'Cancel'))
+        delete_bounds = json.loads(action('bounds', 'Delete'))
+        assert cancel_bounds[0] + cancel_bounds[2] <= delete_bounds[0], 'Cancel precedes Delete'
+        bounds = json.loads(action('bounds', 'Delete chat?'))
+        assert 0 < bounds[2] <= 560 and 0 < bounds[3] <= 480, bounds
+        observations.append({'stage': 'compact in-window deletion popup', 'bounds': bounds})
+        save()
+        action('click', 'New Chat')
+        observe('popup backdrop blocks background New Chat', lambda t: 'Delete chat?' in t)
+        assert history.read_bytes() == original
+        action('click', 'Close deletion popup')
+        observe('close icon dismisses popup', lambda t: 'Delete chat?' not in t)
+        assert history.read_bytes() == original
+        action('click', 'Delete session')
+        observe('popup reopened for Cancel', lambda t: 'Delete chat?' in t)
+        action('click', 'Cancel')
         observe('cancel retains sidebar', lambda t: title + ' in SPI034 project' in t)
         assert history.read_bytes() == original and not trash.exists()
         ide_history('cancel', True)
@@ -235,10 +253,10 @@ def main():
         running = history.read_bytes()
         action('click', 'Delete session')
         observe('running session blocks deletion', lambda t: 'Deletion blocked:' in t)
-        action('click', 'Move session to Trash')
+        action('click', 'Delete')
         observe('blocked confirm cannot delete', lambda t: 'Deletion blocked:' in t)
         assert history.read_bytes() == running and not trash.exists()
-        action('click', 'Cancel deletion')
+        action('click', 'Cancel')
         observe('blocked delete retains running sidebar', lambda t: title + ' in SPI034 project' in t and 'Running…' in t)
         action('click', 'Stop')
         observe('actual Pi stop confirmed before delete', lambda t: 'Run stopped. Partial output and file writes are retained.' in t)
@@ -251,11 +269,11 @@ def main():
         subprocess.run(['/usr/bin/chflags', 'uchg', str(history)], check=True)
         try:
             action('click', 'Delete session')
-            observe('stopped session can confirm', lambda t: 'Delete Pi session?' in t and 'Deletion blocked:' not in t)
-            action('click', 'Move session to Trash')
+            observe('stopped session can confirm', lambda t: 'Delete chat?' in t and 'Deletion blocked:' not in t)
+            action('click', 'Delete')
             observe('actual Trash failure reported', lambda t: 'Could not move the session to macOS Trash.' in t)
             assert history.read_bytes() == stopped and not trash.exists()
-            action('click', 'Cancel deletion')
+            action('click', 'Cancel')
             observe('failed Trash retains sidebar', lambda t: title + ' in SPI034 project' in t)
             ide_history('trash-failure', True)
             cli_history('trash-failure', True)
@@ -266,8 +284,8 @@ def main():
         # Retry uses the same visible production action; no writer survives.
         try:
             action('click', 'Delete session')
-            observe('retry confirmation names retained history', lambda t: 'Delete Pi session?' in t and title in t)
-            action('click', 'Move session to Trash')
+            observe('retry confirmation names retained history', lambda t: 'Delete chat?' in t and title in t)
+            action('click', 'Delete')
             observe('successful Trash removes only session sidebar', lambda t: 'No chat selected' in t and title + ' in SPI034 project' not in t)
             assert not history.exists()
             assert trash.read_bytes() == stopped, 'actual macOS Trash must contain exact saved session'

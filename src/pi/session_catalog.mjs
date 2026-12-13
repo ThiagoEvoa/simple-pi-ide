@@ -1,4 +1,4 @@
-// Read-only Pi 1.9 SDK adapter. No AgentSession, extensions, prompts or history
+// Read-only Pi 1.9/1.10 SDK adapter. No AgentSession, extensions, prompts or history
 // writes. The SDK's listAll(dir) silently skips I/O/parse failures, so verify
 // discovery completeness before treating a result as an empty project.
 import { readdir, readFile, realpath, access, stat } from 'node:fs/promises';

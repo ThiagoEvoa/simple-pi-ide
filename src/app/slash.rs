@@ -164,10 +164,10 @@ impl RootView {
         if command == "/resume" {
             // Same draft consumption as /new: the project-scoped chooser owns
             // the flow, and activating, selecting or canceling never sends the
-            // command text. Exactly the sidebar Resume Pi Session operation.
+            // command text. Shares the keyboard session-discovery operation.
             chat.message.clear();
             chat.slash = Chooser::default();
-            self.show_resume(cx);
+            window.dispatch_action(Box::new(BrowseSavedSessions), cx);
             return;
         }
         if command == "/name" || command == "/session" {

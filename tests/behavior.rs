@@ -998,7 +998,7 @@ async fn new_unsent_chat_is_project_scoped_and_editable(cx: &mut TestAppContext)
     );
     assert!(
         opened.iter().any(|text| text
-            == "Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.")
+            == "Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent chats and drafts are saved locally.")
             && vctx.debug_bounds("pi-readiness").is_none(),
         "opening a draft must not check or run Pi: {opened:?}"
     );
@@ -6124,10 +6124,7 @@ async fn spi030_resume_is_project_level_and_enumeration_failure_is_not_empty(
     let fixture = DisposableFixture::create();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    let resume = vctx
-        .debug_bounds("resume-pi-session")
-        .expect("selected project offers Resume Pi Session");
-    vctx.simulate_click(resume.center(), gpui::Modifiers::none());
+    vctx.simulate_keystrokes("cmd-shift-o");
     settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
@@ -6206,6 +6203,13 @@ fn spi030_cli_history(
     path
 }
 
+// Exercise the real session-discovery shortcut without a sidebar button or
+// replacing the current draft with command text.
+fn open_session_chooser(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+    vctx.simulate_keystrokes("cmd-shift-o");
+    settle_for_a11y(cx, vctx);
+}
+
 fn spi030_click(cx: &mut TestAppContext, vctx: &mut VisualTestContext, selector: &'static str) {
     let bounds = vctx
         .debug_bounds(selector)
@@ -6265,7 +6269,7 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
     let ide_path = std::path::PathBuf::from(record["session_file"].as_str().unwrap());
     let ide_bytes = std::fs::read(&ide_path).unwrap();
     let before = read_a11y_texts(cx, *window);
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     for expected in [
         "CLI A",
@@ -6314,7 +6318,7 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![project.clone()]));
     settle_for_a11y(cx, &mut vctx);
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *reopened);
     assert!(
         texts.iter().any(|t| t == "Scripted IDE session"),
@@ -6366,7 +6370,7 @@ async fn spi030_empty_failure_retry_and_keyboard_cancel_leave_no_sidebar_imports
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     let project = fixture.project_dir().canonicalize().unwrap();
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
@@ -6378,7 +6382,7 @@ async fn spi030_empty_failure_retry_and_keyboard_cancel_leave_no_sidebar_imports
     );
     vctx.simulate_keystrokes("escape");
     settle_for_a11y(cx, &mut vctx);
-    assert!(vctx.debug_bounds("resume-pi-session").is_some());
+    assert!(vctx.debug_bounds("chat-composer").is_some());
     let path = spi030_cli_history(
         &fixture,
         &project,
@@ -6415,7 +6419,7 @@ async fn spi030_empty_failure_retry_and_keyboard_cancel_leave_no_sidebar_imports
                 std::fs::write(path.parent().unwrap(), "not a directory").unwrap();
             }
         }
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         let texts = read_a11y_texts(cx, *window);
         assert!(
             texts
@@ -6481,7 +6485,7 @@ async fn spi030_retry_keeps_keyboard_access_after_recovery_and_repeated_failure(
         for recover in [true, false] {
             for keyboard_cancel in [false, true] {
                 std::fs::write(&failure, "").unwrap();
-                spi030_click(cx, &mut vctx, "resume-pi-session");
+                open_session_chooser(cx, &mut vctx);
                 assert!(vctx.debug_bounds("retry-resume").is_some());
                 if recover {
                     std::fs::remove_file(&failure).unwrap();
@@ -6530,7 +6534,7 @@ async fn spi030_retry_keeps_keyboard_access_after_recovery_and_repeated_failure(
                 }
                 settle_for_a11y(cx, &mut vctx);
                 assert!(
-                    vctx.debug_bounds("resume-pi-session").is_some(),
+                    vctx.debug_bounds("chat-composer").is_some(),
                     "retry must retain dismissal focus: keyboard_retry={keyboard_retry}, recover={recover}, keyboard_cancel={keyboard_cancel}"
                 );
                 assert!(
@@ -6568,7 +6572,7 @@ async fn spi030_saved_parent_wins_over_cwd_and_missing_history_is_not_a_ghost(
     })).unwrap()).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
         texts
@@ -6587,7 +6591,7 @@ async fn spi030_saved_parent_wins_over_cwd_and_missing_history_is_not_a_ghost(
     std::fs::write(records.join(format!("{id}.json")), serde_json::to_vec(&serde_json::json!({
         "version":1, "session_id":id, "session_file": history, "project_path":project, "effective_cwd":other
     })).unwrap()).unwrap();
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
@@ -6611,7 +6615,7 @@ async fn spi030_keyboard_scrolls_long_listing_and_cancel_preserves_draft(cx: &mu
     }
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     vctx.simulate_keystrokes("tab end");
     settle_for_a11y(cx, &mut vctx);
     let viewport = vctx.debug_bounds("resume-session-list").unwrap();
@@ -6651,7 +6655,7 @@ async fn spi031_selected_session_requires_explicit_handoff_before_opening(cx: &m
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
@@ -6722,7 +6726,7 @@ async fn spi031_keyboard_restores_history_settings_and_duplicate_open_has_one_ap
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     vctx.simulate_keystrokes("tab home enter");
     settle_for_a11y(cx, &mut vctx);
     assert!(
@@ -6774,7 +6778,7 @@ async fn spi031_keyboard_restores_history_settings_and_duplicate_open_has_one_ap
     );
     assert_eq!(std::fs::read(&history).unwrap(), original);
     assert!(!fixture.root().join("state/worktrees").exists());
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     let texts = read_a11y_texts(cx, *window);
     assert!(texts.iter().any(|t| t == "SPI031 saved answer"));
@@ -6812,7 +6816,7 @@ async fn spi031_changed_or_unavailable_session_fails_closed_and_can_retry(cx: &m
         let project = fixture.project_dir().canonicalize().unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         let bindings = fixture.root().join("state/session-associations");
         let record = bindings.join("00000000-0000-4000-8000-000000000031.json");
@@ -6886,7 +6890,7 @@ async fn spi031_custom_ids_reused_in_other_projects_do_not_select_the_wrong_hist
     std::fs::write(&b, &b_content).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     assert!(
@@ -6899,7 +6903,7 @@ async fn spi031_custom_ids_reused_in_other_projects_do_not_select_the_wrong_hist
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![project_b.clone()]));
     settle_for_a11y(cx, &mut vctx);
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     // Same custom ID, different canonical history: this is not A's writer.
     assert!(vctx.debug_bounds("confirm-resume").is_some());
@@ -6937,7 +6941,7 @@ async fn spi031_restores_latest_physical_or_registered_virtual_model_selection(
         std::fs::write(&history, &content).unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         let texts = read_a11y_texts(cx, *window);
@@ -7030,7 +7034,7 @@ async fn spi032_deleted_worktree_history_stays_inspectable_and_cannot_send(
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle_for_a11y(cx, &mut vctx);
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
         texts.iter().any(|t| t == "SPI032 deleted worktree"),
@@ -7114,7 +7118,7 @@ async fn spi033_rename_confirm_cancel_and_failure_retain_confirmed_name(cx: &mut
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi030_click(cx, &mut vctx, "rename-chat");
@@ -7185,7 +7189,7 @@ async fn spi033_unconfirmed_or_changed_identity_requires_reopen_without_optimist
         .unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         spi030_click(cx, &mut vctx, "rename-chat");
@@ -7254,7 +7258,7 @@ async fn spi033_keyboard_cancel_and_rejected_save_retry_preserve_confirmed_title
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     let original = std::fs::read(&history).unwrap();
@@ -7302,7 +7306,7 @@ async fn spi034_cancel_retains_named_session_and_history(cx: &mut TestAppContext
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     assert!(
@@ -7314,7 +7318,7 @@ async fn spi034_cancel_retains_named_session_and_history(cx: &mut TestAppContext
     spi030_click(cx, &mut vctx, "delete-session");
     let texts = read_a11y_texts(cx, *window);
     assert!(texts.iter().any(|t| t == "Resume fixture"));
-    assert!(texts.iter().any(|t| t.contains("both IDE and CLI history")));
+    assert!(texts.iter().any(|t| t == "Delete chat?"));
     spi030_click(cx, &mut vctx, "cancel-delete");
     spi030_click(cx, &mut vctx, "delete-session");
     vctx.simulate_keystrokes("escape");
@@ -7326,7 +7330,7 @@ async fn spi034_cancel_retains_named_session_and_history(cx: &mut TestAppContext
     assert!(
         !read_a11y_texts(cx, *window)
             .iter()
-            .any(|t| t == "Delete Pi session?")
+            .any(|t| t == "Delete chat?")
     );
     assert_eq!(std::fs::read(&history).unwrap(), original);
     assert!(
@@ -7334,7 +7338,7 @@ async fn spi034_cancel_retains_named_session_and_history(cx: &mut TestAppContext
             .iter()
             .any(|t| t.contains("Resume fixture"))
     );
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
@@ -7356,7 +7360,7 @@ async fn spi034_replaced_history_fails_closed_and_retains_chat(cx: &mut TestAppC
         std::fs::write(&sentinel, b"working files must survive").unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         vctx.simulate_input("SPI034 unsent draft");
@@ -7417,7 +7421,7 @@ async fn spi034_replaced_history_fails_closed_and_retains_chat(cx: &mut TestAppC
                 .iter()
                 .any(|t| t == "SPI034 unsent draft")
         );
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         assert!(
             read_a11y_texts(cx, *window)
                 .iter()
@@ -7439,7 +7443,7 @@ async fn spi034_full_length_name_keeps_confirmation_and_cancel_reachable(cx: &mu
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi030_click(cx, &mut vctx, "rename-chat");
@@ -7449,7 +7453,7 @@ async fn spi034_full_length_name_keeps_confirmation_and_cancel_reachable(cx: &mu
     spi030_click(cx, &mut vctx, "confirm-rename");
     let original = std::fs::read(&history).unwrap();
     spi030_click(cx, &mut vctx, "delete-session");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == &name));
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == &format!("This moves “{name}” to Trash. Project files and worktrees are not deleted.")));
     for id in ["confirm-delete", "cancel-delete"] {
         let bounds = vctx.debug_bounds(id).unwrap();
         assert!(bounds.origin.y >= gpui::px(0.) && bounds.bottom() <= gpui::px(640.));
@@ -8156,7 +8160,7 @@ async fn spi036_saved_successful_tool_targets_use_current_files_and_keyboard_lin
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
         vctx.simulate_resize(gpui::size(gpui::px(1400.), gpui::px(1100.)));
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         let texts = read_a11y_texts(cx, *window);
@@ -8243,7 +8247,7 @@ async fn spi036_saved_unverified_results_do_not_confirm_file_changes(cx: &mut Te
         .unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         let texts = read_a11y_texts(cx, *window);
@@ -9466,7 +9470,7 @@ async fn spi043_slash_name_and_session_map_verified_stats_and_dismiss_without_hi
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     settle_for_a11y(cx, &mut vctx);
@@ -9590,7 +9594,7 @@ async fn spi043_slash_session_actions_without_open_session_are_honest_notices(
         .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle_for_a11y(cx, &mut vctx);
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
         texts.iter().any(|t| t == "SPI043 missing folder"),
@@ -9647,7 +9651,7 @@ async fn spi043_failed_stats_read_is_honest_and_leaves_the_conversation_usable(
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     settle_for_a11y(cx, &mut vctx);
@@ -9705,7 +9709,7 @@ async fn spi044_tree_selector_distinguishes_position_and_branches_confirming_mov
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     settle_for_a11y(cx, &mut vctx);
@@ -9799,7 +9803,7 @@ async fn spi044_failed_tree_read_is_honest_and_leaves_the_conversation_usable(
     .unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     settle_for_a11y(cx, &mut vctx);
@@ -9925,7 +9929,7 @@ async fn spi045_cancel_selector_and_pi_cancellation_create_no_session(cx: &mut T
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/fork");
@@ -10007,7 +10011,7 @@ async fn spi045_assert_second_row_fork(cx: &mut TestAppContext, keys: Option<&st
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/fork");
@@ -10173,7 +10177,7 @@ async fn spi045_failed_fork_read_keeps_source_and_can_retry(cx: &mut TestAppCont
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     std::fs::write(fixture.root().join("fork-fail"), "").unwrap();
@@ -10215,7 +10219,7 @@ async fn spi045_partially_completed_fork_closes_connection_without_retrying_or_s
         let original = std::fs::read(&history).unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         if failure == "association" {
@@ -10296,7 +10300,7 @@ async fn spi045_fork_keeps_existing_effective_cwd_different_from_project(cx: &mu
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/fork");
@@ -10358,7 +10362,7 @@ async fn spi045_long_fork_selector_keeps_keyboard_selection_and_cancel_visible(
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/fork");
@@ -10390,7 +10394,7 @@ async fn spi046_clone_preserves_source_and_retains_all_history_in_distinct_sessi
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/clone");
@@ -10486,7 +10490,7 @@ async fn spi046_pi_veto_and_uncertain_failures_preserve_source_and_recovery(
         let original = std::fs::read(&history).unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         if failure == "association" {
@@ -10590,7 +10594,7 @@ async fn spi046_clone_keeps_existing_effective_cwd_different_from_project(cx: &m
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi045_slash(cx, &mut vctx, "/clone");
@@ -10658,7 +10662,7 @@ async fn spi047_compact_collects_optional_input_and_reports_only_validated_outco
         let original = std::fs::read(&history).unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         spi045_slash(cx, &mut vctx, "/compact");
@@ -10796,7 +10800,7 @@ async fn spi048_copy_uses_pi_text_and_preserves_clipboard_on_empty_or_failed_rea
             cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
             sentinel
         );
-        spi030_click(cx, &mut vctx, "resume-pi-session");
+        open_session_chooser(cx, &mut vctx);
         spi030_click(cx, &mut vctx, "open-resume-0");
         spi030_click(cx, &mut vctx, "confirm-resume");
         if mode != "success" {
@@ -10852,7 +10856,7 @@ async fn spi048_copy_click_writes_response_without_sending_or_changing_history(
     let original = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    spi030_click(cx, &mut vctx, "resume-pi-session");
+    open_session_chooser(cx, &mut vctx);
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi030_click(cx, &mut vctx, "chat-composer");
@@ -11086,4 +11090,224 @@ async fn composer_pickers_dismiss_outside_without_changing_settings_or_blocking_
     assert!(texts.iter().any(|text| text == "Next prompt model: profile-provider/distinct-default"));
     assert!(texts.iter().any(|text| text == "Next thinking: high"));
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn persisted_chats_relaunch_restores_draft_and_lists_history_without_opening_it(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_spi030_sdk(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, _vctx) = open_readiness_composer(cx, &fixture, launch.clone()).await;
+    let cwd = effective_path(cx, &window);
+    let draft = "Keep this retry draft";
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let history = spi030_cli_history(&fixture, &project, "retained-session", "Retained session");
+    let bytes = std::fs::read(&history).unwrap();
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    let task =
+        cx.update(|cx| app::open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *reopened);
+    assert!(
+        texts.iter().any(|t| t == "Unsent chat 1"),
+        "draft row lost after relaunch: {texts:?}"
+    );
+    assert!(
+        texts.iter().any(|t| t == "Retained session"),
+        "saved session missing from sidebar: {texts:?}"
+    );
+    assert!(
+        vctx.debug_bounds("chat-composer").is_none(),
+        "launch must not select or open a session"
+    );
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_eq!(effective_path(cx, &reopened), cwd, "restoration must reuse the original isolated working folder");
+    assert!(read_a11y_texts(cx, *reopened).iter().any(|t| t == draft));
+    assert_eq!(std::fs::read(history).unwrap(), bytes);
+    reopened
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn persisted_chats_sent_isolated_session_returns_once_under_original_project(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    install_spi030_sdk(&fixture);
+    std::fs::write(
+        fixture.root().join("package.json"),
+        r#"{"name":"@earendil-works/pi-coding-agent","version":"1.10.0","type":"module"}"#,
+    )
+    .unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch.clone()).await;
+    let cwd = effective_path(cx, &window);
+    spi030_click(cx, &mut vctx, "send-message");
+    let receipt: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("delivered.json")).unwrap())
+            .unwrap();
+    let history = std::path::PathBuf::from(receipt["sessionFile"].as_str().unwrap());
+    let bytes = std::fs::read(&history).unwrap();
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+    let task =
+        cx.update(|cx| app::open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("saved-session-0-0").is_some());
+    assert!(vctx.debug_bounds("saved-session-0-1").is_none());
+    assert!(
+        vctx.debug_bounds("unsent-chat-0").is_none(),
+        "sent chat must not also restore as an unsent draft"
+    );
+    assert!(vctx.debug_bounds("chat-composer").is_none());
+    assert!(cwd.is_dir(), "original working folder survives relaunch");
+    assert_eq!(std::fs::read(&history).unwrap(), bytes);
+    reopened
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn persisted_chats_corrupt_drafts_are_not_overwritten_by_new_chat(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let original = b"{ interrupted or damaged draft store";
+    std::fs::write(state.join("drafts.json"), original).unwrap();
+    let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Draft storage unreadable")));
+    vctx.simulate_input("New draft must not destroy the damaged original");
+    settle_for_a11y(cx, &mut vctx);
+    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    cx.run_until_parked();
+    assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
+}
+
+#[gpui::test]
+async fn sidebar_session_click_opens_history_without_confirmation(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "saved-session-0-0");
+    assert!(vctx.debug_bounds("resume-dialog").is_none(), "sidebar click must open the session, not a confirmation dialog");
+    let texts = read_a11y_texts(cx, *window);
+    for expected in ["SPI031 saved question", "SPI031 saved answer", "Next prompt model: fixture/reasoner", "Next thinking: high"] {
+        assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
+    }
+    assert!(vctx.debug_bounds("saved-session-0-0").is_none(), "opened history must not be duplicated in the sidebar");
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(!fixture.root().join("state/worktrees").exists());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn sidebar_session_failed_open_keeps_draft_and_retries_inline(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    std::fs::write(fixture.root().join("resume-wrong-id"), "").unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "saved-session-0-0");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t.starts_with("Could not open session.")), "{texts:?}");
+    assert!(texts.iter().any(|t| t == "Keep this retry draft"));
+    assert!(!texts.iter().any(|t| t == "CLI writer closed — Open session"));
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    std::fs::remove_file(fixture.root().join("resume-wrong-id")).unwrap();
+    spi030_click(cx, &mut vctx, "saved-session-0-0");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "Keep this retry draft"));
+    spi030_click(cx, &mut vctx, "unsent-chat-1");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
+    vctx.simulate_input("SPI031 resumed question");
+    spi030_click(cx, &mut vctx, "send-message");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 resumed response"));
+    assert_eq!(std::fs::read_to_string(&history).unwrap().matches("SPI031 resumed question").count(), 1);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn delete_confirmation_is_a_popup_over_chat_and_blocks_background_input(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    spi030_click(cx, &mut vctx, "saved-session-0-0");
+    vctx.simulate_input("Keep this draft behind the popup");
+    settle_for_a11y(cx, &mut vctx);
+    let project_bounds = vctx.debug_bounds("project-entry-0").unwrap();
+    let transcript_bounds = vctx.debug_bounds("chat-transcript").unwrap();
+    spi030_click(cx, &mut vctx, "delete-session");
+    assert_eq!(vctx.debug_bounds("project-entry-0"), Some(project_bounds), "confirmation must leave the sidebar visible");
+    assert_eq!(vctx.debug_bounds("chat-transcript"), Some(transcript_bounds), "confirmation must leave the current conversation in place");
+    let popup_texts = read_a11y_texts(cx, *window);
+    for expected in ["Delete chat?", "Cancel", "Delete", "Close deletion popup", "This moves “Resume fixture” to Trash. Project files and worktrees are not deleted."] {
+        assert!(popup_texts.iter().any(|t| t == expected), "{expected}: {popup_texts:?}");
+    }
+    assert!(!popup_texts.iter().any(|t| t.starts_with("History:") || t.contains("both IDE and CLI history") || t.starts_with("Close this history in Pi CLI")));
+    let cancel_bounds = vctx.debug_bounds("cancel-delete").unwrap();
+    let delete_bounds = vctx.debug_bounds("confirm-delete").unwrap();
+    assert!(cancel_bounds.right() <= delete_bounds.left(), "Cancel should precede Delete on the right-aligned footer");
+    let close_bounds = vctx.debug_bounds("close-delete").expect("top-right close icon");
+    assert!(close_bounds.top() < cancel_bounds.top());
+    let popup = vctx.debug_bounds("delete-popup").unwrap();
+    assert!(popup.size.width <= gpui::px(560.) && popup.size.height <= gpui::px(480.), "confirmation should be a compact popup: {popup:?}");
+    // The full-window backdrop must prevent pointer and text input reaching
+    // the still-rendered workspace, not merely paint over it.
+    spi030_click(cx, &mut vctx, "close-delete");
+    assert!(vctx.debug_bounds("delete-popup").is_none());
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    spi030_click(cx, &mut vctx, "delete-session");
+    spi030_click(cx, &mut vctx, "new-chat-action");
+    vctx.simulate_input("must not reach the composer");
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "Keep this draft behind the popup"));
+    assert!(!texts.iter().any(|t| t.contains("must not reach the composer") || t == "Unsent chat 3"));
+    spi030_click(cx, &mut vctx, "delete-session");
+    vctx.simulate_keystrokes("tab tab tab tab space");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("delete-popup").is_none(), "Tab must stay within the popup; Space on Close dismisses it");
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn sidebar_opens_sessions_without_a_resume_button(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi031_history(&fixture);
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    assert!(vctx.debug_bounds("resume-pi-session").is_none());
+    assert!(!read_a11y_texts(cx, *window).iter().any(|t| t.starts_with("Resume Pi Session")));
+    spi030_click(cx, &mut vctx, "saved-session-0-0");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
+    assert!(vctx.debug_bounds("new-chat-action").is_some());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
 }

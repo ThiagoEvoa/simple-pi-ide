@@ -169,7 +169,7 @@ def main():
         start()
         observe('launch selects no chat', lambda t: 'No chat selected' in t)
         action('click', 'SPI032 project')
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('worktree history listed while folder exists', lambda t:
                 'Open session SPI032 native worktree history' in t and f'Working folder: {worktree}' in t)
         # Delete the idle worktree outside the IDE before opening the history.
@@ -244,7 +244,7 @@ def main():
         start()
         observe('scripted profile launch', lambda t: 'SPI032 controlled' in t and 'No chat selected' in t)
         action('click', 'SPI032 controlled')
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('scripted deleted-worktree history listed', lambda t:
                 'Open session SPI032 scripted worktree history' in t and f'Working folder: {scripted_worktree}' in t)
         action('click', 'Open session SPI032 scripted worktree history')

@@ -138,7 +138,7 @@ def main():
 
         observe('native window', lambda t: 'SPI046 project' in t)
         action('click', 'SPI046 project')
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('source is listed', lambda t: 'Open session SPI046 source' in t)
         action('click', 'Open session SPI046 source')
         observe('source handoff', lambda t: 'CLI writer closed — Open session' in t)
@@ -189,7 +189,7 @@ def main():
         observe('clone under same project and cwd', lambda t: 'SPI046 clone in SPI046 project' in t and
                 f'Effective working path: {project}' in t)
         invariant()
-        action('click', 'Resume Pi Session')
+        action('resume')
         observe('source independently resumable', lambda t: 'Open session SPI046 source' in t)
         action('click', 'Open session SPI046 source')
         observe('second source handoff', lambda t: 'CLI writer closed — Open session' in t)

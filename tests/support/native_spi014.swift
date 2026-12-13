@@ -61,6 +61,16 @@ if action == "click" {
         event.post(tap: .cghidEventTap)
         Thread.sleep(forTimeInterval: 0.15)
     }
+} else if action == "resume" {
+    // Real public keyboard shortcut: preserve the draft while opening discovery.
+    NSRunningApplication(processIdentifier: pid)?.activate(options: [])
+    Thread.sleep(forTimeInterval: 0.1)
+    for down in [true, false] {
+        let event = CGEvent(keyboardEventSource: nil, virtualKey: 31, keyDown: down)!
+        event.flags = [.maskCommand, .maskShift]
+        event.post(tap: .cghidEventTap)
+        Thread.sleep(forTimeInterval: 0.1)
+    }
 } else if action == "scroll" || action == "bounds" || action == "bounds-last" {
     let parts = argument.components(separatedBy: "\t")
     guard let element = (action == "bounds-last" ? findLast(app, parts[0]) : find(app, parts[0])),

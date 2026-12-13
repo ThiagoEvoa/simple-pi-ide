@@ -3,6 +3,17 @@ use super::*;
 use crate::pi::{CATALOG_FAILURE, ResumeOutcome, SavedSession};
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(super) struct SidebarResume {
+    project: PathBuf,
+    row: SavedSession,
+    cancelled: Arc<AtomicBool>,
+    failed: bool,
+}
+
+impl Drop for SidebarResume {
+    fn drop(&mut self) { self.cancelled.store(true, Ordering::Release); }
+}
+
 pub(super) struct ResumeChooser {
     project: PathBuf,
     name: SharedString,
@@ -23,7 +34,58 @@ impl Drop for ResumeChooser {
 }
 
 impl RootView {
+    pub(super) fn sidebar_resume_status(&self, project: &Path, row: &SavedSession) -> Option<&'static str> {
+        self.sidebar_resume.as_ref()
+            .filter(|pending| pending.project == project && pending.row.path == row.path)
+            .map(|pending| if pending.failed {
+                "Could not open session. Check the original folder, history and Pi settings, then click to retry."
+            } else { "Opening session…" })
+    }
+
+    pub(super) fn cancel_sidebar_resume(&mut self) {
+        self.sidebar_resume = None;
+    }
+
+    pub(super) fn open_sidebar_session(
+        &mut self, project: PathBuf, row: SavedSession, window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.existing_resume(&row, window, cx) || self.resume_pending { return; }
+        let token = Arc::new(AtomicBool::new(false));
+        self.sidebar_resume = Some(SidebarResume {
+            project: project.clone(), row: row.clone(), cancelled: token.clone(), failed: false,
+        });
+        self.resume_pending = true;
+        let launch = self.pi_launch.clone();
+        let state = self.state_dir.clone();
+        let checks = self.pi_checks.clone();
+        let cancelled = token.clone();
+        let opening = cx.background_spawn(async move {
+            launch.resume(&project, &state, &row, &checks, &cancelled)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = opening.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                // Navigation can cancel the request, but the slot belongs to
+                // this worker until its result/owned child has been reaped.
+                this.resume_pending = false;
+                cx.notify();
+                let Some(pending) = &mut this.sidebar_resume else { return; };
+                if !Arc::ptr_eq(&pending.cancelled, &token) { return; }
+                match result {
+                    Ok(resumed) => {
+                        let project = pending.project.clone();
+                        this.sidebar_resume = None;
+                        this.import_resumed(project, resumed, window, cx);
+                    }
+                    Err(()) => pending.failed = true,
+                }
+            });
+        }).detach();
+        cx.notify();
+    }
+
     pub(super) fn show_resume(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sidebar_resume();
         let Some(project) = self.selected_project() else {
             return;
         };
@@ -57,6 +119,7 @@ impl RootView {
                 if let Some(chooser) = &mut this.resume_chooser
                     && Arc::ptr_eq(&chooser.cancelled, &token)
                 {
+                    this.saved_sidebar.insert(chooser.project.clone(), result.clone());
                     chooser.rows = Some(result);
                     cx.notify();
                 }
@@ -165,65 +228,69 @@ impl RootView {
                     return;
                 };
                 let project = chooser.project.clone();
-                // SPI-032: a missing saved working folder still opens as a
-                // read-only, inspectable history; a present folder keeps the
-                // live session. Neither recreates the folder nor falls back
-                // to the project root.
-                let (saved, history, session) = match resumed {
-                    ResumeOutcome::Session(resumed) => {
-                        (resumed.saved, resumed.history, Some(resumed.session))
-                    }
-                    ResumeOutcome::HistoryOnly(history_only) => {
-                        (history_only.saved, history_only.history, None)
-                    }
-                };
-                if this.existing_resume(&saved, window, cx) {
-                    return;
-                }
-                // No New Chat path: never allocate a fresh worktree or preview.
-                let id = this.next_chat_id;
-                this.next_chat_id += 1;
-                let mut chat = Chat::empty(id, cx);
-                chat.preview_pending = false;
-                chat.history_key = Some((saved.id.clone(), saved.path.clone()));
-                chat.next_model = session
-                    .as_ref()
-                    .and_then(|session| session.selections().model.clone())
-                    .or_else(|| saved.saved_model.clone())
-                    .or_else(|| saved.explicit_model.clone());
-                chat.next_thinking = session
-                    .as_ref()
-                    .and_then(|session| session.selections().thinking.clone())
-                    .or_else(|| saved.saved_thinking.clone());
-                if let Some(session) = &session {
-                    chat.record_selections(session.selections().clone());
-                }
-                chat.messages = history
-                    .into_iter()
-                    .map(|(role, entry)| ChatMessage { role, entry })
-                    .collect();
-                let missing = session.is_none();
-                chat.working_context = Some(Ok(WorkingContext {
-                    isolated: saved.cwd != project,
-                    path: saved.cwd,
-                    missing,
-                    shared_reason: Some(if missing {
-                        "The saved working folder is missing. Its surviving history stays read-only; sending is disabled. The IDE never recreates the folder or falls back to the project root."
-                    } else {
-                        "Resumed in the original working folder. No new worktree was created."
-                    }),
-                }));
-                chat.title = session.as_ref().and_then(|session| session.session_name.clone())
-                    .or(Some(saved.title));
-                chat.session = session;
-                this.chats.entry(project.clone()).or_default().push(chat);
                 this.resume_chooser = None;
-                this.select_chat(&project, id, cx);
-                this.composer_focus.focus(window, cx);
+                this.import_resumed(project, resumed, window, cx);
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn import_resumed(&mut self, project: PathBuf, resumed: ResumeOutcome, window: &mut Window, cx: &mut Context<Self>) {
+        // SPI-032: a missing saved working folder still opens as a
+        // read-only, inspectable history; a present folder keeps the
+        // live session. Neither recreates the folder nor falls back
+        // to the project root.
+        let (saved, history, session) = match resumed {
+            ResumeOutcome::Session(resumed) => {
+                (resumed.saved, resumed.history, Some(resumed.session))
+            }
+            ResumeOutcome::HistoryOnly(history_only) => {
+                (history_only.saved, history_only.history, None)
+            }
+        };
+        if self.existing_resume(&saved, window, cx) {
+            return;
+        }
+        // No New Chat path: never allocate a fresh worktree or preview.
+        let id = self.next_chat_id;
+        self.next_chat_id += 1;
+        let mut chat = Chat::empty(id, cx);
+        chat.preview_pending = false;
+        chat.history_key = Some((saved.id.clone(), saved.path.clone()));
+        chat.next_model = session
+            .as_ref()
+            .and_then(|session| session.selections().model.clone())
+            .or_else(|| saved.saved_model.clone())
+            .or_else(|| saved.explicit_model.clone());
+        chat.next_thinking = session
+            .as_ref()
+            .and_then(|session| session.selections().thinking.clone())
+            .or_else(|| saved.saved_thinking.clone());
+        if let Some(session) = &session {
+            chat.record_selections(session.selections().clone());
+        }
+        chat.messages = history
+            .into_iter()
+            .map(|(role, entry)| ChatMessage { role, entry })
+            .collect();
+        let missing = session.is_none();
+        chat.working_context = Some(Ok(WorkingContext {
+            isolated: saved.cwd != project,
+            path: saved.cwd,
+            missing,
+            shared_reason: Some(if missing {
+                "The saved working folder is missing. Its surviving history stays read-only; sending is disabled. The IDE never recreates the folder or falls back to the project root."
+            } else {
+                "Resumed in the original working folder. No new worktree was created."
+            }),
+        }));
+        chat.title = session.as_ref().and_then(|session| session.session_name.clone())
+            .or(Some(saved.title));
+        chat.session = session;
+        self.chats.entry(project.clone()).or_default().push(chat);
+        self.select_chat(&project, id, cx);
+        self.composer_focus.focus(window, cx);
     }
 
     fn resume_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {

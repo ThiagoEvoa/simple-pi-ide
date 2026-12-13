@@ -141,7 +141,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
 
         def check_list(stage):
             action('click', project.name)
-            action('click', 'Resume Pi Session')
+            action('resume')
             tree = observe(stage, lambda t: binding['session_id'] in t and 'SPI030 CLI A' in t
                            and 'SPI030 Custom CLI A' in t)
             assert 'SPI030 CLI B' not in tree and cli_b['id'] not in tree, tree
@@ -153,7 +153,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
             assert 'Saved IDE association' in tree
             assert tree.count('Session: ') == 3, tree
             action('click', 'Cancel')
-            after = observe(stage + ' cancel without imports', lambda t: 'Resume Pi Session' in t
+            after = observe(stage + ' cancel without imports', lambda t: 'New Chat' in t
                             and 'Project: ' not in t)
             assert 'SPI030 CLI A' not in after and 'SPI030 CLI B' not in after
             assert 'SPI030 Custom CLI A' not in after and 'SPI030 Custom CLI B' not in after
@@ -186,7 +186,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
             else:
                 keys(48, 48, 36)  # list, Cancel, Enter
             after = observe(stage + ' dismissed without pointer',
-                            lambda t: 'Project: ' not in t and 'Resume Pi Session' in t)
+                            lambda t: 'Project: ' not in t and 'New Chat' in t)
             assert 'SPI030 CLI A' not in after and 'SPI030 CLI B' not in after
             assert 'SPI030 Custom CLI A' not in after and 'SPI030 Custom CLI B' not in after
             assert 'Chat 2' not in after
@@ -196,7 +196,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
         observe('production window', lambda t: project.name in t)
         action('click', project.name)
         for dismiss in ['Escape', 'keyboard Cancel']:
-            action('click', 'Resume Pi Session')
+            action('resume')
             observe('actual SDK empty state / ' + dismiss,
                     lambda t: 'No Pi sessions associated with this project.' in t)
             assert not session_store.exists(), 'empty enumeration must not create a store'
@@ -229,7 +229,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
         cli_b = create_cli(other, 'SPI030 CLI B')
         custom_a = create_cli(project, 'SPI030 Custom CLI A', 'spi030-Custom.id_1')
         custom_b = create_cli(other, 'SPI030 Custom CLI B', 'spi030-unrelated-id')
-        action('click', 'Resume Pi Session')
+        action('resume')
         tree = observe('actual UUID/custom CLI A listed without unrelated UUID/custom CLI B',
                        lambda t: 'SPI030 CLI A' in t and 'SPI030 Custom CLI A' in t)
         assert cli_a['id'] in tree and cli_b['id'] not in tree and 'SPI030 CLI B' not in tree
@@ -269,7 +269,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                 record_path.write_text('{}')
             else:
                 record_path.write_bytes(binding_bytes)
-            action('click', 'Resume Pi Session')
+            action('resume')
             observe(stage + ' opened', lambda t: 'Could not list Pi sessions' in t
                     if failed or retry else binding['session_id'] in t)
             if retry:
@@ -342,7 +342,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                         stage = f'loading / result under Quit={result_under_quit} / Stay Open {stay} / {dismiss}'
                         (root / 'stall-helper').touch()
                         (root / 'helper.pid').unlink(missing_ok=True)
-                        action('click', 'Resume Pi Session')
+                        action('resume')
                         child = int(wait_for(lambda: (root / 'helper.pid').read_text()
                                              if (root / 'helper.pid').exists() else None, 'held SDK helper'))
                         observe(stage + ' opened', lambda t: 'Listing Pi sessions…' in t)
@@ -388,7 +388,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                 for dismiss in ['Escape', 'keyboard Cancel']:
                     stage = f'{retry} Retry / {"recovery" if recover else "repeated failure"} / {dismiss}'
                     record_path.write_text('{}')
-                    action('click', 'Resume Pi Session')
+                    action('resume')
                     tree = observe(stage + ' initial error', lambda t: 'Could not list Pi sessions' in t)
                     assert 'No Pi sessions associated with this project.' not in tree
                     if recover:
@@ -408,7 +408,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                     else:
                         keys(48, 48, 48, 36)  # list, Retry, Cancel, Enter
                     after = observe(stage + ' dismissed without pointer',
-                                    lambda t: 'Project: ' not in t and 'Resume Pi Session' in t)
+                                    lambda t: 'Project: ' not in t and 'New Chat' in t)
                     assert 'SPI030 CLI A' not in after and 'SPI030 CLI B' not in after
                     assert 'Chat 2' not in after
         record_path.write_bytes(binding_bytes)
@@ -448,7 +448,7 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                         (root / 'stall-helper').touch()
                         (root / 'helper.pid').unlink(missing_ok=True)
                         record_path.write_bytes(binding_bytes)
-                        action('click', 'Resume Pi Session')
+                        action('resume')
                         wait_for(lambda: (root / 'helper.pid').exists(), 'held listing helper')
                         observe(stage + ' loading', lambda t: 'Listing Pi sessions…' in t)
                         if focus == 'list':
@@ -469,13 +469,13 @@ os.execv({str(node)!r}, [{str(node)!r}, *sys.argv[1:]])
                         else:
                             keys(48, 36)
                         observe(stage + ' dismissed without pointer',
-                                lambda t: 'Project: ' not in t and 'Resume Pi Session' in t)
+                                lambda t: 'Project: ' not in t and 'New Chat' in t)
             record_path.write_bytes(binding_bytes)
             check_retained('all async focus paths preserve histories and associations')
             (root / 'stall-helper').touch()
             def stalled_listing():
                 (root / 'helper.pid').unlink(missing_ok=True)
-                action('click', 'Resume Pi Session')
+                action('resume')
                 child = int(wait_for(lambda: (root / 'helper.pid').read_text() if (root / 'helper.pid').exists() else None,
                                      'scripted stalled helper PID'))
                 parent = subprocess.check_output(['/bin/ps', '-o', 'ppid=', '-p', str(child)], text=True).strip()

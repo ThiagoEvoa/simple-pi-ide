@@ -123,6 +123,7 @@ mod files;
 mod fork;
 mod quit;
 mod rename;
+mod persistence;
 mod resume;
 mod session_info;
 mod slash;
@@ -136,6 +137,9 @@ use quit::{Quit, QuitDialog};
 pub fn install_native_quit_handler(cx: &App) {
     quit::native::install(cx);
 }
+
+// Keep session discovery available without a redundant sidebar entry.
+gpui::actions!(sessions, [BrowseSavedSessions]);
 
 struct ComposerKeyBindings;
 impl gpui::Global for ComposerKeyBindings {}
@@ -361,11 +365,14 @@ pub struct RootView {
     selected: Option<usize>,
     state_dir: PathBuf,
     chats: HashMap<PathBuf, Vec<Chat>>,
+    saved_sidebar: HashMap<PathBuf, Result<Vec<crate::pi::SavedSession>, ()>>,
+    draft_bytes: persistence::DraftBytes,
     selected_chat: Option<(PathBuf, u64)>,
     // Runtime-only navigation memory; drafts never move between projects.
     last_selected_chat: HashMap<PathBuf, u64>,
     next_chat_id: u64,
     composer_focus: gpui::FocusHandle,
+    workspace_focus: gpui::FocusHandle,
     composer_selection: std::ops::Range<usize>,
     composer_selection_reversed: bool,
     composer_marked_range: Option<std::ops::Range<usize>>,
@@ -376,6 +383,7 @@ pub struct RootView {
     quit_dialog: Option<QuitDialog>,
     resume_chooser: Option<resume::ResumeChooser>,
     resume_pending: bool,
+    sidebar_resume: Option<resume::SidebarResume>,
     rename_dialog: Option<rename::RenameDialog>,
     session_info_dialog: Option<session_info::SessionInfoDialog>,
     // SPI-044: the graphical selector over Pi's validated session tree.
@@ -1361,13 +1369,18 @@ impl RootView {
                 closing_checks.shutdown();
             }
         });
+        let draft_bytes = Arc::new(persistence::DraftStore::default());
+        let quitting_drafts = draft_bytes.clone();
+        let quitting_state = state_dir.clone();
         let quitting_checks = pi_checks.clone();
-        let quit = cx.on_app_quit(move |_, _| {
+        let quit = cx.on_app_quit(move |_, cx| {
             // App-level hook also covers Quit while the window is still open.
             quitting_checks.shutdown();
-            async {}
+            let drafts = quitting_drafts.clone();
+            let state = quitting_state.clone();
+            cx.background_spawn(async move { persistence::write_drafts(&state, &drafts) })
         });
-        Self {
+        let mut view = Self {
             projects,
             pi_launch,
             pi_checks,
@@ -1375,6 +1388,7 @@ impl RootView {
             quit_dialog: None,
             resume_chooser: None,
             resume_pending: false,
+            sidebar_resume: None,
             rename_dialog: None,
             session_info_dialog: None,
             tree_dialog: None,
@@ -1386,10 +1400,13 @@ impl RootView {
             selected: None,
             state_dir,
             chats: HashMap::new(),
+            saved_sidebar: HashMap::new(),
+            draft_bytes,
             selected_chat: None,
             last_selected_chat: HashMap::new(),
             next_chat_id: 0,
             composer_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            workspace_focus: cx.focus_handle(),
             composer_selection: 0..0,
             composer_selection_reversed: false,
             composer_marked_range: None,
@@ -1398,7 +1415,18 @@ impl RootView {
             composer_scroll: gpui::ScrollHandle::new(),
             composer_reveal_caret: false,
             composer_goal_x: None,
+        };
+        view.restore_drafts(cx);
+        view.watch_drafts(cx);
+        for project in view
+            .projects
+            .iter()
+            .map(|p| p.path.clone())
+            .collect::<Vec<_>>()
+        {
+            view.discover_sidebar_sessions(project, cx);
         }
+        view
     }
     /// The projects added through the folder picker, in the order they were
     /// added.
@@ -1540,6 +1568,7 @@ impl RootView {
     /// project clears the active chat view while keeping this draft attached
     /// to its original project.
     pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.cancel_sidebar_resume();
         let Some(project) = self.selected_project() else {
             return;
         };
@@ -1595,6 +1624,7 @@ impl RootView {
     /// Pi session history, or any association stored outside the project list.
     /// The sidebar's per-entry Remove Project action calls this method.
     pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        self.cancel_sidebar_resume();
         let Some(index) = self
             .projects
             .iter()
@@ -1645,6 +1675,7 @@ impl RootView {
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_else(|| path.display().to_string());
+            self.discover_sidebar_sessions(path.clone(), cx);
             self.projects.push(Project {
                 path,
                 name: name.into(),
@@ -1664,6 +1695,7 @@ impl RootView {
     /// a chat. Like the sidebar header, unavailable entries are inspectable
     /// but cannot become an active context.
     fn select_project(&mut self, ix: usize, cx: &mut Context<Self>) {
+        self.cancel_sidebar_resume();
         if let Some(project) = self.projects.get(ix)
             && project.is_available()
         {
@@ -1682,6 +1714,7 @@ impl RootView {
     /// A row under another project switches both contexts together. Clicking
     /// the already active row does not destroy its selection or preedit.
     fn select_chat(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
+        self.cancel_sidebar_resume();
         let Some(ix) = self
             .projects
             .iter()
@@ -1703,6 +1736,17 @@ impl RootView {
         }
         self.selected = Some(ix);
         self.last_selected_chat.insert(path.to_path_buf(), id);
+        let preview = self.chats.get_mut(path)
+            .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+            .filter(|chat| !chat.preview_pending && chat.pi_selections.is_none() && chat.history_key.is_none())
+            .and_then(|chat| {
+                let cwd = chat.working_context.as_ref()?.as_ref().ok()?.path.clone();
+                chat.preview_pending = true;
+                Some(cwd)
+            });
+        if let Some(cwd) = preview {
+            self.inspect_pi_defaults(path.to_path_buf(), id, cwd, cx);
+        }
         cx.notify();
         true
     }
@@ -2973,7 +3017,7 @@ impl RootView {
                             .id("send-guidance").role(gpui::Role::Status)
                             .child(text!(if chat.connection_lost && chat.session_notice.is_some() {
                                 "Send unavailable: this connection was closed. See the session-operation outcome below for recovery."
-                            } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent drafts are in memory until you quit.") }))),
+                            } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent chats and drafts are saved locally.") }))),
                 )
                 .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
@@ -3228,7 +3272,30 @@ impl RootView {
                                                 }
                                             }))
                                     }),
-                            ),
+                            )
+                            .children(self.saved_rows(&project.path).into_iter().enumerate().map(|(index, row)| {
+                                let owner = project.path.clone();
+                                let keyboard_owner = owner.clone();
+                                let keyboard_row = row.clone();
+                                div().flex_none().px_2().py_1().text_color(rgb(TEXT_PRIMARY))
+                                    .id(format!("saved-session-{ix}-{index}"))
+                                    .debug_selector(move || format!("saved-session-{ix}-{index}"))
+                                    .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
+                                    .tab_index(0).tab_stop(true).cursor_pointer()
+                                    .focus_visible(|s| s.bg(rgb(0x454851)))
+                                    .flex().flex_col()
+                                    .child(text!(row.title.clone()))
+                                    .when_some(self.sidebar_resume_status(&project.path, &row), |view, status| view.child(
+                                        div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(text!(status))
+                                    ))
+                                    .on_click(cx.listener(move |this, _, window, cx| this.open_saved_row(&owner, row.clone(), window, cx)))
+                                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                            this.open_saved_row(&keyboard_owner, keyboard_row.clone(), window, cx);
+                                            cx.stop_propagation();
+                                        }
+                                    }))
+                            })),
                     )
             })
             .collect()
@@ -3250,9 +3317,6 @@ impl Render for RootView {
             }
             return self.render_quit_dialog(cx);
         }
-        if self.delete_dialog.is_some() {
-            return self.render_delete(window, cx);
-        }
         if self.resume_chooser.is_some() {
             return self.render_resume(window, cx);
         }
@@ -3271,7 +3335,15 @@ impl Render for RootView {
         if self.fork_dialog.is_some() {
             return self.render_fork(window, cx);
         }
-        div()
+        // The discovery shortcut must also work before any chat is selected,
+        // when there is no composer focus node in the rendered tree.
+        if self.selected_chat.is_none() && !self.workspace_focus.contains_focused(window, cx) {
+            self.workspace_focus.focus(window, cx);
+        }
+        div().relative().track_focus(&self.workspace_focus)
+            .on_action(cx.listener(|this, _: &BrowseSavedSessions, _, cx| {
+                if this.delete_dialog.is_none() { this.show_resume(cx); }
+            }))
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
             .on_action(cx.listener(|this, _: &StopRun, _, cx| this.stop_run(cx)))
@@ -3339,6 +3411,10 @@ impl Render for RootView {
                                     )),
                             ),
                     )
+                    .when(self.drafts_unavailable(), |sidebar| sidebar.child(
+                        div().id("draft-storage-warning").text_xs().text_color(rgb(TEXT_SECONDARY)).role(gpui::Role::Status)
+                            .child(text!("Draft storage unreadable. Autosave disabled; check drafts.json and restart."))
+                    ))
                     .child(if self.projects.is_empty() {
                         div()
                             .text_sm()
@@ -3373,38 +3449,11 @@ impl Render for RootView {
                                         cx.listener(|this, _, _window, cx| this.new_chat(cx)),
                                     ),
                             )
-                            .child(
-                                div()
-                                    .id("resume-pi-session")
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Resume Pi Session")
-                                    .tab_index(0)
-                                    .tab_stop(true)
-                                    .cursor_pointer()
-                                    .text_sm()
-                                    .text_color(rgb(TEXT_SECONDARY))
-                                    .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                                    .debug_selector(|| "resume-pi-session".to_owned())
-                                    .child(text!("Resume Pi Session"))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_resume(cx);
-                                    }))
-                                    .on_key_down(cx.listener(
-                                        |this, event: &gpui::KeyDownEvent, _, cx| {
-                                            if matches!(
-                                                event.keystroke.key.as_str(),
-                                                "enter" | "space"
-                                            ) {
-                                                this.show_resume(cx);
-                                                cx.stop_propagation();
-                                            }
-                                        },
-                                    )),
-                            )
                     }),
             )
             .child(self.workspace(window, cx))
             .children(self.render_file_pane(cx))
+            .when(self.delete_dialog.is_some(), |view| view.child(self.render_delete(window, cx)))
             .into_any_element()
     }
 }
@@ -3667,6 +3716,7 @@ pub fn open_main_window_with_pi(
     if !cx.has_global::<ComposerKeyBindings>() {
         cx.bind_keys([
             gpui::KeyBinding::new("cmd-q", Quit, None),
+            gpui::KeyBinding::new("cmd-shift-o", BrowseSavedSessions, None),
             gpui::KeyBinding::new("cmd-w", Quit, None),
             gpui::KeyBinding::new("tab", FocusNext, None),
             gpui::KeyBinding::new("shift-tab", FocusPrevious, None),

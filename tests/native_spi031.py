@@ -26,6 +26,7 @@ def main():
     parser.add_argument('--app-binary', type=Path)
     parser.add_argument('--evidence-dir', type=Path, required=True)
     parser.add_argument('--shared', action='store_true')
+    parser.add_argument('--check-sidebar-open', action='store_true', help='Verify one-click sidebar opening after relaunch')
     parser.add_argument('--custom-id', action='store_true')
     parser.add_argument('--symlink-store', action='store_true')
     parser.add_argument('--check-cancellation', action='store_true', help='Also exercise a scripted held Pi startup on macOS')
@@ -140,7 +141,7 @@ def main():
             action('click', 'Send')
 
         def list_and_choose(title, bottom=False):
-            action('click', 'Resume Pi Session')
+            action('resume')
             observe('chooser lists ' + title, lambda t: 'Open session ' + title in t)
             if bottom:
                 action('scroll', 'Associated Pi sessions\t-3000')
@@ -198,6 +199,16 @@ def main():
         subprocess.run([str(root / 'bin/node'), '--input-type=module', '-e', name_script, sdk.as_uri(), str(ide_file)],
                        env=env, check=True)
         ide_bytes = ide_file.read_bytes()
+        if args.check_sidebar_open:
+            start()
+            observe('sidebar saved row restored without selecting a chat', lambda t:
+                    'Open saved session SPI031 IDE history' in t and 'No chat selected' in t)
+            action('click', 'Open saved session SPI031 IDE history')
+            observe('sidebar click directly opens actual Pi history without confirmation', lambda t:
+                    'SPI031 IDEseed result:' in t and 'CLI writer closed — Open session' not in t
+                    and 'Next prompt model: spi031-local/reasoner' in t and 'Next thinking: high' in t)
+            assert ide_file.read_bytes() == ide_bytes and mapping.read_bytes() == binding_bytes
+            close()
         start()
         observe('restart never implicitly resumes', lambda t: 'No chat selected' in t)
         action('click', 'SPI031 project')

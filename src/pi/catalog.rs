@@ -31,7 +31,7 @@ fn valid_pi_session_id(id: &str) -> bool {
 }
 
 const LIMIT: usize = 4 * 1024 * 1024;
-pub(crate) const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
+pub(crate) const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9/1.10’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
 
 impl PiLaunch {
     pub(crate) fn list_project_sessions(
@@ -57,8 +57,9 @@ impl PiLaunch {
             return Err(());
         }
         // Resolve the package belonging to the actual PATH-selected Pi, not a
-        // different global installation. Standalone binaries without the SDK
-        // fail explicitly rather than guessing at their history format.
+        // different global installation. Pi 1.9 and 1.10 share the verified
+        // SessionManager/settings adapter contract. Other versions and standalone
+        // binaries without the SDK fail rather than guessing their history format.
         let pi = self.executable().ok_or(())?;
         let package = pi
             .ancestors()
@@ -69,7 +70,9 @@ impl PiLaunch {
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                     .is_some_and(|p| {
                         p["name"] == "@earendil-works/pi-coding-agent"
-                            && p["version"].as_str().is_some_and(|v| v.starts_with("1.9."))
+                            && p["version"].as_str().is_some_and(|v| {
+                                v.starts_with("1.9.") || v.starts_with("1.10.")
+                            })
                     })
             })
             .ok_or(())?;

@@ -126,7 +126,7 @@ def main():
             start()
             observe('launch selects no chat', lambda t: 'No chat selected' in t)
             action('click', 'SPI033 project')
-            action('click', 'Resume Pi Session')
+            action('resume')
             observe('chooser reads persisted ' + title, lambda t: 'Open session ' + title in t)
             action('click', 'Open session ' + title)
             observe('explicit CLI handoff', lambda t: 'CLI writer closed — Open session' in t)
