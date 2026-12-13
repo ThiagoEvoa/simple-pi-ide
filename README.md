@@ -820,6 +820,10 @@ New Chat prepares its working context before enabling Send and previews Pi's
 defaults; the first Send validates Pi configuration, then submits the captured
 prompt. The workspace
 shows the working state, effective path, and user/assistant messages in order.
+On an unsent chat whose context is a healthy isolated allocation, the working
+context lines and the “New chat · not sent” marker collapse out of view until
+the first message; they stay in the accessibility tree and stay visible in
+diagnostic and shared-folder states.
 
 For an eligible **Git project** (a repository root or nested folder, including
 inside a linked worktree), New Chat resolves its checked-out `HEAD` to a commit

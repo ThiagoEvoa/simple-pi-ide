@@ -2164,6 +2164,15 @@ impl RootView {
                 .as_ref()
                 .map(|pending| pending.cwd.display().to_string());
             let has_messages = !chat.messages.is_empty();
+            // A settled, healthy isolated context on an unsent chat collapses
+            // to zero height so the pane stays clean until the first message.
+            // The lines remain in the element tree (accessibility), and every
+            // diagnostic state keeps them visible.
+            let context_quiet = !has_messages
+                && matches!(
+                    &chat.working_context,
+                    Some(Ok(context)) if context.isolated && !context.missing
+                );
             let run_error = chat.run_error;
             let readiness = chat.readiness;
             let stop = chat.stop.clone();
@@ -2223,16 +2232,25 @@ impl RootView {
                         .child(self.rename_control(chat, cx))
                         .child(self.delete_control(chat, cx)),
                 )
+                // The working-context block collapses on a clean unsent chat;
+                // see context_quiet above. Diagnostic and shared-folder states
+                // always render it.
                 .child(
-                    div()
-                        .text_sm()
-                        .text_color(rgb(TEXT_SECONDARY))
-                        .child(text!(format!("Working context: {project_path}")))
-                        .debug_selector(|| "working-context".to_string()),
+                    div().flex().flex_col().gap_3()
+                        .when(context_quiet, |view| view.h(px(0.)).overflow_hidden())
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(rgb(TEXT_SECONDARY))
+                                .child(text!(format!("Working context: {project_path}")))
+                                .debug_selector(|| "working-context".to_string()),
+                        )
+                        .child(div().id("working-context-status").role(gpui::Role::Status).max_h(px(120.)).overflow_y_scroll().flex_none()
+                            .text_sm().text_color(rgb(TEXT_SECONDARY))
+                            .child(text!(context_state.to_owned())))
+                        .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
+                            .child(text!(format!("Effective working path: {effective_path}"))))
                 )
-                .child(div().id("working-context-status").role(gpui::Role::Status).max_h(px(120.)).overflow_y_scroll().flex_none()
-                    .text_sm().text_color(rgb(TEXT_SECONDARY))
-                    .child(text!(context_state.to_owned())))
                 .when_some(shared_reason, |view, reason| view.child(div().text_sm().text_color(rgb(TEXT_SECONDARY)).child(text!(reason))))
                 .when(context_failed, |view| view.child(
                     div().id("retry-working-context").role(gpui::Role::Button).aria_label("Retry working context")
@@ -2250,13 +2268,14 @@ impl RootView {
                             }
                         }))
                 ))
-                .child(div().text_sm().text_color(rgb(TEXT_SECONDARY))
-                    .child(text!(format!("Effective working path: {effective_path}"))))
                 .child(
                     div().id("chat-transcript").role(gpui::Role::Group).aria_label("Chat transcript").debug_selector(|| "chat-transcript".to_string())
                         .flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()
                         .text_sm().text_color(rgb(TEXT_PRIMARY))
-                        .when(!has_messages, |view| view.child(text!("New chat · not sent")))
+                        // Same collapse as the context block: the unsent
+                        // marker stays in the accessibility tree but is not
+                        // painted on an otherwise clean chat pane.
+                        .when(!has_messages, |view| view.child(div().h(px(0.)).overflow_hidden().child(text!("New chat · not sent"))))
                         .children(chat.messages.iter().enumerate().map(|(index, message)| {
                             let row = div().id(format!("message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
                             match &message.entry {
