@@ -1,0 +1,72 @@
+name: macOS release
+
+on:
+  push:
+    branches: [main]
+
+# Cancel obsolete builds rather than publish an older push after a newer one.
+concurrency:
+  group: macos-main-release
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  release:
+    name: Build and publish Apple Silicon DMG
+    runs-on: macos-15
+    timeout-minutes: 60
+    permissions:
+      contents: write # Create the release and its tag using GITHUB_TOKEN.
+    env:
+      CARGO_TERM_COLOR: always
+      MACOSX_DEPLOYMENT_TARGET: '12.0'
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-darwin --toolchain stable
+      - name: Test macOS packaging
+        run: python3 -m unittest discover -s tests -p test_macos_package.py -v
+      - name: Build production binary only
+        run: cargo +stable build --locked --release --target aarch64-apple-darwin --bin simple-pi-ide
+      - name: Package and verify app and DMG
+        env:
+          BUILD_NUMBER: ${{ github.run_number }}
+        run: |
+          VERSION=$(cargo +stable metadata --locked --no-deps --format-version 1 | python3 -c 'import json,sys; print(next(p["version"] for p in json.load(sys.stdin)["packages"] if p["name"] == "simple-pi-ide"))')
+          bash scripts/package-macos.sh \
+            target/aarch64-apple-darwin/release/simple-pi-ide \
+            dist "$BUILD_NUMBER" "$VERSION"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          BUILD_NUMBER: ${{ github.run_number }}
+          BUILD_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          TAG="main-build-${BUILD_NUMBER}-${BUILD_ATTEMPT}"
+          cat > "$RUNNER_TEMP/release-notes.md" <<EOF
+          Automated main-branch build from commit ${GITHUB_SHA}.
+
+          **Apple Silicon (M1 or newer), macOS 12 or later.** Intel Macs are not supported by this download.
+
+          1. Download and open Simple-Pi-IDE-apple-silicon.dmg.
+          2. Drag Simple Pi IDE to Applications.
+          3. This build is **not Developer ID signed or notarized**. After trying to open it, use **System Settings → Privacy & Security → Open Anyway** if macOS blocks it. Only proceed if you trust this source.
+          4. Pi, Node.js and Git must be installed separately, with your Pi provider configured. See the [installation instructions](https://github.com/${GH_REPO}/blob/${GITHUB_SHA}/README.md#install).
+
+          The app reads your zsh login configuration to locate Pi when launched from Finder.
+          SHA256SUMS.txt contains the DMG checksum. These are development snapshots, not manually tested stable releases.
+          EOF
+          gh release create "$TAG" \
+            --target "$GITHUB_SHA" \
+            --title "macOS build ${BUILD_NUMBER}.${BUILD_ATTEMPT}" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            --draft \
+            dist/Simple-Pi-IDE-apple-silicon.dmg dist/SHA256SUMS.txt
+          # Publish only after both assets have uploaded successfully.
+          gh release edit "$TAG" --draft=false --latest
+          gh release view "$TAG" --json url,targetCommitish,assets

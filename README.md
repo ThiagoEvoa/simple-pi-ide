@@ -5,7 +5,7 @@ A lightweight desktop interface for <a href="https://pi.dev">Pi</a>, built with
 <a href="https://gpui.rs">GPUI</a> and Rust. No WebView.</p>
 
 <p align="center"><a href="#install"><b>Install on macOS</b></a><br>
-<sub>Built from source. Bring your existing Pi setup.</sub></p>
+<sub>Download for Apple Silicon, or build from source. Bring your existing Pi setup.</sub></p>
 
 <p align="center"><img src="docs/app.png" width="960" alt="Simple Pi IDE on macOS, showing the project and chat sidebar, a new chat workspace, and the message composer with model and thinking controls."></p>
 
@@ -30,22 +30,43 @@ does not mean inference runs locally.
 
 ## Install
 
-**macOS · build from source.** The app currently runs from a local Rust build;
-these instructions do not require a DMG or app bundle.
+### Download for macOS (Apple Silicon)
 
-### 1. Prepare your Mac
+[**Download the latest macOS app**](https://github.com/ThiagoEvoa/simple-pi-ide/releases/latest)
+— choose **Simple-Pi-IDE-apple-silicon.dmg** under **Assets**.
+Requires an **M1 or newer Mac running macOS 12 or later**. Intel users can build
+from source below. No Rust toolchain is needed for the download.
 
-Install the [Rust toolchain](https://rustup.rs), Git, and Apple's Xcode Command
-Line Tools. If the Command Line Tools are not already installed:
+1. Open the DMG and drag **Simple Pi IDE** to **Applications**.
+2. Install Pi and configure your provider using [Set up Pi](#set-up-pi) below.
+   Node.js and Git are also required; Rust and Xcode are not needed for the
+   prebuilt app itself. Git may prompt you to install Apple's Command Line Tools
+   if it is not already available.
+3. Open the app from Applications. These builds are **not Developer ID signed
+   or notarized**, so macOS may block the first launch. After attempting to open
+   it, go to **System Settings → Privacy & Security → Open Anyway** and confirm.
+   On macOS 12, use **System Preferences → Security & Privacy → General**.
+   Only bypass this warning for a download you trust.
+
+The app loads your **zsh login configuration** so Finder launches can find Pi,
+Node.js and Git. If they work in Terminal but not in the app, make their PATH
+setup available in `~/.zprofile` (not only `~/.zshrc`), then quit and reopen the
+app. Check the same environment with:
 
 ```sh
-xcode-select --install
+/bin/zsh -lc 'pi --version; node --version; git --version'
 ```
 
-GPUI uses runtime Metal shaders, so a separate Metal Toolchain component is not
-needed.
+Existing Pi authentication is reused; Pi is not bundled with the download.
 
-### 2. Set up Pi
+Each push to `main` triggers an automated build and publishes a new release if
+successful. New pushes can cancel an older build still in progress. These are
+**development snapshots**, not manually tested stable releases. Releases include
+`SHA256SUMS.txt`; run `shasum -a 256 Simple-Pi-IDE-apple-silicon.dmg` to compare
+the downloaded file's checksum. There is no in-app updater: download a newer
+DMG and replace the app when needed.
+
+### Set up Pi
 
 Pi must be available on the same terminal's `PATH`. If you already use Pi, check
 `pi --version` before continuing. Otherwise, install it with
@@ -65,7 +86,21 @@ The install command pins **Pi 1.9.0**, the version used for the project's broade
 session and command checks. Saved-session discovery also supports **Pi 1.10.x**;
 that is not a claim that every command has been verified on 1.10.x.
 
-### 3. Build and launch
+### Build from source (optional)
+
+Use this instead of the DMG if you want to develop the app or build for an Intel
+Mac. Set up Pi as described above, then install the
+[Rust toolchain](https://rustup.rs), Git, and Apple's Xcode Command Line Tools.
+If the Command Line Tools are not already installed:
+
+```sh
+xcode-select --install
+```
+
+GPUI uses runtime Metal shaders, so a separate Metal Toolchain component is not
+needed.
+
+Build and launch:
 
 ```sh
 git clone https://github.com/ThiagoEvoa/simple-pi-ide.git
@@ -80,7 +115,7 @@ binary from the same terminal environment:
 ./target/release/simple-pi-ide
 ```
 
-### 4. Start a conversation
+### Start a conversation
 
 1. Click **+** beside **Projects** and choose a working folder, or use **+** beside
    **Chat** for a standalone conversation.
