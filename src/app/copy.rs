@@ -1,5 +1,7 @@
 //! SPI-048: Pi owns response selection; GPUI writes the system clipboard.
+//! SPI-053: Routed through the chat-runtime seam for atomic connection ownership.
 use super::*;
+use super::chat_runtime::OperationKind;
 
 const EMPTY: &str = "No assistant response to copy. The system clipboard is unchanged.";
 
@@ -25,13 +27,21 @@ impl RootView {
             cx.notify();
             return;
         }
+        // SPI-053: Atomically acquire the connection and mark busy via the runtime.
+        // The token identifies the owning chat and generation, not whichever chat
+        // is currently selected. This ensures settlement applies to the correct chat.
+        let Some(token) = chat.chat_runtime.begin(id, OperationKind::Copy) else {
+            // Runtime is busy or closed; cannot begin operation.
+            return;
+        };
         let Some(mut session) = chat.session.take() else {
             chat.session_notice = Some(EMPTY.to_owned());
             cx.notify();
             return;
         };
-        // Exclusive, bounded read off the UI thread. The existing operation
-        // lifecycle blocks Send/repeated activation and lets Quit await it.
+        // Exclusive, bounded read off the UI thread. The runtime owns the
+        // connection lifecycle until settlement. The token is captured for
+        // settlement and will be rejected if stale.
         chat.session_operation_pending = true;
         chat.session_operation = "copy";
         chat.session_notice = Some("Reading the last assistant response from Pi…".to_owned());
@@ -53,6 +63,15 @@ impl RootView {
                 let Some(chat) = this.chats.get_mut(&project).and_then(|chats| chats.iter_mut().find(|c| c.id == id)) else {
                     return;
                 };
+                // SPI-053: Settle the operation with the captured token.
+                // The runtime rejects stale/duplicate tokens safely.
+                let success = result.is_ok();
+                let accepted = chat.chat_runtime.settle(token, success);
+                if !accepted {
+                    // Token was stale; operation was already settled or chat changed.
+                    // Do not touch a newer connection or activity.
+                    return;
+                }
                 chat.session_operation_pending = false;
                 chat.session = session;
                 chat.session_notice = Some(match result {

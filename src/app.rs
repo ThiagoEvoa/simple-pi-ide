@@ -117,6 +117,7 @@ gpui::actions!(
         CloseFilePane
     ]
 );
+mod chat_runtime;
 mod compact;
 mod copy;
 mod files;
@@ -451,6 +452,11 @@ struct Chat {
     session_operation_pending: bool,
     // Used by quit/recovery guidance for the shared session-operation lifecycle.
     session_operation: &'static str,
+    // SPI-053: private chat-runtime module for per-chat operation ownership.
+    // Owns the connection take/return lifecycle for migrated operations
+    // (copy, statistics). Ensures atomic connection acquisition, stable
+    // operation tokens, and rejection of stale/duplicate settlements.
+    chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
     session_notice: Option<String>,
@@ -581,6 +587,7 @@ impl Chat {
             tree_pending: false,
             session_operation_pending: false,
             session_operation: "fork",
+            chat_runtime: chat_runtime::ChatRuntime::new(),
             session_notice: None,
             pi_selections: None,
             pi_selection_error: None,
@@ -628,6 +635,7 @@ impl Chat {
             || self.session_operation_pending
             || self.checking_pi
             || self.run_state.is_active()
+            || self.chat_runtime.is_busy()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
