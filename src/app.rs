@@ -2711,6 +2711,7 @@ impl RootView {
             )));
             let text_layout = text.layout().clone();
             div()
+                .debug_selector(|| "chat-workspace".to_owned())
                 .flex_1()
                 .min_w_0()
                 .flex()
@@ -3592,8 +3593,9 @@ impl Render for RootView {
                             )
                     ),
             )
-            .child(self.workspace(window, cx))
-            .children(self.render_file_pane(cx))
+            .child(div().flex_1().min_w_0().h_full().flex()
+                .child(self.workspace(window, cx))
+                .children(self.render_file_pane(cx)))
             .when(self.delete_dialog.is_some(), |view| view.child(self.render_delete(window, cx)))
             .into_any_element()
     }

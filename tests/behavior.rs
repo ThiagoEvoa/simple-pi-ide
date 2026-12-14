@@ -8376,6 +8376,150 @@ fn spi037_git(path: &std::path::Path, args: &[&str]) -> String {
 }
 
 #[gpui::test]
+async fn selected_chat_file_diff_keeps_both_sides_visible_and_header_fixed(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    dirty_git_fixture(&fixture);
+    let long_line = format!(
+        "{} {}",
+        "unbroken_identifier".repeat(30),
+        "long_code_identifier ".repeat(30)
+    );
+    std::fs::write(
+        fixture.project_dir().join("selected.txt"),
+        format!("{long_line}old\nnext line\n"),
+    )
+    .unwrap();
+    std::fs::write(
+        fixture.project_dir().join("other.txt"),
+        "unselected baseline\n",
+    )
+    .unwrap();
+    fixture_git(&fixture, &["add", "."]);
+    fixture_git(&fixture, &["commit", "-m", "Selected diff fixture"]);
+    install_inspecting_pi(&fixture, "print('Open selected.txt and other.txt')");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    vctx.simulate_resize(gpui::size(gpui::px(1600.), gpui::px(1100.)));
+    settle_for_a11y(cx, &mut vctx);
+    let cwd = effective_path(cx, &window);
+    std::fs::write(
+        cwd.join("selected.txt"),
+        format!("{long_line}new\nnext line\n"),
+    )
+    .unwrap();
+    std::fs::write(cwd.join("other.txt"), "UNSELECTED FILE CHANGE\n").unwrap();
+    let composer = vctx.debug_bounds("chat-composer").unwrap();
+    vctx.simulate_click(composer.center(), gpui::Modifiers::none());
+    vctx.simulate_input("Show the two files");
+    spi030_click(cx, &mut vctx, "send-message");
+    assert!(
+        vctx.debug_bounds("file-pane-content").is_none(),
+        "mentioning a file must not open it"
+    );
+    spi030_click(cx, &mut vctx, "file-link-selected.txt");
+    for width in [1600., 960., 1200., 1920.] {
+        vctx.simulate_resize(gpui::size(gpui::px(width), gpui::px(1100.)));
+        settle_for_a11y(cx, &mut vctx);
+        let chat = vctx.debug_bounds("chat-workspace").unwrap();
+        let pane = vctx.debug_bounds("file-pane").unwrap();
+        assert!(
+            (chat.size.width - pane.size.width).abs() <= gpui::px(1.),
+            "chat and diff must split the workspace equally at {width}px: {chat:?}, {pane:?}"
+        );
+        assert!((chat.right() - pane.left()).abs() <= gpui::px(1.));
+        let viewport = vctx.debug_bounds("file-pane-content").unwrap();
+        let row = vctx.debug_bounds("working-change-row-0").unwrap();
+        let left = vctx.debug_bounds("head-cell-0").unwrap();
+        let right = vctx.debug_bounds("disk-cell-0").unwrap();
+        assert!(
+            (left.size.width - right.size.width).abs() <= gpui::px(2.),
+            "revisions must have equal column widths"
+        );
+        assert_eq!(
+            left.top(),
+            right.top(),
+            "wrapped revisions must start on the same row"
+        );
+        assert_eq!(
+            left.bottom(),
+            right.bottom(),
+            "wrapped revisions must share row height"
+        );
+        assert!((left.right() - right.left()).abs() <= gpui::px(1.));
+        assert!(
+            row.left() >= viewport.left() - gpui::px(1.)
+                && row.right() <= viewport.right() + gpui::px(1.),
+            "both diff columns must fit inside the viewport at {width}px: {row:?}, {viewport:?}"
+        );
+    }
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == &format!("1 + {long_line}new")));
+    assert!(!texts.iter().any(|t| t.contains("UNSELECTED FILE CHANGE")));
+    let row = vctx
+        .debug_bounds("working-change-row-0")
+        .expect("first diff row");
+    assert!(
+        row.size.height > gpui::px(30.),
+        "long code must wrap within its half instead of pushing the other side offscreen: {row:?}"
+    );
+    let header = vctx
+        .debug_bounds("file-pane-header")
+        .expect("visible selected file header");
+    let content = vctx.debug_bounds("file-pane-content").unwrap();
+    assert!(header.size.height > gpui::px(0.) && header.bottom() <= content.top());
+    assert!(
+        header.size.height <= gpui::px(28.),
+        "the header should contain just the filename and close icon"
+    );
+    assert!(
+        (content.top() - header.bottom() - gpui::px(8.)).abs() <= gpui::px(1.),
+        "diff must start directly below the compact header, without metadata rows"
+    );
+
+    let close = vctx.debug_bounds("close-file-pane").unwrap();
+    assert!(
+        header.contains(&close.center()),
+        "close control must be inside the header's top-right corner"
+    );
+    assert!((header.right() - close.right()).abs() <= gpui::px(1.));
+    assert!(
+        close.size.width <= gpui::px(32.) && close.size.height <= gpui::px(32.),
+        "close control must be an icon-sized button"
+    );
+
+    vctx.simulate_keystrokes("right");
+    settle_for_a11y(cx, &mut vctx);
+    let scrolled = vctx.debug_bounds("working-change-row-0").unwrap();
+    assert!(
+        (scrolled.origin.x - row.origin.x).abs() <= gpui::px(1.),
+        "horizontal input must not push either diff column out of view"
+    );
+    assert_eq!(
+        vctx.debug_bounds("file-pane-header").unwrap(),
+        header,
+        "the selected file header must stay fixed while scrolling"
+    );
+    spi030_click(cx, &mut vctx, "file-link-other.txt");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|t| t == "1 + UNSELECTED FILE CHANGE"));
+    assert!(
+        !texts.iter().any(|t| t == &format!("1 + {long_line}new")),
+        "selecting another file replaces the displayed diff"
+    );
+    let split_chat = vctx.debug_bounds("chat-workspace").unwrap();
+    spi030_click(cx, &mut vctx, "close-file-pane");
+    assert!(vctx.debug_bounds("file-pane-content").is_none());
+    let full_chat = vctx.debug_bounds("chat-workspace").unwrap();
+    assert!(
+        (full_chat.size.width - split_chat.size.width * 2.).abs() <= gpui::px(1.),
+        "closing the diff must return the full workspace to chat"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
 async fn spi037_head_to_disk_net_changes_ignore_index_and_stay_with_each_worktree(
     cx: &mut TestAppContext,
 ) {

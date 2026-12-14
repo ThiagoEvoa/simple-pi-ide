@@ -129,21 +129,24 @@ impl WorkingChanges {
         }
     }
 
-    fn render(&self) -> gpui::Div {
-        div().flex().flex_col().min_w_0()
+    fn render(&self) -> gpui::Stateful<gpui::Div> {
+        // Fit both revisions into the viewport. Each shared row grows to the
+        // taller wrapped cell, keeping subsequent lines aligned vertically.
+        div().id("working-changes").role(gpui::Role::Group).aria_label("Working tree changes")
+            .flex().flex_col().w_full().min_w_0().whitespace_normal()
             .when(self.new_file, |d| d.child(text!("New file (not in HEAD)")))
-            .child(div().child(text!(format!("Baseline: HEAD {}", self.head))))
-            .child(div().flex().w_full()
-                .child(div().flex_1().min_w(px(210.)).child(text!("HEAD")))
-                .child(div().flex_1().min_w(px(210.)).child(text!("On disk"))))
+            // Baseline provenance remains accessible without a visible metadata row.
+            .child(div().id("diff-column-headings").role(gpui::Role::Group).aria_label(format!("Baseline: HEAD {}", self.head)).flex().w_full()
+                .child(div().flex_1().min_w_0().child(text!("HEAD")))
+                .child(div().flex_1().min_w_0().child(text!("On disk"))))
             .when(self.new_file && self.rows.is_empty(), |d| d.child(text!("(Empty file)")))
             .when(self.truncated, |d| d.child(text!("Diff display limited to 1000 rows and 2000 characters per line. Use an external viewer for the complete changes.")))
             .children(self.rows.iter().enumerate().map(|(index, row)| {
-                div().id(("working-change-row", index)).flex().w_full().items_stretch()
-                    .child(div().id("head-cell").flex_1().min_w(px(210.)).pr_2()
+                div().id(("working-change-row", index)).debug_selector(move || format!("working-change-row-{index}")).flex().flex_none().w_full().items_stretch()
+                    .child(div().id("head-cell").debug_selector(move || format!("head-cell-{index}")).flex_1().min_w_0().px_1()
                         .bg(rgb(if row.changed && !row.left.is_empty() { 0x482c32 } else { 0x202127 }))
                         .child(text!(row.left.clone())))
-                    .child(div().id("disk-cell").flex_1().min_w(px(210.)).pl_2().border_l_1().border_color(rgb(0x44464d))
+                    .child(div().id("disk-cell").debug_selector(move || format!("disk-cell-{index}")).flex_1().min_w_0().px_1().border_l_1().border_color(rgb(0x44464d))
                         .bg(rgb(if row.changed && !row.right.is_empty() { 0x244237 } else { 0x202127 }))
                         .child(text!(row.right.clone())))
             }))
@@ -640,7 +643,7 @@ impl RootView {
         }
     }
 
-    pub(super) fn render_file_pane(&self, cx: &Context<Self>) -> Option<gpui::Div> {
+    pub(super) fn render_file_pane(&self, cx: &Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
         let pane = self
             .selected_chat
             .as_ref()
@@ -666,22 +669,25 @@ impl RootView {
             .as_ref()
             .and_then(|c| c.as_ref().ok())
             .and_then(|s| s.changes.as_ref().err());
-        Some(div().w(px(if changes.is_some() { 480. } else { 340. })).flex_shrink_0().h_full().min_h_0().flex().flex_col().gap_2().p_3()
+        // The parent contains only chat + file pane, excluding the sidebar.
+        // Use an explicit half so their different padding cannot skew the split.
+        Some(div().id("file-pane").role(gpui::Role::Group).aria_label("Read-only file pane").debug_selector(|| "file-pane".to_owned()).w(gpui::relative(0.5)).flex_none().min_w_0().h_full().min_h_0().flex().flex_col().gap_2().p_3()
             .border_l_1().border_color(rgb(0x44464d)).text_color(rgb(TEXT_PRIMARY)).text_sm()
-            .child(div().child(text!("Read-only file pane")))
-            .when(changes.is_some(), |d| d.child(text!("Working tree changes")))
+            .child(div().id("file-pane-header").debug_selector(|| "file-pane-header".to_owned()).flex_none().flex().items_start().gap_2()
+                .role(gpui::Role::Group).aria_label(format!("Resolved path: {}", pane.path.display()))
+                .child(div().flex_1().min_w_0().truncate()
+                    .child(text!(pane.path.file_name().unwrap_or_default().to_string_lossy().into_owned())))
+                .child(div().id("close-file-pane").flex_none().size(px(28.)).flex().items_center().justify_center().rounded_sm().debug_selector(|| "close-file-pane".to_owned())
+                    .role(gpui::Role::Button).aria_label("Close file pane").tab_index(0).tab_stop(true).cursor_pointer()
+                    .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                    .hover(|s| s.bg(rgb(0x34363d)))
+                    .child(gpui::svg().data(include_bytes!("../../assets/close-panel.svg")).size(px(18.)).text_color(rgb(TEXT_SECONDARY)))
+                    .on_click(cx.listener(|this, _, w, cx| this.close_file(w, cx)))
+                    .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
+                        if matches!(e.keystroke.key.as_str(), "enter" | "space" | "escape") { this.close_file(w, cx); cx.stop_propagation(); }
+                    }))))
             .children(git_error.map(|e| div().id("file-pane-git-error").max_h(px(100.)).overflow_y_scroll().flex_none()
                 .child(text!(format!("Working tree changes unavailable: {e}")))))
-            .child(div().id("file-pane-path").max_h(px(100.)).overflow_y_scroll().flex_none()
-                .child(text!(format!("Resolved path: {}", pane.path.display()))))
-            .child(div().id("close-file-pane").debug_selector(|| "close-file-pane".to_owned())
-                .role(gpui::Role::Button).aria_label("Close file pane").tab_index(0).tab_stop(true).cursor_pointer()
-                .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .child(text!("Close file pane"))
-                .on_click(cx.listener(|this, _, w, cx| this.close_file(w, cx)))
-                .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
-                    if matches!(e.keystroke.key.as_str(), "enter" | "space" | "escape") { this.close_file(w, cx); cx.stop_propagation(); }
-                })))
             .child(div().id("file-pane-content").debug_selector(|| "file-pane-content".to_owned())
                 .role(gpui::Role::Group).aria_label(if changes.is_some() { "Working tree changes: HEAD and on-disk contents" } else { "Read-only file contents" })
                 .aria_description("Current UTF-8 contents, not an editor. Arrow keys, Page Up/Down, Home/End scroll. Escape closes and returns to the composer; Tab reaches other controls.")
@@ -697,10 +703,9 @@ impl RootView {
                 .on_action(cx.listener(|this, _: &ToolPageDown, _, cx| this.scroll_file("pagedown", cx)))
                 .on_action(cx.listener(|this, _: &ToolHome, _, cx| this.scroll_file("home", cx)))
                 .on_action(cx.listener(|this, _: &ToolEnd, _, cx| this.scroll_file("end", cx)))
-                .child(div().flex_none().debug_selector(|| "file-pane-text".to_owned())
-                    .child(match changes {
-                        Some(changes) => changes.render(),
-                        None => div().child(text!(content)),
-                    }))))
+                .child(match changes {
+                    Some(changes) => changes.render(),
+                    None => div().id("file-contents").child(text!(content)),
+                }.flex_none().debug_selector(|| "file-pane-text".to_owned()))))
     }
 }

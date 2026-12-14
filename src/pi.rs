@@ -25,6 +25,8 @@ mod tree;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
 pub(crate) use fork::{ForkFailure, ForkMessage, ForkResult};
 pub(crate) use resume::ResumeOutcome;
+#[cfg(test)]
+pub(crate) use resume::HistoryOnly;
 pub(crate) use tree::{SessionTree, TreeFailure};
 
 /// SPI-044: the IDE's internal navigation extension, bundled with the app.

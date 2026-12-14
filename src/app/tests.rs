@@ -206,6 +206,85 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
     }
 }
 
+/// Import a long saved history through the shared sidebar/chooser completion
+/// path, then check the rendered viewport rather than just the scroll handle.
+#[gpui::test]
+async fn loaded_session_opens_at_last_message_and_allows_scrolling_up(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let launch = PiLaunch::isolated(vec![
+        ("PATH".into(), "/usr/bin:/bin".into()),
+        ("HOME".into(), fixture.root().as_os_str().to_owned()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().as_os_str().to_owned(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, window, cx| {
+            let saved = crate::pi::SavedSession {
+                id: "saved-history".into(),
+                path: fixture.root().join("saved.jsonl"),
+                launch_path: fixture.root().join("saved.jsonl"),
+                cwd: fixture.root().join("missing-working-folder"),
+                title: "Saved history".into(),
+                modified: String::new(),
+                messages: 60,
+                associated: true,
+                saved_model: None,
+                explicit_model: None,
+                saved_thinking: None,
+                history: None,
+            };
+            let outcome = crate::pi::ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
+                saved,
+                history: (0..60)
+                    .map(|i| {
+                        (
+                            "Pi".into(),
+                            TranscriptEntry::Text(format!("Saved message {i}")),
+                        )
+                    })
+                    .collect(),
+            }));
+            root.import_resumed(
+                fixture.project_dir().canonicalize().unwrap(),
+                outcome,
+                window,
+                cx,
+            );
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    let viewport = vctx.debug_bounds("chat-transcript").unwrap();
+    let last = vctx.debug_bounds("transcript-message-59").unwrap();
+    assert!(
+        viewport.contains(&last.center()),
+        "loaded history must show its last message: {last:?}, {viewport:?}"
+    );
+    vctx.simulate_event(gpui::ScrollEvent {
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(10000.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
+        source: gpui::ScrollSource::Pointer,
+    });
+    settle(cx, &mut vctx);
+    let first = vctx.debug_bounds("transcript-message-0").unwrap();
+    assert!(
+        viewport.contains(&first.center()),
+        "the reader must still be able to scroll to the beginning"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
 /// Feed successive streaming snapshots through the production update path;
 /// observe actual rendered rows and pointer scrolling, not scroll calculations.
 #[gpui::test]

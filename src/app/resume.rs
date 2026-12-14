@@ -236,7 +236,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn import_resumed(&mut self, project: PathBuf, resumed: ResumeOutcome, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn import_resumed(&mut self, project: PathBuf, resumed: ResumeOutcome, window: &mut Window, cx: &mut Context<Self>) {
         // SPI-032: a missing saved working folder still opens as a
         // read-only, inspectable history; a present folder keeps the
         // live session. Neither recreates the folder nor falls back
@@ -274,6 +274,9 @@ impl RootView {
             .into_iter()
             .map(|(role, entry)| ChatMessage { role, entry })
             .collect();
+        // GPUI applies this on the first layout, using the loaded history's
+        // actual height. Do it once so later renders preserve manual scrolling.
+        chat.transcript_scroll.scroll_to_bottom();
         let missing = session.is_none();
         chat.working_context = Some(Ok(WorkingContext {
             isolated: saved.cwd != project,
