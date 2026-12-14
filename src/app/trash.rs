@@ -55,7 +55,11 @@ impl RootView {
         let key = chat.history_key.clone();
         if chat.is_busy() {
             chat.session_notice = Some("Deletion blocked: this session is running or busy in the IDE. Cancel, Stop and wait for settlement before deleting.".into());
-        } else if chat.session_notice.as_ref().is_some_and(|notice| notice.starts_with("Deletion blocked:")) {
+        } else if chat
+            .session_notice
+            .as_ref()
+            .is_some_and(|notice| notice.starts_with("Deletion blocked:"))
+        {
             chat.session_notice = None;
         }
         self.delete_dialog = Some(DeleteDialog {
@@ -86,29 +90,38 @@ impl RootView {
     }
 
     fn deletion_busy(&self, dialog: &DeleteDialog) -> bool {
-        if dialog.project_wide { return self.project_delete_busy(&dialog.project); }
-        self.chats.iter().any(|(project, chats)| chats.iter().any(|chat| {
-            let matches = match &dialog.key {
-                Some(key) => chat.history_key.as_ref() == Some(key),
-                None => project == &dialog.project && chat.id == dialog.id,
-            };
-            matches && chat.is_busy()
-        }))
+        if dialog.project_wide {
+            return self.project_delete_busy(&dialog.project);
+        }
+        self.chats.iter().any(|(project, chats)| {
+            chats.iter().any(|chat| {
+                let matches = match &dialog.key {
+                    Some(key) => chat.history_key.as_ref() == Some(key),
+                    None => project == &dialog.project && chat.id == dialog.id,
+                };
+                matches && chat.is_busy()
+            })
+        })
     }
 
     fn can_confirm_delete(&self, dialog: &DeleteDialog) -> bool {
-        !dialog.pending && !self.deletion_busy(dialog)
+        !dialog.pending
+            && !self.deletion_busy(dialog)
             && (dialog.key.is_some() || !self.drafts_unavailable())
     }
 
     fn cycle_delete_focus(&self, backwards: bool, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &self.delete_dialog else { return; };
+        let Some(dialog) = &self.delete_dialog else {
+            return;
+        };
         let can_delete = self.can_confirm_delete(dialog);
         if dialog.pending {
             dialog.focus.focus(window, cx);
         } else {
             let mut controls = vec![&dialog.close_focus, &dialog.cancel_focus];
-            if can_delete { controls.push(&dialog.confirm_focus); }
+            if can_delete {
+                controls.push(&dialog.confirm_focus);
+            }
             let current = controls.iter().position(|focus| focus.is_focused(window));
             let next = match (current, backwards) {
                 (Some(index), true) => (index + controls.len() - 1) % controls.len(),
@@ -301,17 +314,26 @@ impl RootView {
             dialog.focus.focus(window, cx);
         }
         let max_height = (window.viewport_size().height - px(48.)).min(px(440.));
-        let title = if dialog.project_wide { "Delete project and all sessions?" } else { "Delete chat?" };
+        let title = if dialog.project_wide {
+            "Delete project and all sessions?"
+        } else {
+            "Delete chat?"
+        };
         let description = if dialog.project_wide {
             self.project_delete_description(dialog)
         } else if dialog.key.is_some() {
-            format!("This moves “{}” to Trash. Project files and worktrees are not deleted.", dialog.name)
+            format!(
+                "This moves “{}” to Trash. Project files and worktrees are not deleted.",
+                dialog.name
+            )
         } else if self.deletion_busy(dialog) && !dialog.pending {
             "Deletion blocked: this chat is running or busy. Cancel, Stop and wait for settlement before deleting.".to_owned()
         } else if self.drafts_unavailable() {
             "Draft storage is unreadable. Repair drafts.json and restart before deleting this draft. Nothing has been removed.".to_owned()
         } else {
-            let failure = self.chats.get(&dialog.project)
+            let failure = self
+                .chats
+                .get(&dialog.project)
                 .and_then(|chats| chats.iter().find(|chat| chat.id == dialog.id))
                 .and_then(|chat| chat.session_notice.as_deref())
                 .filter(|notice| notice.starts_with("Could not save draft deletion."));
@@ -319,67 +341,200 @@ impl RootView {
                 "This permanently deletes the unsent draft “{}”. Project files, working folders and saved Pi sessions are not deleted.", dialog.name
             ))
         };
-        let popup = div().w(px(550.)).max_w_full().max_h(max_height)
-            .flex().flex_col().gap_3().p_6().rounded_lg().shadow_xl()
-            .bg(rgb(0x2b2b2b)).text_color(rgb(0xf5f5f5))
+        let popup = div()
+            .w(px(550.))
+            .max_w_full()
+            .max_h(max_height)
+            .flex()
+            .flex_col()
+            .gap_3()
+            .p_6()
+            .rounded_lg()
+            .shadow_xl()
+            .bg(rgb(0x2b2b2b))
+            .text_color(rgb(0xf5f5f5))
             .debug_selector(|| "delete-popup".to_owned())
-            .id("delete-dialog").role(gpui::Role::Dialog).aria_label(title)
-            .track_focus(&dialog.focus).tab_group()
-            .on_action(cx.listener(|this, _: &FocusNext, window, cx| this.cycle_delete_focus(false, window, cx)))
-            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| this.cycle_delete_focus(true, window, cx)))
+            .id("delete-dialog")
+            .role(gpui::Role::Dialog)
+            .aria_label(title)
+            .track_focus(&dialog.focus)
+            .tab_group()
+            .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
+                this.cycle_delete_focus(false, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
+                this.cycle_delete_focus(true, window, cx)
+            }))
             .on_action(cx.listener(|this, _: &StopRun, window, cx| {
                 this.cancel_delete(window, cx);
                 cx.stop_propagation();
             }))
-            .child(div().flex_none().flex().items_start().justify_between().gap_3()
-                .child(div().text_size(px(26.)).font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(text!(title)))
-                .child(div().id("close-delete").track_focus(&dialog.close_focus)
-                    .role(gpui::Role::Button).aria_label("Close deletion popup")
-                    .tab_index(0).tab_stop(!dialog.pending).size(px(24.)).flex_none()
-                    .flex().items_center().justify_center().rounded_sm()
-                    .text_color(rgb(0xc8c8c8))
-                    .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
-                    .child(gpui::svg().data(include_bytes!("../../assets/close.svg")).size(px(16.)))
-                    .debug_selector(|| "close-delete".to_owned())
-                    .when(!dialog.pending, |v| v.cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.cancel_delete(window, cx)))
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.cancel_delete(window, cx); cx.stop_propagation(); }
-                        })))))
-            .child(div().id("delete-details").min_h_0().overflow_y_scroll()
-                .text_size(px(18.)).text_color(rgb(0x969696))
-                .child(text!(description)))
-            .child(div().flex_none().flex().justify_end().gap_4().mt_1()
-                .child(div().id("cancel-delete").track_focus(&dialog.cancel_focus).role(gpui::Role::Button).aria_label("Cancel")
-                    .tab_index(0).tab_stop(!dialog.pending).w(px(104.)).h(px(44.))
-                    .flex().items_center().justify_center().text_size(px(19.))
-                    .rounded_2xl().border_1().border_color(rgb(0x424242)).bg(rgb(0x303030))
-                    .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
-                    .child(text!("Cancel")).debug_selector(|| "cancel-delete".to_owned())
-                    .when(!dialog.pending, |v| v.cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.cancel_delete(window, cx)))
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.cancel_delete(window, cx); cx.stop_propagation(); }
-                        }))))
-                .child(div().id("confirm-delete").track_focus(&dialog.confirm_focus).role(gpui::Role::Button).aria_label("Delete")
-                    .tab_index(0).tab_stop(can_delete).w(px(104.)).h(px(44.))
-                    .flex().items_center().justify_center().text_size(px(19.))
-                    .rounded_2xl().border_1().border_color(rgb(0x583330)).bg(rgb(0x50302e))
-                    .text_color(rgb(if can_delete { 0xff453a } else { TEXT_DISABLED }))
-                    .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
-                    .child(text!("Delete")).debug_selector(|| "confirm-delete".to_owned())
-                    .when(can_delete, |v| v.cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.confirm_delete(window, cx)))
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.confirm_delete(window, cx); cx.stop_propagation(); }
-                        })))));
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_start()
+                    .justify_between()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_size(px(26.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(text!(title)),
+                    )
+                    .child(
+                        div()
+                            .id("close-delete")
+                            .track_focus(&dialog.close_focus)
+                            .role(gpui::Role::Button)
+                            .aria_label("Close deletion popup")
+                            .tab_index(0)
+                            .tab_stop(!dialog.pending)
+                            .size(px(24.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_sm()
+                            .text_color(rgb(0xc8c8c8))
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
+                            .child(
+                                gpui::svg()
+                                    .data(include_bytes!("../../assets/close.svg"))
+                                    .size(px(16.)),
+                            )
+                            .debug_selector(|| "close-delete".to_owned())
+                            .when(!dialog.pending, |v| {
+                                v.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_delete(window, cx)
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.cancel_delete(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                            }),
+                    ),
+            )
+            .child(
+                div()
+                    .id("delete-details")
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .text_size(px(18.))
+                    .text_color(rgb(0x969696))
+                    .child(text!(description)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_end()
+                    .gap_4()
+                    .mt_1()
+                    .child(
+                        div()
+                            .id("cancel-delete")
+                            .track_focus(&dialog.cancel_focus)
+                            .role(gpui::Role::Button)
+                            .aria_label("Cancel")
+                            .tab_index(0)
+                            .tab_stop(!dialog.pending)
+                            .w(px(104.))
+                            .h(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(19.))
+                            .rounded_2xl()
+                            .border_1()
+                            .border_color(rgb(0x424242))
+                            .bg(rgb(0x303030))
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
+                            .child(text!("Cancel"))
+                            .debug_selector(|| "cancel-delete".to_owned())
+                            .when(!dialog.pending, |v| {
+                                v.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.cancel_delete(window, cx)
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.cancel_delete(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("confirm-delete")
+                            .track_focus(&dialog.confirm_focus)
+                            .role(gpui::Role::Button)
+                            .aria_label("Delete")
+                            .tab_index(0)
+                            .tab_stop(can_delete)
+                            .w(px(104.))
+                            .h(px(44.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(19.))
+                            .rounded_2xl()
+                            .border_1()
+                            .border_color(rgb(0x583330))
+                            .bg(rgb(0x50302e))
+                            .text_color(rgb(if can_delete { 0xff453a } else { TEXT_DISABLED }))
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
+                            .child(text!("Delete"))
+                            .debug_selector(|| "confirm-delete".to_owned())
+                            .when(can_delete, |v| {
+                                v.cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_delete(window, cx)
+                                    }))
+                                    .on_key_down(cx.listener(
+                                        |this, event: &gpui::KeyDownEvent, window, cx| {
+                                            if matches!(
+                                                event.keystroke.key.as_str(),
+                                                "enter" | "space"
+                                            ) {
+                                                this.confirm_delete(window, cx);
+                                                cx.stop_propagation();
+                                            }
+                                        },
+                                    ))
+                            }),
+                    ),
+            );
         // Deferred painting keeps the modal above the chat and any file pane.
         // Occlude the full backdrop, including scroll, rather than replacing
         // the workspace or letting pointer events reach controls behind it.
-        gpui::deferred(div().absolute().inset_0().p_6().flex()
-            .items_center().justify_center().bg(gpui::rgba(0x00000080))
-            .occlude().child(popup)).into_any_element()
+        gpui::deferred(
+            div()
+                .absolute()
+                .inset_0()
+                .p_6()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x00000080))
+                .occlude()
+                .child(popup),
+        )
+        .into_any_element()
     }
 }
 

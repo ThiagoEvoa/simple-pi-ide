@@ -19,7 +19,6 @@ pub(super) enum SidebarSession<'a> {
     Saved(usize, &'a SavedSession),
 }
 
-
 pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) -> Result<(), ()> {
     // The quit hook awaits a final flush. Pending writers take this same lock.
     if latest
@@ -56,7 +55,9 @@ pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) -> Result<(), ()> 
 
 impl RootView {
     pub(super) fn drafts_unavailable(&self) -> bool {
-        self.draft_bytes.restore_failed.load(std::sync::atomic::Ordering::Acquire)
+        self.draft_bytes
+            .restore_failed
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub(super) fn restore_drafts(&mut self, cx: &mut Context<Self>) {
@@ -151,16 +152,25 @@ impl RootView {
     pub(super) fn watch_drafts(&self, cx: &mut Context<Self>) {
         let latest = self.draft_bytes.clone();
         cx.observe(&cx.entity(), move |this, _, cx| {
-            if latest.restore_failed.load(std::sync::atomic::Ordering::Acquire) { return; }
-            if !this.cache_drafts() { return; }
+            if latest
+                .restore_failed
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                return;
+            }
+            if !this.cache_drafts() {
+                return;
+            }
             let latest = latest.clone();
             let state = this.state_dir.clone();
             cx.background_spawn(async move {
                 // Serialize writers and read the newest snapshot under the same
                 // lock, so a delayed task cannot overwrite newer input.
                 let _ = write_drafts(&state, &latest);
-            }).detach();
-        }).detach();
+            })
+            .detach();
+        })
+        .detach();
     }
 
     pub(super) fn discover_sidebar_sessions(&mut self, project: PathBuf, cx: &mut Context<Self>) {
@@ -240,7 +250,9 @@ impl RootView {
         let Some(ix) = self.group_for_path(project) else {
             return;
         };
-        if self.resume_pending { return; }
+        if self.resume_pending {
+            return;
+        }
         self.select_group(ix, cx);
         self.open_sidebar_session(project.to_path_buf(), row, window, cx);
     }

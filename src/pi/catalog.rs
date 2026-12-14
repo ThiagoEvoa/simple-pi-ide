@@ -70,9 +70,9 @@ impl PiLaunch {
                     .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
                     .is_some_and(|p| {
                         p["name"] == "@earendil-works/pi-coding-agent"
-                            && p["version"].as_str().is_some_and(|v| {
-                                v.starts_with("1.9.") || v.starts_with("1.10.")
-                            })
+                            && p["version"]
+                                .as_str()
+                                .is_some_and(|v| v.starts_with("1.9.") || v.starts_with("1.10."))
                     })
             })
             .ok_or(())?;

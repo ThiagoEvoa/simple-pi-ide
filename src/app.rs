@@ -121,9 +121,9 @@ mod compact;
 mod copy;
 mod files;
 mod fork;
+mod persistence;
 mod quit;
 mod rename;
-mod persistence;
 mod resume;
 mod session_info;
 mod slash;
@@ -552,7 +552,11 @@ impl Chat {
         self.title.clone().unwrap_or_else(|| {
             format!(
                 "{} {}",
-                if self.messages.is_empty() { "Unsent chat" } else { "Chat" },
+                if self.messages.is_empty() {
+                    "Unsent chat"
+                } else {
+                    "Chat"
+                },
                 self.id + 1
             )
         })
@@ -751,7 +755,9 @@ impl Chat {
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
         // Follow streamed updates only while the reader is already at the
         // tail; scrolling up to inspect history must not be interrupted.
-        if (self.transcript_scroll.offset().y + self.transcript_scroll.max_offset().y).abs() <= px(24.) {
+        if (self.transcript_scroll.offset().y + self.transcript_scroll.max_offset().y).abs()
+            <= px(24.)
+        {
             self.transcript_scroll.scroll_to_bottom();
         }
         self.files.dirty = true;
@@ -774,9 +780,22 @@ impl Chat {
 }
 
 impl RootView {
-    fn dismiss_picker_outside(&mut self, model: bool, point: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let Some((path, id)) = &self.selected_chat else { return; };
-        let Some(chat) = self.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id)) else { return; };
+    fn dismiss_picker_outside(
+        &mut self,
+        model: bool,
+        point: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get(path)
+            .and_then(|chats| chats.iter().find(|c| c.id == *id))
+        else {
+            return;
+        };
         let (expanded, scroll) = if model {
             (chat.model_picker_expanded, &chat.model_scroll)
         } else {
@@ -791,7 +810,10 @@ impl RootView {
 
     fn dismiss_settings_pickers(&mut self, cx: &mut Context<Self>) {
         if let Some((path, id)) = &self.selected_chat
-            && let Some(chat) = self.chats.get_mut(path).and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
         {
             chat.model_picker_expanded = false;
             chat.thinking_picker_expanded = false;
@@ -858,11 +880,20 @@ impl RootView {
         label: &str,
     ) -> impl IntoElement {
         let expanded = chat.model_picker_expanded;
-        div().id("choose-next-model").role(gpui::Role::Button)
-            .aria_label("Choose next prompt model").aria_expanded(expanded)
+        div()
+            .id("choose-next-model")
+            .role(gpui::Role::Button)
+            .aria_label("Choose next prompt model")
+            .aria_expanded(expanded)
             .aria_description("Changes only this chat's future prompts, never its current response")
-            .tab_index(0).tab_stop(true).cursor_pointer()
-            .px_2().py_1().rounded_md().bg(rgb(0x2f3138)).text_color(rgb(TEXT_SECONDARY))
+            .tab_index(0)
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x2f3138))
+            .text_color(rgb(TEXT_SECONDARY))
             .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
@@ -871,7 +902,11 @@ impl RootView {
                 this.dismiss_picker_outside(true, event.position, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if expanded { this.dismiss_settings_pickers(cx); } else { this.toggle_model_picker(cx); }
+                if expanded {
+                    this.dismiss_settings_pickers(cx);
+                } else {
+                    this.toggle_model_picker(cx);
+                }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -886,44 +921,105 @@ impl RootView {
         let models = choices.map(|c| c.models.clone()).unwrap_or_default();
         let selected = chat.selected_model();
         // Block wheel hit-testing through the overlay, including at list edges.
-        div().id("model-picker").occlude().role(gpui::Role::Group)
+        div()
+            .id("model-picker")
+            .occlude()
+            .role(gpui::Role::Group)
             .aria_label("Available models for next prompt")
-            .aria_description("Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.")
-            .tab_index(0).tab_stop(true).track_focus(&chat.model_focus)
+            .aria_description(
+                "Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.",
+            )
+            .tab_index(0)
+            .tab_stop(true)
+            .track_focus(&chat.model_focus)
             .track_scroll(&chat.model_scroll)
-            .absolute().bottom_full().right_0()
+            .absolute()
+            .bottom_full()
+            .right_0()
             // Lift above the editor as well as the footer trigger.
             .mb(self.composer_scroll.bounds().size.height + px(24.))
-            .w(px(280.)).max_h(px(224.)).overflow_y_scroll()
-            .flex().flex_col().py_1()
-            .bg(rgb(0x1b1c20)).rounded_lg().border_1().border_color(rgb(0x3a3d44))
+            .w(px(280.))
+            .max_h(px(224.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py_1()
+            .bg(rgb(0x1b1c20))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x3a3d44))
             .shadow_lg()
             .debug_selector(|| "model-picker".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .on_click(cx.listener(|this, _, window, cx| {
                 if let Some((path, id)) = &this.selected_chat
-                    && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
-                { chat.model_focus.focus(window, cx); }
+                    && let Some(chat) = this
+                        .chats
+                        .get(path)
+                        .and_then(|chats| chats.iter().find(|c| c.id == *id))
+                {
+                    chat.model_focus.focus(window, cx);
+                }
             }))
             // Clicks inside the popup must not move the caret in the card.
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
             .key_context("SettingsPicker")
-            .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| this.model_picker_key("enter", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerUp, window, cx| this.model_picker_key("up", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerDown, window, cx| this.model_picker_key("down", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerHome, window, cx| this.model_picker_key("home", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerEnd, window, cx| this.model_picker_key("end", window, cx)))
-            .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.model_picker_key(&event.keystroke.key, window, cx)))
-            .when(models.is_empty(), |view| view.child(text!("No models offered by Pi. Retry Send or open a new chat after configuring Pi.")))
-            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x8b8f98)).child(text!("Select model")))
+            .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| {
+                this.model_picker_key("enter", window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &PickerUp, window, cx| {
+                    this.model_picker_key("up", window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &PickerDown, window, cx| {
+                this.model_picker_key("down", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PickerHome, window, cx| {
+                this.model_picker_key("home", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PickerEnd, window, cx| {
+                this.model_picker_key("end", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| {
+                this.finish_settings_picker(false, window, cx)
+            }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.model_picker_key(&event.keystroke.key, window, cx)
+            }))
+            .when(models.is_empty(), |view| {
+                view.child(text!(
+                    "No models offered by Pi. Retry Send or open a new chat after configuring Pi."
+                ))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(28.))
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(0x8b8f98))
+                    .child(text!("Select model")),
+            )
             .children(models.into_iter().enumerate().map(|(index, model)| {
                 let label = model.label();
                 let is_selected = selected.is_some_and(|selected| selected.label() == label);
-                div().id(format!("model-option-{index}")).role(gpui::Role::Button)
+                div()
+                    .id(format!("model-option-{index}"))
+                    .role(gpui::Role::Button)
                     .aria_label(format!("Use {label} for next prompt"))
-                    .cursor_pointer().h(px(28.)).flex_none().px_3()
-                    .flex().items_center().justify_between().gap_2()
+                    .cursor_pointer()
+                    .h(px(28.))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
                     .child(text!(label))
                     .when(is_selected, |s| s.child(text!("✓")))
@@ -1024,11 +1120,20 @@ impl RootView {
         label: &str,
     ) -> impl IntoElement {
         let expanded = chat.thinking_picker_expanded;
-        div().id("choose-next-thinking").role(gpui::Role::Button)
-            .aria_label("Choose next prompt thinking").aria_expanded(expanded)
+        div()
+            .id("choose-next-thinking")
+            .role(gpui::Role::Button)
+            .aria_label("Choose next prompt thinking")
+            .aria_expanded(expanded)
             .aria_description("Changes only this chat's future prompts, never its current response")
-            .tab_index(0).tab_stop(true).cursor_pointer()
-            .px_2().py_1().rounded_md().bg(rgb(0x2f3138)).text_color(rgb(TEXT_SECONDARY))
+            .tab_index(0)
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x2f3138))
+            .text_color(rgb(TEXT_SECONDARY))
             .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
@@ -1037,7 +1142,11 @@ impl RootView {
                 this.dismiss_picker_outside(false, event.position, cx);
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                if expanded { this.dismiss_settings_pickers(cx); } else { this.toggle_thinking_picker(window, cx); }
+                if expanded {
+                    this.dismiss_settings_pickers(cx);
+                } else {
+                    this.toggle_thinking_picker(window, cx);
+                }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -1047,7 +1156,11 @@ impl RootView {
             }))
     }
 
-    fn render_thinking_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_thinking_picker_popup(
+        &self,
+        chat: &Chat,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let levels = chat.thinking_levels().unwrap_or_default().to_vec();
         let selected = chat.selected_thinking();
         // Short lists and scroll boundaries must not pass wheel input to chat.
@@ -1273,19 +1386,51 @@ impl RootView {
         let thinking_label = chat.thinking_label();
         // Render before the input for keyboard traversal, but align visually
         // with the send/stop control at the bottom of the card.
-        div().absolute().inset_0().pb(px(12.)).pr(px(48.)).pl(px(12.))
-            .flex().justify_end().items_end().gap_1().text_sm()
-
-            .child(div().flex().flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(self.render_model_trigger(chat, cx, &model_label))
-                .when(chat.model_picker_expanded, |view| view.child(self.render_model_picker_popup(chat, cx))))
-            .child(div().flex().flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(self.render_thinking_trigger(chat, cx, &thinking_label))
-                .when(chat.thinking_picker_expanded, |view| view.child(self.render_thinking_picker_popup(chat, cx))))
+        div()
+            .absolute()
+            .inset_0()
+            .pb(px(12.))
+            .pr(px(48.))
+            .pl(px(12.))
+            .flex()
+            .justify_end()
+            .items_end()
+            .gap_1()
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(self.render_model_trigger(chat, cx, &model_label))
+                    .when(chat.model_picker_expanded, |view| {
+                        view.child(self.render_model_picker_popup(chat, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(self.render_thinking_trigger(chat, cx, &thinking_label))
+                    .when(chat.thinking_picker_expanded, |view| {
+                        view.child(self.render_thinking_picker_popup(chat, cx))
+                    }),
+            )
     }
 
     fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1389,7 +1534,10 @@ impl RootView {
             eprintln!("Could not prepare app state: {error}");
         }
         let chat_group = Project {
-            path: state_dir.canonicalize().unwrap_or_else(|_| state_dir.clone()).join("chat-workspace"),
+            path: state_dir
+                .canonicalize()
+                .unwrap_or_else(|_| state_dir.clone())
+                .join("chat-workspace"),
             name: "Chat".into(),
         };
         let pi_checks = PiChecks::default();
@@ -1409,7 +1557,9 @@ impl RootView {
             quitting_checks.shutdown();
             let drafts = quitting_drafts.clone();
             let state = quitting_state.clone();
-            cx.background_spawn(async move { let _ = persistence::write_drafts(&state, &drafts); })
+            cx.background_spawn(async move {
+                let _ = persistence::write_drafts(&state, &drafts);
+            })
         });
         let mut view = Self {
             projects,
@@ -1477,7 +1627,9 @@ impl RootView {
 
     fn sidebar_groups(&self) -> impl Iterator<Item = (SidebarGroup, &Project)> {
         std::iter::once((SidebarGroup::Chat, &self.chat_group)).chain(
-            self.projects.iter().enumerate()
+            self.projects
+                .iter()
+                .enumerate()
                 .map(|(ix, project)| (SidebarGroup::Project(ix), project)),
         )
     }
@@ -1727,7 +1879,9 @@ impl RootView {
         }
         self.selected = match self.selected {
             Some(SidebarGroup::Project(selected)) if selected == index => None,
-            Some(SidebarGroup::Project(selected)) if selected > index => Some(SidebarGroup::Project(selected - 1)),
+            Some(SidebarGroup::Project(selected)) if selected > index => {
+                Some(SidebarGroup::Project(selected - 1))
+            }
             selected => selected,
         };
         cx.notify();
@@ -1810,8 +1964,7 @@ impl RootView {
     /// the already active row does not destroy its selection or preedit.
     fn select_chat(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
         self.cancel_sidebar_resume();
-        let Some(ix) = self.group_for_path(path)
-        else {
+        let Some(ix) = self.group_for_path(path) else {
             return false;
         };
         if !self
@@ -1828,9 +1981,13 @@ impl RootView {
         }
         self.selected = Some(ix);
         self.last_selected_chat.insert(path.to_path_buf(), id);
-        let preview = self.chats.get_mut(path)
+        let preview = self
+            .chats
+            .get_mut(path)
             .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
-            .filter(|chat| !chat.preview_pending && chat.pi_selections.is_none() && chat.history_key.is_none())
+            .filter(|chat| {
+                !chat.preview_pending && chat.pi_selections.is_none() && chat.history_key.is_none()
+            })
             .and_then(|chat| {
                 let cwd = chat.working_context.as_ref()?.as_ref().ok()?.path.clone();
                 chat.preview_pending = true;
@@ -2132,7 +2289,8 @@ impl RootView {
         };
         let desired = desired.clamp(-(y - visible_height).max(px(0.)), px(0.));
         if desired != offset.y {
-            self.composer_scroll.set_offset(gpui::point(px(0.), desired));
+            self.composer_scroll
+                .set_offset(gpui::point(px(0.), desired));
             cx.notify();
         }
     }
@@ -2580,13 +2738,21 @@ impl RootView {
     }
 
     fn open_working_folder(&self, cx: &mut Context<Self>) {
-        let Some((path, id)) = &self.selected_chat else { return; };
-        let Some(context) = self.chats.get(path)
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(context) = self
+            .chats
+            .get(path)
             .and_then(|chats| chats.iter().find(|chat| chat.id == *id))
             .and_then(|chat| chat.working_context.as_ref())
             .and_then(|context| context.as_ref().ok())
-            .filter(|context| !context.missing && context.path.is_absolute() && context.path.is_dir())
-        else { return; };
+            .filter(|context| {
+                !context.missing && context.path.is_absolute() && context.path.is_dir()
+            })
+        else {
+            return;
+        };
         // Open the directory itself, rather than selecting it in its parent.
         cx.open_with_system(&context.path);
     }
@@ -3175,7 +3341,9 @@ impl RootView {
                         .text_color(rgb(TEXT_QUIET))
                         .child(text!(if self.selected == Some(SidebarGroup::Chat) {
                             "Start a standalone chat".to_owned()
-                        } else { format!("Open a chat in {project_name}") })),
+                        } else {
+                            format!("Open a chat in {project_name}")
+                        })),
                 )
         }
     }
@@ -3810,12 +3978,7 @@ impl EntityInputHandler for RootView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let message = self.active_message()?;
-        composer_index_for_point(
-            message,
-            self.composer_layout.as_ref(),
-            point,
-            window,
-        )
+        composer_index_for_point(message, self.composer_layout.as_ref(), point, window)
     }
 
     fn set_selected_text_range(
