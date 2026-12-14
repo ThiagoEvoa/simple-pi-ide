@@ -13,8 +13,24 @@ permissions:
   contents: read
 
 jobs:
+  validate:
+    name: Fast verification gate
+    runs-on: macos-15
+    timeout-minutes: 30
+    permissions:
+      contents: read # Least privilege: validation never gets release write access.
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup component add clippy --toolchain stable
+      - name: Run fast verification gate
+        run: bash scripts/fast-checks.sh
+
   release:
     name: Build and publish Apple Silicon DMG
+    needs: validate # Publication is ineligible unless the same SHA passed validation.
     runs-on: macos-15
     timeout-minutes: 60
     permissions:

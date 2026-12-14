@@ -129,6 +129,14 @@ binary from the same terminal environment:
 ./target/release/simple-pi-ide
 ```
 
+Before opening a pull request or publishing a macOS snapshot, run the shared
+fast verification gate; it aggregates every failure and exits non-zero if any
+check fails:
+
+```sh
+bash scripts/fast-checks.sh
+```
+
 ### Start a conversation
 
 1. Click **+** beside **Projects** and choose a working folder, or use **+** beside
