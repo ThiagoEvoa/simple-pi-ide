@@ -257,6 +257,7 @@ impl RootView {
         self.next_chat_id += 1;
         let mut chat = Chat::empty(id, cx);
         chat.preview_pending = false;
+        chat.opened_saved_session = true;
         chat.history_key = Some((saved.id.clone(), saved.path.clone()));
         chat.next_model = session
             .as_ref()

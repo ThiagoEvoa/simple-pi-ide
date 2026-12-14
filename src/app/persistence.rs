@@ -14,6 +14,12 @@ pub(super) struct DraftStore {
 
 pub(super) type DraftBytes = Arc<DraftStore>;
 
+pub(super) enum SidebarSession<'a> {
+    Open(&'a Chat),
+    Saved(usize, &'a SavedSession),
+}
+
+
 pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) -> Result<(), ()> {
     // The quit hook awaits a final flush. Pending writers take this same lock.
     if latest
@@ -175,21 +181,53 @@ impl RootView {
         .detach();
     }
 
-    pub(super) fn saved_rows(&self, project: &Path) -> Vec<SavedSession> {
-        self.saved_sidebar
+    pub(super) fn sidebar_sessions(&self, project: &Path) -> Vec<SidebarSession<'_>> {
+        let saved = self
+            .saved_sidebar
             .get(project)
-            .and_then(|r| r.as_ref().ok())
-            .into_iter()
-            .flatten()
-            .filter(|row| {
-                !self.chats.values().flatten().any(|chat| {
-                    chat.history_key
-                        .as_ref()
-                        .is_some_and(|(_, path)| path == &row.path)
-                })
+            .and_then(|rows| rows.as_ref().ok());
+        let chats = self
+            .chats
+            .get(project)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // Newly created chats stay above saved history, even after a refresh
+        // discovers their new Pi history. Imported chats replace catalog rows
+        // in place, rather than being promoted into that leading group.
+        let mut rows: Vec<_> = chats
+            .iter()
+            .filter(|chat| {
+                !chat.opened_saved_session
+                    || !saved.is_some_and(|saved| {
+                        saved.iter().any(|row| {
+                            chat.history_key
+                                .as_ref()
+                                .is_some_and(|(_, path)| path == &row.path)
+                        })
+                    })
             })
-            .cloned()
-            .collect()
+            .map(SidebarSession::Open)
+            .collect();
+        let mut unopened_index = 0;
+        for row in saved.into_iter().flatten() {
+            if let Some(chat) = chats.iter().find(|chat| {
+                chat.history_key
+                    .as_ref()
+                    .is_some_and(|(_, path)| path == &row.path)
+            }) {
+                if chat.opened_saved_session {
+                    rows.push(SidebarSession::Open(chat));
+                }
+            } else if !self.chats.values().flatten().any(|chat| {
+                chat.history_key
+                    .as_ref()
+                    .is_some_and(|(_, path)| path == &row.path)
+            }) {
+                rows.push(SidebarSession::Saved(unopened_index, row));
+                unopened_index += 1;
+            }
+        }
+        rows
     }
 
     pub(super) fn open_saved_row(

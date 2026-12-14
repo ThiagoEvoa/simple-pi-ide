@@ -206,6 +206,274 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
     }
 }
 
+/// Real wheel input over an overlapping popup must never move the transcript,
+/// including when the popup cannot scroll or has reached either edge.
+#[gpui::test]
+async fn settings_picker_wheel_does_not_scroll_chat_behind_it(cx: &mut TestAppContext) {
+    for (model_picker, choice_count) in [(true, 30), (true, 3), (false, 30), (false, 3)] {
+        let fixture = DisposableFixture::create();
+        let launch = PiLaunch::isolated(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), fixture.root().as_os_str().to_owned()),
+            (
+                "PI_CODING_AGENT_DIR".into(),
+                fixture.root().as_os_str().to_owned(),
+            ),
+        ]);
+        let task =
+            cx.update(|cx| open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        click(&mut vctx, "new-chat-project-chat");
+        settle(cx, &mut vctx);
+        window
+            .update(cx, |root, _, cx| {
+                let chat = &mut root.chats.values_mut().next().unwrap()[0];
+                let models: Vec<_> = (0..choice_count)
+                    .map(|i| PiModel {
+                        provider: "fixture".into(),
+                        id: format!("model-{i}"),
+                    })
+                    .collect();
+                chat.record_selections(PiSelections {
+                    model: Some(models[choice_count - 1].clone()),
+                    thinking: Some(format!("level-{}", choice_count - 1)),
+                    models,
+                    virtual_models: Vec::new(),
+                    levels: (0..choice_count).map(|i| format!("level-{i}")).collect(),
+                });
+                chat.replace_turn_entries(
+                    0,
+                    (0..60)
+                        .map(|i| TranscriptEntry::Text(format!("History message {i}")))
+                        .collect(),
+                );
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &mut vctx);
+        let transcript = vctx.debug_bounds("chat-transcript").unwrap();
+        let wheel = |position, delta| gpui::ScrollEvent {
+            position,
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(delta))),
+            modifiers: gpui::Modifiers::none(),
+            touch_phase: gpui::TouchPhase::Moved,
+            source: gpui::ScrollSource::Pointer,
+        };
+        vctx.simulate_event(wheel(transcript.center(), 300.));
+        settle(cx, &mut vctx);
+        click(
+            &mut vctx,
+            if model_picker {
+                "choose-next-model"
+            } else {
+                "choose-next-thinking"
+            },
+        );
+        settle(cx, &mut vctx);
+        let popup = vctx
+            .debug_bounds(if model_picker {
+                "model-picker"
+            } else {
+                "thinking-picker"
+            })
+            .unwrap();
+        let wheel_position = gpui::point(
+            popup.center().x,
+            popup.center().y.min(transcript.bottom() - px(10.)),
+        );
+        assert!(
+            transcript.contains(&wheel_position) && popup.contains(&wheel_position),
+            "wheel must target the overlap between popup and chat"
+        );
+        let history = vctx.debug_bounds("transcript-message-0").unwrap();
+        let option = if model_picker {
+            "model-option-0"
+        } else {
+            "thinking-option-0"
+        };
+        let first = vctx.debug_bounds(option).unwrap();
+        assert!(
+            popup.contains(&first.center()) && first.top() >= popup.top(),
+            "opening a picker must show the top of the list, even when the selected option is near the end"
+        );
+
+        for delta in [100., -10000., -100., 50., 10000., 100.] {
+            vctx.simulate_event(wheel(wheel_position, delta));
+            settle(cx, &mut vctx);
+            let after = vctx.debug_bounds("transcript-message-0").unwrap();
+            assert_eq!(
+                after.origin, history.origin,
+                "scroll leaked behind picker (model={model_picker}, choices={choice_count}, delta={delta})"
+            );
+            if choice_count == 30 && delta == -10000. {
+                assert!(
+                    vctx.debug_bounds(option).unwrap().top() < first.top(),
+                    "the popup itself must still scroll"
+                );
+            }
+        }
+        // Focus the popup through its header before exercising keyboard End.
+        vctx.simulate_click(
+            gpui::point(popup.center().x, popup.top() + px(12.)),
+            gpui::Modifiers::none(),
+        );
+        settle(cx, &mut vctx);
+        vctx.simulate_keystrokes("end");
+        settle(cx, &mut vctx);
+        vctx.simulate_keystrokes("escape");
+        settle(cx, &mut vctx);
+        click(
+            &mut vctx,
+            if model_picker {
+                "choose-next-model"
+            } else {
+                "choose-next-thinking"
+            },
+        );
+        settle(cx, &mut vctx);
+        let reopened_first = vctx.debug_bounds(option).unwrap();
+        assert_eq!(
+            reopened_first.origin, first.origin,
+            "reopening a picker must reset to the top after scrolling to the end"
+        );
+        click(
+            &mut vctx,
+            if model_picker {
+                "choose-next-model"
+            } else {
+                "choose-next-thinking"
+            },
+        );
+        settle(cx, &mut vctx);
+        assert!(
+            vctx.debug_bounds(if model_picker {
+                "model-picker"
+            } else {
+                "thinking-picker"
+            })
+            .is_none()
+        );
+        vctx.simulate_event(wheel(transcript.center(), 100.));
+        settle(cx, &mut vctx);
+        assert_ne!(
+            vctx.debug_bounds("transcript-message-0").unwrap().origin,
+            history.origin,
+            "chat must still scroll after dismissing the picker"
+        );
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+/// Importing a saved session must replace its row in place, not move it
+/// ahead of unopened sessions. Selection alone must never reorder rows.
+#[gpui::test]
+async fn opening_saved_sessions_preserves_sidebar_order(cx: &mut TestAppContext) {
+    for standalone in [true, false] {
+        let fixture = DisposableFixture::create();
+        let launch = PiLaunch::isolated(vec![
+            ("PATH".into(), "/usr/bin:/bin".into()),
+            ("HOME".into(), fixture.root().as_os_str().to_owned()),
+            (
+                "PI_CODING_AGENT_DIR".into(),
+                fixture.root().as_os_str().to_owned(),
+            ),
+        ]);
+        let task =
+            cx.update(|cx| open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        settle(cx, &mut vctx);
+        if !standalone {
+            window
+                .update(cx, |root, _, cx| root.add_project(cx))
+                .unwrap();
+            cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+            settle(cx, &mut vctx);
+        }
+        let project = window
+            .update(cx, |root, _, _| {
+                if standalone {
+                    root.chat_group.path.clone()
+                } else {
+                    root.projects[0].path.clone()
+                }
+            })
+            .unwrap();
+        let saved: Vec<_> = (0..3)
+            .map(|i| crate::pi::SavedSession {
+                id: format!("saved-{i}"),
+                path: fixture.root().join(format!("saved-{i}.jsonl")),
+                launch_path: fixture.root().join(format!("saved-{i}.jsonl")),
+                cwd: fixture.root().join("missing-working-folder"),
+                title: format!("Saved session {i}"),
+                modified: String::new(),
+                messages: 1,
+                associated: true,
+                saved_model: None,
+                explicit_model: None,
+                saved_thinking: None,
+                history: None,
+            })
+            .collect();
+        window
+            .update(cx, |root, _, cx| {
+                root.saved_sidebar
+                    .insert(project.clone(), Ok(saved.clone()));
+                cx.notify();
+            })
+            .unwrap();
+        settle(cx, &mut vctx);
+        let group = if standalone { "chat" } else { "0" };
+        let selector: &'static str = Box::leak(format!("saved-session-{group}-1").into_boxed_str());
+        let middle_before = vctx.debug_bounds(selector).unwrap();
+        // Complete the production resume handoff with controlled external history.
+        for (row_index, chat_id) in [(1, 0), (2, 1)] {
+            window
+                .update(cx, |root, window, cx| {
+                    root.import_resumed(
+                        project.clone(),
+                        crate::pi::ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
+                            saved: saved[row_index].clone(),
+                            history: vec![(
+                                "Pi".into(),
+                                TranscriptEntry::Text("Saved answer".into()),
+                            )],
+                        })),
+                        window,
+                        cx,
+                    );
+                })
+                .unwrap();
+            settle(cx, &mut vctx);
+            let texts = tree(cx, *window);
+            let positions: Vec<_> = (0..3)
+                .map(|i| texts.find(&format!("Saved session {i}")).unwrap())
+                .collect();
+            assert!(
+                positions.windows(2).all(|p| p[0] < p[1]),
+                "opening session {row_index} must preserve sidebar order: {positions:?}"
+            );
+            let selector: &'static str =
+                Box::leak(format!("unsent-chat-{chat_id}").into_boxed_str());
+            click(&mut vctx, selector);
+            settle(cx, &mut vctx);
+        }
+        assert_eq!(
+            vctx.debug_bounds("unsent-chat-0").unwrap().origin,
+            middle_before.origin,
+            "opening and switching sessions must preserve the middle row's position"
+        );
+        click(&mut vctx, "unsent-chat-0");
+        settle(cx, &mut vctx);
+        assert_eq!(
+            vctx.debug_bounds("unsent-chat-0").unwrap().origin,
+            middle_before.origin
+        );
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
 /// Import a long saved history through the shared sidebar/chooser completion
 /// path, then check the rendered viewport rather than just the scroll handle.
 #[gpui::test]

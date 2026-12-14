@@ -179,6 +179,8 @@ const PENCIL_ICON_SVG: &[u8] = include_bytes!("../assets/pencil.svg");
 // required labels must not fall back to its default black foreground.
 const TEXT_PRIMARY: u32 = 0xd7dade;
 const TEXT_SECONDARY: u32 = 0x9ca0a8;
+/// Shared by the focused chat composer and active sidebar session.
+const ACCENT_BLUE: u32 = 0x4f8cff;
 /// Dimmer than TEXT_SECONDARY: marks a control that is present but currently
 /// unavailable (e.g. Rename/Delete on an unsent chat).
 const TEXT_DISABLED: u32 = 0x62666e;
@@ -471,6 +473,8 @@ struct Chat {
     model_scroll: gpui::ScrollHandle,
     model_focus: FocusHandle,
     preview_pending: bool,
+    // Loaded histories keep their catalog slot; newly created chats stay above it.
+    opened_saved_session: bool,
     choices_expanded: bool,
     choices_scroll: gpui::ScrollHandle,
     choices_focus: FocusHandle,
@@ -589,6 +593,7 @@ impl Chat {
             model_scroll: gpui::ScrollHandle::new(),
             model_focus: cx.focus_handle().tab_index(0).tab_stop(true),
             preview_pending: true,
+            opened_saved_session: false,
             choices_expanded: false,
             choices_scroll: gpui::ScrollHandle::new(),
             choices_focus: cx.focus_handle().tab_index(0).tab_stop(true),
@@ -712,9 +717,9 @@ impl Chat {
                     .position(|model| Some(model) == self.selected_model())
             })
             .unwrap_or(0);
-        // The popup's non-interactive header row occupies the first 28px.
-        self.model_scroll
-            .set_offset(gpui::point(px(0.), -px((self.model_cursor as f32 + 1.) * 28.)));
+        // Always open at the list header; retain the current selection's
+        // keyboard cursor without automatically scrolling down to it.
+        self.model_scroll.set_offset(gpui::point(px(0.), px(0.)));
     }
 
     fn align_thinking_cursor(&mut self) {
@@ -724,9 +729,8 @@ impl Chat {
             .iter()
             .position(|level| Some(level.as_str()) == self.selected_thinking())
             .unwrap_or(0);
-        // The popup's non-interactive header row occupies the first 28px.
-        self.thinking_scroll
-            .set_offset(gpui::point(px(0.), -px((self.thinking_cursor as f32 + 1.) * 28.)));
+        // Reset on every open, including after scrolling a previous popup.
+        self.thinking_scroll.set_offset(gpui::point(px(0.), px(0.)));
     }
 
     fn thinking_levels(&self) -> Option<&[String]> {
@@ -877,7 +881,8 @@ impl RootView {
         let choices = chat.pi_selections.as_ref();
         let models = choices.map(|c| c.models.clone()).unwrap_or_default();
         let selected = chat.selected_model();
-        div().id("model-picker").role(gpui::Role::Group)
+        // Block wheel hit-testing through the overlay, including at list edges.
+        div().id("model-picker").occlude().role(gpui::Role::Group)
             .aria_label("Available models for next prompt")
             .aria_description("Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.")
             .tab_index(0).tab_stop(true).track_focus(&chat.model_focus)
@@ -1041,7 +1046,8 @@ impl RootView {
     fn render_thinking_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let levels = chat.thinking_levels().unwrap_or_default().to_vec();
         let selected = chat.selected_thinking();
-        div().id("thinking-picker").role(gpui::Role::Group)
+        // Short lists and scroll boundaries must not pass wheel input to chat.
+        div().id("thinking-picker").occlude().role(gpui::Role::Group)
             .aria_label("Available thinking for next prompt")
             .aria_description("Pi choices for the next-prompt model. Up/Down, Home/End browse; Enter or Space selects.")
             .tab_index(0).tab_stop(true).track_focus(&chat.thinking_focus)
@@ -2859,7 +2865,7 @@ impl RootView {
                         .border_1()
                         .border_color(rgb(0x44464d))
                         .rounded_xl()
-                        .when(focus.is_focused(window), |style| style.border_color(rgb(0x4f8cff)))
+                        .when(focus.is_focused(window), |style| style.border_color(rgb(ACCENT_BLUE)))
                         .text_sm()
                         .text_color(rgb(TEXT_PRIMARY))
                         .key_context(match (busy, slash::is_command_draft(&chat.message), chat.slash.open(&chat.message)) {
@@ -3358,13 +3364,9 @@ impl RootView {
                                 "Standalone chats".to_owned()
                             } else { format!("{} chats", project.name) })
                             .tab_group()
-                            .children(
-                                self.chats
-                                    .get(&project.path)
-                                    .into_iter()
-                                    .flatten()
-                                    .enumerate()
-                                    .map(|(order, chat)| {
+                            .children(self.sidebar_sessions(&project.path).into_iter().enumerate().map(|(order, row)| {
+                                match row {
+                                    persistence::SidebarSession::Open(chat) => {
                                         let id = chat.id;
                                         let owner = project.path.clone();
                                         let keyboard_owner = owner.clone();
@@ -3391,6 +3393,7 @@ impl RootView {
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .cursor_pointer()
                                             .when(selected, |row| row
+                                                .text_color(rgb(ACCENT_BLUE))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD))
                                             .child(div().flex_1().min_w_0().truncate().child(text!(label)))
                                             .when_some(activity, |row, activity| row.child(
@@ -3422,33 +3425,35 @@ impl RootView {
                                                     cx.stop_propagation();
                                                 }
                                             }))
-                                    }),
-                            )
-                            .children(self.saved_rows(&project.path).into_iter().enumerate().map(|(index, row)| {
-                                let owner = project.path.clone();
-                                let keyboard_owner = owner.clone();
-                                let keyboard_row = row.clone();
-                                div().flex_none().w_full().px_2().py(px(2.))
-                                    .border_b_1().border_color(rgb(0x2d2e33))
-                                    .text_color(rgb(TEXT_PRIMARY))
-                                    .hover(|style| style.border_color(rgb(0x383a41)))
-                                    .id(format!("saved-session-{ix}-{index}"))
-                                    .debug_selector(move || format!("saved-session-{ix}-{index}"))
-                                    .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
-                                    .tab_index(0).tab_stop(true).cursor_pointer()
-                                    .focus_visible(|s| s.border_color(rgb(TEXT_PRIMARY)))
-                                    .flex().flex_col()
-                                    .child(div().w_full().min_w_0().truncate().child(text!(row.title.clone())))
-                                    .when_some(self.sidebar_resume_status(&project.path, &row), |view, status| view.child(
-                                        div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(text!(status))
-                                    ))
-                                    .on_click(cx.listener(move |this, _, window, cx| this.open_saved_row(&owner, row.clone(), window, cx)))
-                                    .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
-                                        if matches!(event.keystroke.key.as_str(), "enter" | "space") {
-                                            this.open_saved_row(&keyboard_owner, keyboard_row.clone(), window, cx);
-                                            cx.stop_propagation();
-                                        }
-                                    }))
+                                    }
+                                    persistence::SidebarSession::Saved(index, row) => {
+                                        let row = row.clone();
+                                        let owner = project.path.clone();
+                                        let keyboard_owner = owner.clone();
+                                        let keyboard_row = row.clone();
+                                        div().flex_none().w_full().px_2().py(px(2.))
+                                            .border_b_1().border_color(rgb(0x2d2e33))
+                                            .text_color(rgb(TEXT_PRIMARY))
+                                            .hover(|style| style.border_color(rgb(0x383a41)))
+                                            .id(format!("saved-session-{ix}-{index}"))
+                                            .debug_selector(move || format!("saved-session-{ix}-{index}"))
+                                            .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
+                                            .tab_index(0).tab_stop(true).cursor_pointer()
+                                            .focus_visible(|s| s.border_color(rgb(TEXT_PRIMARY)))
+                                            .flex().flex_col()
+                                            .child(div().w_full().min_w_0().truncate().child(text!(row.title.clone())))
+                                            .when_some(self.sidebar_resume_status(&project.path, &row), |view, status| view.child(
+                                                div().text_xs().text_color(rgb(TEXT_SECONDARY)).child(text!(status))
+                                            ))
+                                            .on_click(cx.listener(move |this, _, window, cx| this.open_saved_row(&owner, row.clone(), window, cx)))
+                                            .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
+                                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                    this.open_saved_row(&keyboard_owner, keyboard_row.clone(), window, cx);
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                    }
+                                }
                             })),
                     ))
             })
