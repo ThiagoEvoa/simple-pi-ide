@@ -28,12 +28,12 @@ int main(int argc, char **argv) {
             binary = root / "fixture"
             subprocess.run(["cc", str(source), "-o", str(binary)], check=True)
             output = root / "release files"
-            subprocess.run(["bash", str(SCRIPT), str(binary), str(output), "42", "0.1.0"], check=True)
+            subprocess.run(["bash", str(SCRIPT), str(binary), str(output), "42", "0.0.1"], check=True)
             app = output / "Simple Pi IDE.app"
             with (app / "Contents/Info.plist").open("rb") as handle:
                 info = plistlib.load(handle)
             self.assertEqual(info["CFBundleVersion"], "42")
-            self.assertEqual(info["CFBundleShortVersionString"], "0.1.0")
+            self.assertEqual(info["CFBundleShortVersionString"], "0.0.1")
             self.assertEqual(info["LSMinimumSystemVersion"], "12.0")
             zdotdir = root / "login config"
             zdotdir.mkdir()
@@ -57,7 +57,7 @@ int main(int argc, char **argv) {
             finally:
                 subprocess.run(["hdiutil", "detach", str(mount)], check=True)
             # Refuse destructive reuse of an existing output bundle.
-            result = subprocess.run(["bash", str(SCRIPT), str(binary), str(output), "42", "0.1.0"],
+            result = subprocess.run(["bash", str(SCRIPT), str(binary), str(output), "42", "0.0.1"],
                                     text=True, capture_output=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("Already exists", result.stderr)
@@ -66,8 +66,8 @@ int main(int argc, char **argv) {
     def test_invalid_inputs_do_not_create_output(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "output"
-            for binary, build, version in [("/nonexistent/pi", "1", "0.1.0"),
-                                            ("/usr/bin/true", "bad", "0.1.0"),
+            for binary, build, version in [("/nonexistent/pi", "1", "0.0.1"),
+                                            ("/usr/bin/true", "bad", "0.0.1"),
                                             ("/usr/bin/true", "1", "<invalid>")]:
                 with self.subTest(binary=binary, build=build, version=version):
                     result = subprocess.run(["bash", str(SCRIPT), binary, str(output), build, version],

@@ -4,8 +4,9 @@
 A lightweight desktop interface for <a href="https://pi.dev">Pi</a>, built with
 <a href="https://gpui.rs">GPUI</a> and Rust. No WebView.</p>
 
-<p align="center"><a href="#install"><b>Install on macOS</b></a><br>
-<sub>Download for Apple Silicon, or build from source. Bring your existing Pi setup.</sub></p>
+<p align="center"><a href="https://github.com/ThiagoEvoa/simple-pi-ide/releases/latest"><b>Download the Mac app</b></a>
+· <a href="#build-from-source"><b>Build from source</b></a><br>
+<sub>Choose how to install. Both options use your existing Pi setup.</sub></p>
 
 <p align="center"><img src="docs/app.png" width="960" alt="Simple Pi IDE on macOS, showing the project and chat sidebar, a new chat workspace, and the message composer with model and thinking controls."></p>
 
@@ -29,6 +30,16 @@ sandbox**. Model requests use your configured Pi provider; the native interface
 does not mean inference runs locally.
 
 ## Install
+
+**Choose one installation method—you do not need to do both.**
+
+| Method | Best for | What you need |
+| --- | --- | --- |
+| **[Download the app](#download-for-macos-apple-silicon)** — recommended | Use the app without compiling anything | Apple Silicon (M1 or newer), macOS 12+, and a one-time macOS security override for the unsigned download. No Rust toolchain required. |
+| **[Build from source](#build-from-source)** | Develop the app, customize it, or build for an Intel Mac | Rust, Git, and Apple's Xcode Command Line Tools; compile and launch from Terminal. |
+
+**Both methods require Pi, Node.js, Git, and a configured Pi provider.** The app
+download does not bundle Pi. Follow [Set up Pi](#set-up-pi) for either method.
 
 ### Download for macOS (Apple Silicon)
 
@@ -60,7 +71,10 @@ app. Check the same environment with:
 Existing Pi authentication is reused; Pi is not bundled with the download.
 
 Each push to `main` triggers an automated build and publishes a new release if
-successful. New pushes can cancel an older build still in progress. These are
+successful. Versioned releases start at **v0.0.1**. The first build of each app
+version uses a `vX.Y.Z` tag; further builds of that version use
+`vX.Y.Z-build.<run>.<attempt>` without replacing the original release.
+New pushes can cancel an older build still in progress. These are
 **development snapshots**, not manually tested stable releases. Releases include
 `SHA256SUMS.txt`; run `shasum -a 256 Simple-Pi-IDE-apple-silicon.dmg` to compare
 the downloaded file's checksum. There is no in-app updater: download a newer
@@ -86,7 +100,7 @@ The install command pins **Pi 1.9.0**, the version used for the project's broade
 session and command checks. Saved-session discovery also supports **Pi 1.10.x**;
 that is not a claim that every command has been verified on 1.10.x.
 
-### Build from source (optional)
+### Build from source
 
 Use this instead of the DMG if you want to develop the app or build for an Intel
 Mac. Set up Pi as described above, then install the
