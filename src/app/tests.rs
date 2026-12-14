@@ -771,3 +771,66 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
         cx.run_until_parked();
     }
 }
+
+/// SPI-022 sidebar regression: while a chat runs, its activity indicator
+/// (" · Running…") must sit on the session name's center line. The row is a
+/// flex row mixing two font sizes; without cross-axis centering the smaller
+/// indicator box is stretched to the row and its text is drawn top-aligned
+/// above the name. A stretched indicator is exactly as tall as the name box,
+/// so the height comparison below fails on the misaligned layout.
+#[gpui::test]
+async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| {
+            let (path, id) = root.selected_chat.clone().unwrap();
+            let chat = root
+                .chats
+                .get_mut(&path)
+                .unwrap()
+                .iter_mut()
+                .find(|c| c.id == id)
+                .unwrap();
+            chat.checking_pi = false;
+            chat.run_state = RunState::Running;
+            cx.notify();
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    let row = vctx.debug_bounds("unsent-chat-0").unwrap();
+    let name = vctx.debug_bounds("chat-name-0").unwrap();
+    let activity = vctx.debug_bounds("chat-activity-0").unwrap();
+    // The indicator keeps its own shorter box instead of being stretched to
+    // the row, and its center line matches the name's within a pixel.
+    assert!(
+        activity.size.height < name.size.height,
+        "activity indicator must not stretch to the row height: {activity:?} vs {name:?}"
+    );
+    let name_center = (name.top() + name.bottom()) / 2.0;
+    let activity_center = (activity.top() + activity.bottom()) / 2.0;
+    assert!(
+        (name_center - activity_center).abs() <= px(1.),
+        "activity indicator must be centered on the session name: {name:?} vs {activity:?}"
+    );
+    assert!(row.contains(&activity.center()));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}

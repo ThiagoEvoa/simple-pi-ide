@@ -184,6 +184,10 @@ const ACCENT_BLUE: u32 = 0x4f8cff;
 /// Dimmer than TEXT_SECONDARY: marks a control that is present but currently
 /// unavailable (e.g. Rename/Delete on an unsent chat).
 const TEXT_DISABLED: u32 = 0x62666e;
+/// Quieter than TEXT_SECONDARY: transient guidance and status hints (e.g. the
+/// sidebar's " · Running…" indicator) that must stay readable without drawing
+/// the eye.
+const TEXT_QUIET: u32 = 0x6b7078;
 
 /// The app-local state directory (SPI-010).
 ///
@@ -2606,7 +2610,7 @@ impl RootView {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0x6b7078))
+                        .text_color(rgb(TEXT_QUIET))
                         .child(text!("Choose Chat or a project to start a chat")),
                 );
         };
@@ -3168,7 +3172,7 @@ impl RootView {
                 .child(
                     div()
                         .text_sm()
-                        .text_color(rgb(0x6b7078))
+                        .text_color(rgb(TEXT_QUIET))
                         .child(text!(if self.selected == Some(SidebarGroup::Chat) {
                             "Start a standalone chat".to_owned()
                         } else { format!("Open a chat in {project_name}") })),
@@ -3388,6 +3392,13 @@ impl RootView {
                                             .px_2()
                                             .py(px(2.))
                                             .flex()
+                                            // The name and the activity indicator
+                                            // mix two font sizes on one row; centering
+                                            // the cross axis keeps the smaller
+                                            // indicator on the name's center line
+                                            // instead of stretching it to the row and
+                                            // drawing its text top-aligned.
+                                            .items_center()
                                             .border_b_1().border_color(rgb(0x2d2e33))
                                             .hover(|style| style.border_color(rgb(0x383a41)))
                                             .text_color(rgb(TEXT_PRIMARY))
@@ -3395,12 +3406,18 @@ impl RootView {
                                             .when(selected, |row| row
                                                 .text_color(rgb(ACCENT_BLUE))
                                                 .font_weight(gpui::FontWeight::SEMIBOLD))
-                                            .child(div().flex_1().min_w_0().truncate().child(text!(label)))
+                                            .child(div().flex_1().min_w_0().truncate()
+                                                .debug_selector(move || format!("chat-name-{id}"))
+                                                .child(text!(label)))
                                             .when_some(activity, |row, activity| row.child(
                                                 div()
                                                     .text_xs()
-                                                    .text_color(rgb(TEXT_SECONDARY))
+                                                    .text_color(rgb(TEXT_QUIET))
+                                                    // Stay regular weight even on a
+                                                    // selected (semibold) row.
+                                                    .font_weight(gpui::FontWeight::NORMAL)
                                                     .id(format!("chat-activity-{id}"))
+                                                    .debug_selector(move || format!("chat-activity-{id}"))
                                                     .role(gpui::Role::Group)
                                                     .aria_label(format!("{activity} · {title}"))
                                                     .child(text!(format!(" · {activity}…")))
@@ -3593,7 +3610,7 @@ impl Render for RootView {
                                     )
                                     .children(self.sidebar_entries(false, cx))
                                     .when(self.projects.is_empty(), |list| list.child(
-                                        div().text_sm().text_color(rgb(0x6b7078)).child(text!("No projects yet"))
+                                        div().text_sm().text_color(rgb(TEXT_QUIET)).child(text!("No projects yet"))
                                     ))
                             )
                     ),
