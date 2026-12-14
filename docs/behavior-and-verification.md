@@ -1384,3 +1384,50 @@ macOS/Pi environment, scenario results, reproduction steps and published evidenc
 The report is **not a release approval**: failing checks and inherited accessibility
 blockers remain explicit. Run `python3 -B tests/native_release_spi051.py --help`
 for the sequential disposable-fixture runner; it never installs Pi or waives gaps.
+
+## Fast verification gate (SPI-052)
+
+`scripts/fast-checks.sh` is the single documented fast verification entry point.
+It runs every required automated check, aggregates **all** failures (it does not
+stop at the first), and exits non-zero if any check fails. The macOS release
+workflow runs this gate as a `validate` job before the `release` job, so a public
+snapshot cannot be published unless the fast checks for that exact checked-out
+SHA pass.
+
+Exact local commands (run from the repository root):
+
+```sh
+bash scripts/fast-checks.sh
+```
+
+The gate runs, in order:
+
+| Check | Command |
+| --- | --- |
+| Locked library tests | `cargo test --locked --lib` |
+| Behavior suite (non-ignored) | `cargo test --locked --test behavior` |
+| Python packaging tests | `python3 -m unittest discover -s tests -p test_macos_package.py -v` |
+| Release-runner regression | `python3 -m unittest discover -s tests -p test_release_spi051.py -v` |
+| Clippy (all targets) | `cargo clippy --locked --all-targets` |
+
+**Configured Rust selection.** The gate uses the repository's default `cargo` on
+`PATH` (the same `cargo test --locked` baseline the card specifies). In CI both
+the `validate` and `release` jobs install the `stable` toolchain via `rustup`
+first, so the gate and the release build use the same stable Rust. Locally the
+gate uses whatever stable/default toolchain `rustup` resolves; no toolchain file
+is committed, so no pinned version is enforced beyond `--locked` dependency
+resolution.
+
+**Formatting is intentionally excluded.** `cargo fmt --all -- --check` reports
+pre-existing diffs at the SPI-052 baseline (89 measured diffs); bringing it to
+clean is out of scope for this gate and must not be silently introduced as
+warning-as-error cleanup. Clippy is included because its baseline is clean
+(0 errors).
+
+**Scripted checks vs. real-Pi/native evidence.** A green fast gate proves only
+the scripted, disposable-state checks above. It does **not** establish native
+AppKit behavior, an actual installed Pi, clipboard behavior, VoiceOver, or
+packaged-runtime success. The 10 ignored behavior checks require a real locally
+installed Pi and are never run by the gate; they remain explicit gaps. Real-Pi
+and native/VoiceOver evidence is recorded separately (see the SPI-051 release
+report above) and is never substituted by a scripted CI pass.

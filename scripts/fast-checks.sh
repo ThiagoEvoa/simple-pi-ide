@@ -1,0 +1,54 @@
+#!/bin/bash
+# SPI-052: fast verification gate for the macOS release pipeline.
+#
+# Runs every required automated check, aggregates ALL failures (it does not
+# stop at the first one), and exits non-zero if any check fails. The release
+# workflow must run this gate before building or publishing anything.
+#
+# Usage:
+#   bash scripts/fast-checks.sh
+#
+# Checks (all must pass):
+#   - Locked library tests:         cargo test --locked --lib
+#   - Behavior suite (non-ignored):  cargo test --locked --test behavior
+#   - Python packaging tests:       python3 -m unittest discover ...
+#   - Release-runner regression:    python3 -m unittest discover ...
+#   - Clippy (all targets):         cargo clippy --locked --all-targets
+#
+# Formatting is intentionally excluded: `cargo fmt --all -- --check` reports
+# pre-existing diffs at the SPI-052 baseline (issue #103 measured 89 diffs);
+# cleanup is out of scope for this gate.
+#
+# This script never publishes, releases, or writes anything remotely.
+set -uo pipefail
+
+cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || exit 1
+
+failures=()
+
+run_check() {
+  local name="$1"
+  shift
+  echo "== $name"
+  if "$@"; then
+    echo "-- PASS: $name"
+  else
+    echo "-- FAIL: $name"
+    failures+=("$name")
+  fi
+  echo
+}
+
+run_check "library tests" cargo test --locked --lib
+run_check "behavior suite" cargo test --locked --test behavior
+run_check "packaging tests" python3 -m unittest discover -s tests -p test_macos_package.py -v
+run_check "release-runner tests" python3 -m unittest discover -s tests -p test_release_spi051.py -v
+run_check "clippy" cargo clippy --locked --all-targets
+
+if [[ ${#failures[@]} -gt 0 ]]; then
+  echo "FAST CHECKS FAILED (${#failures[@]}):"
+  printf '  - %s\n' "${failures[@]}"
+  exit 1
+fi
+
+echo "FAST CHECKS PASSED"
