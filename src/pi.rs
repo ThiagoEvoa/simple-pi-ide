@@ -44,7 +44,14 @@ fn tree_extension_path() -> Option<PathBuf> {
     let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
     std::fs::create_dir_all(&directory).ok()?;
     let path = directory.join("ide-tree-navigate.js");
-    let temporary = directory.join(format!("ide-tree-navigate-{}.tmp", std::process::id()));
+    // Launches run concurrently within one process. A PID-only staging path
+    // lets one launch rename another's file and silently lose its extension.
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let temporary = directory.join(format!(
+        "ide-tree-navigate-{}-{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&temporary, TREE_EXTENSION).ok()?;
     std::fs::rename(&temporary, &path).ok()?;
     Some(path)
@@ -2046,6 +2053,43 @@ impl Drop for PiProcess {
 #[cfg(test)]
 mod run_guard_tests {
     use super::*;
+
+    #[test]
+    fn concurrent_pi_launches_all_prepare_the_bundled_tree_extension() {
+        let barrier = std::sync::Barrier::new(16);
+        let failures = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16)
+                .map(|_| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut failures = 0;
+                        for _ in 0..20 {
+                            barrier.wait();
+                            match tree_extension_path() {
+                                Some(path) => {
+                                    if std::fs::read_to_string(path).ok().as_deref()
+                                        != Some(TREE_EXTENSION)
+                                    {
+                                        failures += 1;
+                                    }
+                                }
+                                None => failures += 1,
+                            }
+                        }
+                        failures
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(
+            failures, 0,
+            "every concurrent launch needs the navigation extension"
+        );
+    }
 
     struct Folder(PathBuf);
 
