@@ -32,7 +32,9 @@ impl RootView {
                 .flat_map(|(path, chats)| {
                     chats
                         .iter()
-                        .filter(|chat| chat.session_operation_pending)
+                        .filter(|chat| {
+                            chat.session_operation_pending || chat.chat_runtime.is_busy()
+                        })
                         .map(|chat| (path.clone(), chat.id))
                 })
                 .collect();
@@ -146,12 +148,14 @@ impl RootView {
                                 || chat.renaming
                                 || chat.deleting
                                 || chat.session_operation_pending
+                                || chat.chat_runtime.is_busy()
                             {
                                 pending.push(label.clone());
                                 continue;
                             }
                             if fork_targets.contains(&(path.clone(), *id)) {
-                                // session_operation_pending clears only after identity/history
+                                // Runtime busy/legacy pending clears only after the result,
+                                // including identity/history
                                 // refresh and binding (or an honest failure) have
                                 // returned to the UI. Uncertain forks close their
                                 // connection; keep the recovery notice reachable.
@@ -230,13 +234,14 @@ impl RootView {
             .chats
             .values()
             .flatten()
-            .any(|chat| chat.session_operation_pending);
+            .any(|chat| chat.session_operation_pending || chat.chat_runtime.is_busy());
         let operation = self
             .chats
             .values()
             .flatten()
             .find(|chat| {
                 chat.session_operation_pending
+                    || chat.chat_runtime.is_busy()
                     || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
             })
             .map_or("session operation", |chat| chat.session_operation);

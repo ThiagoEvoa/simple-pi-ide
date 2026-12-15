@@ -117,6 +117,7 @@ gpui::actions!(
         CloseFilePane
     ]
 );
+mod chat_runtime;
 mod compact;
 mod copy;
 mod files;
@@ -440,17 +441,20 @@ struct Chat {
     deleting: bool,
     delete_failed: bool,
     rename_unconfirmed: bool,
-    // SPI-043: a read-only statistics read owns the idle conversation until
-    // its background answer returns it.
-    session_info_pending: bool,
     // SPI-044: the tree selector and its navigation confirmation own the idle
     // conversation until their background answers return it.
     tree_pending: bool,
-    // SPI-045–048: fork/clone/compact/copy owns the idle
-    // conversation until their background answers return it.
+    // Temporary legacy boundary: only unmigrated fork/clone/compact use this
+    // flag to own the conversation until their background answers return it.
+    // Migrated copy/statistics exclusively use chat_runtime, never this flag.
     session_operation_pending: bool,
     // Used by quit/recovery guidance for the shared session-operation lifecycle.
     session_operation: &'static str,
+    // SPI-053: private chat-runtime module for per-chat operation ownership.
+    // Owns the connection take/return lifecycle for migrated operations
+    // (copy, statistics). Ensures atomic connection acquisition, stable
+    // operation tokens, and rejection of stale/duplicate settlements.
+    chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
     session_notice: Option<String>,
@@ -577,10 +581,10 @@ impl Chat {
             deleting: false,
             delete_failed: false,
             rename_unconfirmed: false,
-            session_info_pending: false,
             tree_pending: false,
             session_operation_pending: false,
             session_operation: "fork",
+            chat_runtime: chat_runtime::ChatRuntime::new(),
             session_notice: None,
             pi_selections: None,
             pi_selection_error: None,
@@ -623,11 +627,11 @@ impl Chat {
     fn is_busy(&self) -> bool {
         self.deleting
             || self.renaming
-            || self.session_info_pending
             || self.tree_pending
             || self.session_operation_pending
             || self.checking_pi
             || self.run_state.is_active()
+            || self.chat_runtime.is_busy()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
