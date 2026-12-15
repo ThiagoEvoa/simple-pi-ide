@@ -52,7 +52,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
+        if chat.is_busy() || chat.session.is_none() || chat.chat_runtime.is_closed() {
             return;
         }
         let Some((token, mut session)) =
@@ -129,7 +129,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
+        if chat.is_busy() || chat.session.is_none() || chat.chat_runtime.is_closed() {
             return;
         }
         self.fork_dialog = Some(ForkDialog {
@@ -202,7 +202,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.connection_lost {
+        if chat.is_busy() || chat.chat_runtime.is_closed() {
             return;
         }
         // The effective cwd for the shared-folder guard, same source as Send.
@@ -282,7 +282,6 @@ impl RootView {
                     chat.pi_selection_error = None;
                 } else if matches!(&guard, ForkGuard::Failed(ForkFailure::Unconfirmed)) {
                     chat.history_key = None;
-                    chat.connection_lost = true;
                     chat.completed_pi = false;
                     chat.run_stopped = false;
                 }

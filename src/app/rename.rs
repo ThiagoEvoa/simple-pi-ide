@@ -18,7 +18,7 @@ impl RootView {
     pub(super) fn rename_control(&self, chat: &Chat, cx: &mut Context<Self>) -> gpui::AnyElement {
         let enabled = !chat.is_busy()
             && chat.session.is_some()
-            && !chat.connection_lost
+            && !chat.chat_runtime.is_closed()
             && !chat.messages.is_empty();
         div().id("rename-chat").role(gpui::Role::Button).aria_label("Rename chat")
             .aria_description(if enabled { "Rename this saved Pi session" } else {
@@ -59,7 +59,7 @@ impl RootView {
         };
         if chat.is_busy()
             || chat.session.is_none()
-            || chat.connection_lost
+            || chat.chat_runtime.is_closed()
             || chat.messages.is_empty()
         {
             return;
@@ -154,7 +154,6 @@ impl RootView {
                 if !chat.chat_runtime.settle(&mut chat.session, token, &mut session) { return; }
                 // An uncertain write is never silently retried on this stream.
                 if matches!(result, Err(RenameFailure::Unconfirmed)) {
-                    chat.connection_lost = true;
                     chat.rename_unconfirmed = true;
                 }
                 // Update the owner even after selection changes, but never close

@@ -432,20 +432,20 @@ struct Chat {
     message: String,
     slash: slash::Chooser,
     readiness: Option<Readiness>,
-    checking_pi: bool,
-    run_state: RunState,
     session: Option<PiSession>,
     history_key: Option<(String, PathBuf)>,
     title: Option<String>,
-    deleting: bool,
+    // SPI-056: recovery-notice fields, NOT duplicate activity sources. They
+    // explain *why* a chat is Closed/unavailable and drive honest user
+    // notices; they never make a chat busy or independently change a Send,
+    // Stop, session-operation or lifecycle decision (those read the runtime
+    // Activity contract only).
     delete_failed: bool,
     rename_unconfirmed: bool,
-    // Project cascade alone closes idle writers before moving saved histories.
-    // Session RPC operations use the typed runtime, never this marker.
-    closing_for_project_delete: bool,
     // SPI-053: private chat-runtime module for per-chat operation ownership.
     // Owns the connection take/return lifecycle for migrated operations
-    // (copy, statistics, rename, tree, fork/clone, compact). Ensures atomic acquisition,
+    // (copy, statistics, rename, tree, fork/clone, compact) and the
+    // authoritative Send/Stop/lifecycle activity. Ensures atomic acquisition,
     // stable tokens, and rejection of stale/duplicate settlements.
     chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
@@ -486,7 +486,6 @@ struct Chat {
     run_error: Option<TurnError>,
     completed_pi: bool,
     turn_serial: u64,
-    connection_lost: bool,
     // None while New Chat prepares the context. Errors block Send, never fall back.
     working_context: Option<Result<WorkingContext, String>>,
     pending_send: Option<PendingSend>,
@@ -515,32 +514,6 @@ struct ChatMessage {
     role: String,
 }
 
-/// A run remains active until settlement, including the interval after a stop
-/// request. SPI-024 owns requesting/confirming Stop; it must not unlock Send
-/// merely because cancellation was requested.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RunState {
-    Idle,
-    Running,
-    /// A stop was requested and the run stays visible until Pi confirms the
-    /// cancellation (SPI-024); Send stays unavailable for the whole interval.
-    Stopping,
-}
-
-impl RunState {
-    fn is_active(self) -> bool {
-        self != Self::Idle
-    }
-
-    fn label(self) -> Option<&'static str> {
-        match self {
-            Self::Idle => None,
-            Self::Running => Some("Running"),
-            Self::Stopping => Some("Stopping"),
-        }
-    }
-}
-
 impl Chat {
     /// The chat name rendered in the sidebar and the chat header. Both must
     /// stay in sync: the renamed title when set, otherwise the default
@@ -565,15 +538,11 @@ impl Chat {
             message: String::new(),
             slash: slash::Chooser::default(),
             readiness: None,
-            checking_pi: false,
-            run_state: RunState::Idle,
             session: None,
             history_key: None,
             title: None,
-            deleting: false,
             delete_failed: false,
             rename_unconfirmed: false,
-            closing_for_project_delete: false,
             chat_runtime: chat_runtime::ChatRuntime::new(),
             session_notice: None,
             pi_selections: None,
@@ -606,7 +575,6 @@ impl Chat {
             run_error: None,
             completed_pi: false,
             turn_serial: 0,
-            connection_lost: false,
             working_context: None,
             pending_send: None,
             stop: None,
@@ -614,12 +582,11 @@ impl Chat {
         }
     }
 
+    /// SPI-056: the authoritative activity contract is the only busy source.
+    /// Preparing/Running/Stopping/Operation/Deleting/ProjectClosing are busy;
+    /// Idle and Closed are not.
     fn is_busy(&self) -> bool {
-        self.deleting
-            || self.closing_for_project_delete
-            || self.checking_pi
-            || self.run_state.is_active()
-            || self.chat_runtime.is_busy()
+        self.chat_runtime.activity().is_active()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
@@ -642,20 +609,17 @@ impl Chat {
                 "Send unavailable: this chat's saved working folder is missing. Its history stays read-only and inspectable; the IDE never recreates the folder or sends from another folder.",
             );
         }
-        if self.checking_pi {
-            Some(
+        match self.chat_runtime.activity() {
+            chat_runtime::Activity::Preparing => Some(
                 "Send unavailable while Pi is being checked. Keep editing; your draft stays in this chat. Nothing else is sent, steered, or queued.",
-            )
-        } else {
-            match self.run_state {
-                RunState::Idle => None,
-                RunState::Running => Some(
-                    "Send unavailable while Pi is running. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run finishes.",
-                ),
-                RunState::Stopping => Some(
-                    "Send unavailable while Pi is stopping. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run stops.",
-                ),
-            }
+            ),
+            chat_runtime::Activity::Running => Some(
+                "Send unavailable while Pi is running. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run finishes.",
+            ),
+            chat_runtime::Activity::Stopping => Some(
+                "Send unavailable while Pi is stopping. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run stops.",
+            ),
+            _ => None,
         }
     }
 
@@ -2326,18 +2290,18 @@ impl RootView {
         else {
             return;
         };
-        if chat.connection_lost {
+        if chat.chat_runtime.is_closed() {
             return;
         }
-        match chat.run_state {
-            RunState::Running => {
-                chat.run_state = RunState::Stopping;
+        match chat.chat_runtime.activity() {
+            chat_runtime::Activity::Running => {
+                chat.chat_runtime.request_stop();
                 if let Some(stop) = &chat.stop {
                     stop.request();
                 }
                 cx.notify();
             }
-            RunState::Stopping => {
+            chat_runtime::Activity::Stopping => {
                 // Retry only a failed attempt; an in-flight confirmation is
                 // neither duplicated nor cancelled.
                 if let Some(stop) = &chat.stop
@@ -2347,7 +2311,7 @@ impl RootView {
                     cx.notify();
                 }
             }
-            RunState::Idle => {}
+            _ => {}
         }
     }
 
@@ -2369,7 +2333,7 @@ impl RootView {
             || chat.message.trim().is_empty(),
             |pending| pending.prompt.trim().is_empty(),
         ) || chat.is_busy()
-            || chat.connection_lost
+            || chat.chat_runtime.is_closed()
             || chat.pending_send.is_some()
         {
             return;
@@ -2394,7 +2358,9 @@ impl RootView {
             model: chat.next_model.clone(),
             thinking: chat.next_thinking.clone(),
         });
-        chat.checking_pi = true;
+        // The guards above guarantee an idle chat; preparation reserves the
+        // readiness/claim slot until the run dispatches or settlement returns.
+        chat.chat_runtime.begin_preparing();
         chat.readiness = None;
         chat.run_error = None;
         chat.session_notice = None;
@@ -2417,7 +2383,7 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                         {
-                            chat.checking_pi = false;
+                            chat.chat_runtime.settle_preparing();
                             match result {
                                 Ok(None) => {
                                     chat.pending_send = Some(PendingSend {
@@ -2486,8 +2452,8 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                         {
-                            chat.checking_pi = false;
-                            chat.connection_lost = had_session && failure.session.is_none();
+                            chat.chat_runtime
+                                .fail_preparing(had_session && failure.session.is_none());
                             chat.session = failure.session.map(|session| *session);
                             chat.readiness = Some(failure.error);
                             chat.pi_selection_error = Some(failure.error);
@@ -2510,7 +2476,6 @@ impl RootView {
                         .chats
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
-                    chat.checking_pi = false;
                     chat.history_key = session.history_key.clone();
                     if session.session_name.is_some() {
                         chat.title = session.session_name.clone();
@@ -2526,6 +2491,7 @@ impl RootView {
                         } else {
                             Readiness::ProviderUnavailable
                         });
+                        chat.chat_runtime.settle_preparing();
                         cx.notify();
                         return None;
                     }
@@ -2535,12 +2501,19 @@ impl RootView {
                         })
                     {
                         chat.readiness = Some(Readiness::WorkingFolderUnavailable);
+                        chat.chat_runtime.settle_preparing();
                         cx.notify();
                         return None;
                     }
                     chat.response_model = session.selections().model.clone();
                     chat.response_thinking = session.selections().thinking.clone();
-                    chat.run_state = RunState::Running;
+                    // Nothing can change the activity while Preparing, so this
+                    // always succeeds; the generation identifies the run for
+                    // stale-completion checks at settlement.
+                    let Some(run_generation) = chat.chat_runtime.begin_run() else {
+                        cx.notify();
+                        return None;
+                    };
                     chat.stop = Some(dispatched_stop.clone());
                     chat.run_stopped = false;
                     chat.turn_serial += 1;
@@ -2562,11 +2535,11 @@ impl RootView {
                         this.reset_composer_selection();
                     }
                     cx.notify();
-                    Some((turn_serial, user_index))
+                    Some((turn_serial, user_index, run_generation))
                 })
                 .ok()
                 .flatten();
-            let Some((turn_serial, user_index)) = dispatched else {
+            let Some((turn_serial, user_index, run_generation)) = dispatched else {
                 // No prompt was dispatched. A valid idle conversation survives
                 // unavailable thinking/context checks so retry never loses history.
                 let _ = this.update(cx, |this, _| {
@@ -2617,7 +2590,8 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                             .filter(|chat| {
-                                chat.run_state.is_active() && chat.turn_serial == turn_serial
+                                chat.chat_runtime.activity().is_run()
+                                    && chat.turn_serial == turn_serial
                             })
                         {
                             chat.replace_turn_entries(response_start, messages);
@@ -2636,16 +2610,15 @@ impl RootView {
                     .get_mut(&path)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
-                    if !chat.run_state.is_active() || chat.turn_serial != turn_serial {
+                    if !chat.chat_runtime.activity().is_run() || chat.turn_serial != turn_serial {
                         return;
                     }
                     chat.stop = None;
-                    chat.run_state = RunState::Idle;
+                    chat.chat_runtime.settle_run(run_generation, !result.usable);
                     chat.run_stopped = result.stopped;
                     chat.completed_pi =
                         result.accepted && result.error.is_none() && !result.stopped;
                     chat.run_error = result.error;
-                    chat.connection_lost = !result.usable;
                     chat.session = session;
                     let restored = !result.accepted && chat.message.is_empty();
                     if !result.accepted {
@@ -2813,16 +2786,12 @@ impl RootView {
                 .and_then(|context| context.as_ref().ok())
                 .and_then(|context| context.shared_reason);
             let context_failed = matches!(chat.working_context, Some(Err(_)));
-            let checking_pi = chat.checking_pi;
             let busy = chat.is_busy();
-            let send_label = if checking_pi {
-                "Checking Pi…"
-            } else {
-                match chat.run_state {
-                    RunState::Idle => "Send",
-                    RunState::Running => "Running…",
-                    RunState::Stopping => "Stopping…",
-                }
+            let send_label = match chat.chat_runtime.activity() {
+                chat_runtime::Activity::Preparing => "Checking Pi…",
+                chat_runtime::Activity::Running => "Running…",
+                chat_runtime::Activity::Stopping => "Stopping…",
+                _ => "Send",
             };
             let activity_reason = chat.send_activity_reason();
             let warning = chat
@@ -2838,12 +2807,14 @@ impl RootView {
             let stop = chat.stop.clone();
             let run_stopped = chat.run_stopped;
             let stop_outcome = stop.as_ref().map(StopControl::outcome);
-            let stoppable = chat.run_state.is_active() && !chat.connection_lost;
+            let stoppable = chat.chat_runtime.activity().is_run();
             let stop_enabled = stop.is_some()
-                && match chat.run_state {
-                    RunState::Running => true,
-                    RunState::Stopping => stop_outcome == Some(StopOutcome::Failed),
-                    RunState::Idle => false,
+                && match chat.chat_runtime.activity() {
+                    chat_runtime::Activity::Running => true,
+                    chat_runtime::Activity::Stopping => {
+                        stop_outcome == Some(StopOutcome::Failed)
+                    }
+                    _ => false,
                 };
             let stop_description = if !stoppable {
                 "Unavailable: there is no run to stop in this chat"
@@ -2857,7 +2828,7 @@ impl RootView {
                 && !slash::is_command_draft(&message)
                 && !busy
                 && warning.is_none()
-                && !chat.connection_lost
+                && !chat.chat_runtime.is_closed()
                 && project.is_available()
                 && context_ready
                 // SPI-032: a missing saved working folder disables sending.
@@ -3268,11 +3239,14 @@ impl RootView {
                         .debug_selector(|| "composer-activity-guidance".to_owned())
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
-                            .child(text!(if chat.connection_lost && chat.session_notice.is_some() {
+                            .child(text!(if chat.chat_runtime.is_closed() && chat.session_notice.is_some() {
                                 "Send unavailable: this connection was closed. See the session-operation outcome below for recovery."
                             } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent chats and drafts are saved locally.") }))),
                 )
-                .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
+                .when(
+                    chat.chat_runtime.activity() == chat_runtime::Activity::Stopping
+                        && stop.is_some(),
+                    |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
                         .when(stop_outcome != Some(StopOutcome::Failed), |view| view.h(px(0.)).overflow_hidden())
                         .id("run-stop-status").role(gpui::Role::Status)
@@ -3541,10 +3515,11 @@ impl RootView {
                                         // Read the owning chat even when another project/chat is
                                         // selected. Checking counts as activity, but a dismissed
                                         // shared-folder warning or a settled/failed turn does not.
-                                        let activity = if chat.checking_pi {
-                                            Some("Checking Pi")
-                                        } else {
-                                            chat.run_state.label()
+                                        let activity = match chat.chat_runtime.activity() {
+                                            chat_runtime::Activity::Preparing => {
+                                                Some("Checking Pi")
+                                            }
+                                            activity => activity.run_label(),
                                         };
                                         div()
                                             .flex_none()

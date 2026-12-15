@@ -172,7 +172,7 @@ impl RootView {
         }
         if command == "/name" || command == "/session" {
             let available = command == "/session" || (!chat.messages.is_empty());
-            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            let session_ready = chat.session.is_some() && !chat.chat_runtime.is_closed();
             if session_ready && available {
                 // Same draft consumption as /resume: the graphical session
                 // control owns the flow, and activating never sends the
@@ -206,7 +206,7 @@ impl RootView {
             return;
         }
         if command == "/tree" {
-            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            let session_ready = chat.session.is_some() && !chat.chat_runtime.is_closed();
             if session_ready {
                 // Same draft consumption as /resume: the graphical history-tree
                 // selector owns the flow, and activating never sends the
@@ -234,7 +234,7 @@ impl RootView {
             return;
         }
         if command == "/compact" {
-            if chat.session.is_some() && !chat.connection_lost {
+            if chat.session.is_some() && !chat.chat_runtime.is_closed() {
                 chat.message.clear();
                 chat.slash = Chooser::default();
                 self.show_compact(window, cx);
@@ -255,7 +255,7 @@ impl RootView {
             return;
         }
         if command == "/fork" || command == "/clone" {
-            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            let session_ready = chat.session.is_some() && !chat.chat_runtime.is_closed();
             let populated = command != "/clone" || !chat.messages.is_empty();
             if session_ready && populated {
                 // Same draft consumption as /resume: the graphical copy

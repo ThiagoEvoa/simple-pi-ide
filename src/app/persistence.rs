@@ -132,7 +132,7 @@ impl RootView {
         for (project, chats) in &self.chats {
             for chat in chats
                 .iter()
-                .filter(|c| c.history_key.is_none() && !c.deleting)
+                .filter(|c| c.history_key.is_none() && !c.chat_runtime.is_deleting())
             {
                 rows.push(json!({"order": chat.id, "project": project, "message": chat.message, "title": chat.title,
                     "cwd": chat.working_context.as_ref().and_then(|c| c.as_ref().ok()).map(|c| &c.path)}));

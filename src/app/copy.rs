@@ -22,7 +22,7 @@ impl RootView {
         }
         chat.message.clear();
         chat.slash = slash::Chooser::default();
-        if chat.connection_lost {
+        if chat.chat_runtime.is_closed() {
             chat.session_notice = Some("Could not read the last assistant response from Pi: the connection is closed. Reopen this saved session. The system clipboard is unchanged.".to_owned());
             cx.notify();
             return;
@@ -76,7 +76,6 @@ impl RootView {
                     }
                     Ok(None) => EMPTY.to_owned(),
                     Err(_) => {
-                        chat.connection_lost = true;
                         "Could not read the last assistant response from Pi. The connection was closed; reopen this saved session before retrying. The system clipboard is unchanged.".to_owned()
                     }
                 });

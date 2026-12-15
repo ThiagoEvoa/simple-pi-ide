@@ -40,7 +40,7 @@ fn contains_text(tree: &str, text: &str) -> bool {
 async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_send(
     cx: &mut TestAppContext,
 ) {
-    for phase in [RunState::Running, RunState::Stopping] {
+    for stopping in [false, true] {
         let fixture = DisposableFixture::create();
         let bin = fixture.root().join("bin");
         let state = fixture.root().join("state");
@@ -82,9 +82,17 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         settle(cx, &mut vctx);
         // This is the ONLY controlled production state: no draft, selection,
         // messages, pending prompt, or send helper is set/called by this test.
+        // The run lifecycle is arranged through the authoritative contract:
+        // prepare, dispatch, then optionally request Stop.
+        let mut generation = None;
         window
             .update(cx, |view, _, cx| {
-                view.chats.values_mut().next().unwrap()[0].run_state = phase;
+                let chat = &mut view.chats.values_mut().next().unwrap()[0];
+                chat.chat_runtime.begin_preparing();
+                generation = chat.chat_runtime.begin_run();
+                if stopping {
+                    chat.chat_runtime.request_stop();
+                }
                 cx.notify();
             })
             .unwrap();
@@ -103,7 +111,7 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         settle(cx, &mut vctx);
         let rendered = tree(cx, *window);
         assert!(contains_text(&rendered, draft), "{rendered}");
-        let reason = if phase == RunState::Stopping {
+        let reason = if stopping {
             "Send unavailable while Pi is stopping."
         } else {
             "Send unavailable while Pi is running."
@@ -166,7 +174,8 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         // an implementation or a claim of the SPI-024 cancellation protocol.
         window
             .update(cx, |view, _, cx| {
-                view.chats.values_mut().next().unwrap()[0].run_state = RunState::Idle;
+                let chat = &mut view.chats.values_mut().next().unwrap()[0];
+                chat.chat_runtime.settle_run(generation.unwrap(), false);
                 cx.notify();
             })
             .unwrap();
@@ -659,11 +668,7 @@ async fn transcript_follows_updates_but_keeps_scrolled_history_readable(cx: &mut
 
 #[gpui::test]
 async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut TestAppContext) {
-    for (checking, phase) in [
-        (true, RunState::Idle),
-        (false, RunState::Running),
-        (false, RunState::Stopping),
-    ] {
+    for (checking, stopping) in [(true, false), (false, false), (false, true)] {
         let fixture = DisposableFixture::create();
         let state = fixture.root().join("state");
         let launch = PiLaunch::isolated(vec![
@@ -683,6 +688,7 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
         settle(cx, &mut vctx);
         click(&mut vctx, "new-chat-project-chat");
         settle(cx, &mut vctx);
+        let mut generation = None;
         window
             .update(cx, |root, _, cx| {
                 let (path, id) = root.selected_chat.clone().unwrap();
@@ -694,8 +700,14 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
                     .find(|c| c.id == id)
                     .unwrap();
                 assert!(chat.history_key.is_none());
-                chat.checking_pi = checking;
-                chat.run_state = phase;
+                // Arrange the readiness/run lifecycle through the contract.
+                chat.chat_runtime.begin_preparing();
+                if !checking {
+                    generation = chat.chat_runtime.begin_run();
+                    if stopping {
+                        chat.chat_runtime.request_stop();
+                    }
+                }
                 cx.notify();
             })
             .unwrap();
@@ -717,8 +729,11 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
                     .iter_mut()
                     .find(|c| c.id == id)
                     .unwrap();
-                chat.checking_pi = false;
-                chat.run_state = RunState::Idle;
+                if let Some(generation) = generation {
+                    chat.chat_runtime.settle_run(generation, false);
+                } else {
+                    chat.chat_runtime.settle_preparing();
+                }
                 cx.notify();
             })
             .unwrap();
@@ -735,11 +750,7 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
 
 #[gpui::test]
 async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &mut TestAppContext) {
-    for (checking, phase) in [
-        (true, RunState::Idle),
-        (false, RunState::Running),
-        (false, RunState::Stopping),
-    ] {
+    for (checking, stopping) in [(true, false), (false, false), (false, true)] {
         let fixture = DisposableFixture::create();
         let state = fixture.root().join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -768,6 +779,7 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
         settle(cx, &mut vctx);
         click(&mut vctx, "new-chat-project-0");
         settle(cx, &mut vctx);
+        let mut generation = None;
         window
             .update(cx, |root, _, cx| {
                 let (path, id) = root.selected_chat.clone().unwrap();
@@ -778,8 +790,13 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
                     .iter_mut()
                     .find(|c| c.id == id)
                     .unwrap();
-                chat.checking_pi = checking;
-                chat.run_state = phase;
+                chat.chat_runtime.begin_preparing();
+                if !checking {
+                    generation = chat.chat_runtime.begin_run();
+                    if stopping {
+                        chat.chat_runtime.request_stop();
+                    }
+                }
                 cx.notify();
             })
             .unwrap();
@@ -815,8 +832,11 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
                     .iter_mut()
                     .find(|c| c.id == id)
                     .unwrap();
-                chat.checking_pi = false;
-                chat.run_state = RunState::Idle;
+                if let Some(generation) = generation {
+                    chat.chat_runtime.settle_run(generation, false);
+                } else {
+                    chat.chat_runtime.settle_preparing();
+                }
                 cx.notify();
             })
             .unwrap();
@@ -862,8 +882,8 @@ async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAp
                 .iter_mut()
                 .find(|c| c.id == id)
                 .unwrap();
-            chat.checking_pi = false;
-            chat.run_state = RunState::Running;
+            chat.chat_runtime.begin_preparing();
+            chat.chat_runtime.begin_run();
             cx.notify();
         })
         .unwrap();

@@ -169,7 +169,9 @@ impl RootView {
                 .filter(|chat| affects(&project, owner, chat, &keys))
             {
                 // Drafts stay in autosave until every history has been trashed.
-                chat.closing_for_project_delete = true;
+                // The busy recheck above guarantees idle/closed chats, so the
+                // cascade always owns their runtime until it settles.
+                chat.chat_runtime.begin_project_closing();
                 if let Some(session) = chat.session.take() {
                     sessions.push(session);
                 }
@@ -236,8 +238,8 @@ impl RootView {
             return;
         }
         for chat in self.chats.get_mut(&project).into_iter().flatten() {
-            chat.closing_for_project_delete = false;
-            chat.deleting = true; // Now exclude drafts from durable snapshots.
+            chat.chat_runtime.end_project_closing();
+            chat.chat_runtime.begin_deleting(); // Now exclude drafts from durable snapshots.
         }
         self.cache_drafts();
         let drafts = self.draft_bytes.clone();
@@ -288,10 +290,12 @@ impl RootView {
                 .iter_mut()
                 .filter(|chat| affects(project, owner, chat, keys))
             {
-                chat.closing_for_project_delete = false;
-                chat.deleting = false;
+                chat.chat_runtime.end_project_closing();
+                chat.chat_runtime.end_deleting();
                 if chat.history_key.is_some() {
-                    chat.connection_lost = true;
+                    // The idle writer was reaped for the failed attempt; the
+                    // saved chat stays in the IDE but requires recovery.
+                    chat.chat_runtime.mark_closed();
                     chat.delete_failed = true;
                     chat.session_notice = Some("An idle Pi writer was closed for the project deletion attempt. Retry deletion, or restart the IDE to reopen this saved session.".into());
                 }

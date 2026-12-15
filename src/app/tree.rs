@@ -39,7 +39,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
+        if chat.is_busy() || chat.session.is_none() || chat.chat_runtime.is_closed() {
             return;
         }
         let Some((token, mut session)) =
@@ -130,7 +130,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.connection_lost {
+        if chat.is_busy() || chat.chat_runtime.is_closed() {
             return;
         }
         let Some((token, mut session)) =

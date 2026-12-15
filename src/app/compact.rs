@@ -27,7 +27,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
+        if chat.is_busy() || chat.session.is_none() || chat.chat_runtime.is_closed() {
             return;
         }
         let input = cx
@@ -76,7 +76,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.connection_lost {
+        if chat.is_busy() || chat.chat_runtime.is_closed() {
             return;
         }
         let Some(Ok(context)) = &chat.working_context else {
@@ -131,7 +131,6 @@ impl RootView {
                         let notice = match failure {
                             CompactFailure::Rejected(notice) => notice,
                             CompactFailure::Unconfirmed(notice) => {
-                                chat.connection_lost = true;
                                 notice
                             }
                         };
