@@ -150,7 +150,14 @@ impl RootView {
                                 failures.push(format!("Chat {} ({})", id + 1, path.display()));
                                 continue;
                             };
-                            if chat.chat_runtime.activity().is_active() {
+                            // Two-tier quit check. Non-run exclusive activity
+                            // (preparation, session operation, deletion, project
+                            // cascade) is pending-only. Run activity must fall
+                            // through to the run-state checks below so a failed
+                            // stop is detected and the stop is re-sent.
+                            if chat.chat_runtime.activity().is_active()
+                                && !chat.chat_runtime.activity().is_run()
+                            {
                                 pending.push(label.clone());
                                 continue;
                             }

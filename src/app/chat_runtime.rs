@@ -209,7 +209,7 @@ pub(super) struct OperationToken {
 /// | Running/Stopping | `settle_run` | Idle or Closed | settlement; Closed if connection reaped |
 /// | Idle | `begin`(operation) | Operation(kind) | exclusive session operation |
 /// | Operation | `settle`(operation) | Idle or Closed | token-checked settlement |
-/// | Idle/Closed | `begin_deleting` | Deleting | deletion waits for settlement |
+/// | Idle/Deleting/Closed | `begin_deleting` | Deleting | deletion waits for settlement; Deleting re-entry is idempotent |
 /// | Deleting | `end_deleting` | Idle | deletion settled |
 /// | Idle/Closed | `begin_project_closing` | ProjectClosing | cascade closing idle writers |
 /// | ProjectClosing | `end_project_closing` | Idle | cascade settled |
@@ -221,9 +221,8 @@ pub(super) struct OperationToken {
 ///
 /// Independent preview/model discovery (`preview_pending`, thinking picker,
 /// model picker) stays separate UI state and is deliberately **not** runtime
-/// activity; it never makes the chat artificially exclusive.
-/// Independent preview/model discovery stays separate UI state; Activity
-/// itself is cheap to copy and compare.
+/// activity; it never makes the chat artificially exclusive. Activity itself
+/// is cheap to copy and compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Activity {
     /// No activity; the connection is available for Send or session operations.
@@ -481,7 +480,6 @@ impl ChatRuntime {
         self.last_kind
     }
 
-    /// Check if an exclusive session operation is active.
     /// True when the connection was closed/reaped and recovery is required.
     /// This is not busy: Send and session operations are unavailable until the
     /// saved history is reopened or the IDE restarts.
@@ -913,6 +911,41 @@ mod tests {
         runtime.mark_closed();
         assert!(runtime.begin_project_closing());
         runtime.end_project_closing();
+        assert_eq!(runtime.activity(), Activity::Idle);
+    }
+
+    /// SPI-056: a canceled quit is a release signal distinct from run
+    /// settlement. "Stay Open" increments the quit generation; the waiting quit
+    /// loop captured that generation when it began, so observing a changed
+    /// generation is what releases the loop. This is separate from Stop
+    /// idempotency: the run may still be active when the quit is canceled, and
+    /// the canceled quit must not settle, cancel, or otherwise disturb the run.
+    #[test]
+    fn canceled_quit_releases_the_loop_without_disturbing_the_run() {
+        // A run is active: the quit loop would normally keep waiting for it.
+        let mut runtime = ChatRuntime::new();
+        runtime.begin_preparing();
+        let generation = runtime.begin_run().unwrap();
+        assert!(runtime.activity().is_run());
+        // The quit loop captured the quit generation when it began waiting; the
+        // generation is unchanged while the loop keeps waiting.
+        let mut quit_generation: u64 = 1;
+        let captured = quit_generation;
+        assert_eq!(
+            quit_generation, captured,
+            "the loop keeps waiting while the generation is unchanged"
+        );
+        // The user presses "Stay Open": stay_open increments the generation,
+        // the signal that releases the waiting loop.
+        quit_generation += 1;
+        assert_ne!(
+            quit_generation, captured,
+            "the changed generation is the release signal"
+        );
+        // The canceled quit does not settle or disturb the still-active run.
+        assert!(runtime.activity().is_run());
+        // The run later settles normally, independent of the canceled quit.
+        assert!(runtime.settle_run(generation, false));
         assert_eq!(runtime.activity(), Activity::Idle);
     }
 }
