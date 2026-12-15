@@ -5,12 +5,15 @@
 //! `prompt` command); canceling never changes the history position. The IDE
 //! never edits session history files to emulate navigation, and any failure
 //! is reported honestly without touching the session.
+use super::chat_runtime::{OperationKind, OperationToken};
 use super::*;
 use crate::pi::{SessionTree, TreeFailure};
 
 pub(super) struct TreeDialog {
     project: PathBuf,
     id: u64,
+    // Only this operation generation may populate this dialog. Dismissal is UI-only.
+    token: OperationToken,
     // None: still loading. Some(Ok/Err): the validated tree or its honest
     // failure. A failed read never costs the idle conversation.
     tree: Option<Result<SessionTree, TreeFailure>>,
@@ -39,15 +42,19 @@ impl RootView {
         if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
             return;
         }
-        let Some(mut session) = chat.session.take() else {
+        let Some((token, mut session)) =
+            chat.chat_runtime
+                .begin(&mut chat.session, id, OperationKind::TreeListing)
+        else {
             return;
         };
         // The read-only RPC keeps its idle conversation exclusive until the
         // background answer returns it; sending stays unavailable meanwhile.
-        chat.tree_pending = true;
+        chat.session_operation = token.kind.label();
         self.tree_dialog = Some(TreeDialog {
             project: project.clone(),
             id,
+            token,
             tree: None,
             cursor: 0,
             navigating: false,
@@ -60,7 +67,7 @@ impl RootView {
             (Some(session), result)
         });
         cx.spawn(async move |this, cx| {
-            let (session, result) = fetch.await;
+            let (mut session, result) = fetch.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(chat) = this
                     .chats
@@ -69,16 +76,22 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.tree_pending = false;
-                chat.session = session;
+                if !chat
+                    .chat_runtime
+                    .settle(&mut chat.session, token, &mut session)
+                {
+                    return;
+                }
                 if let Some(dialog) = &mut this.tree_dialog
-                    && dialog.project == project
-                    && dialog.id == id
+                    && dialog.token == token
                 {
                     dialog.tree = Some(result);
                 }
                 cx.notify();
             });
+            cx.background_executor()
+                .spawn(async move { drop(session) })
+                .await;
         })
         .detach();
         cx.notify();
@@ -118,11 +131,18 @@ impl RootView {
         else {
             return;
         };
-        let Some(mut session) = chat.session.take() else {
+        if chat.is_busy() || chat.connection_lost {
+            return;
+        }
+        let Some((token, mut session)) =
+            chat.chat_runtime
+                .begin(&mut chat.session, id, OperationKind::TreeNavigation)
+        else {
             return;
         };
-        chat.tree_pending = true;
+        chat.session_operation = token.kind.label();
         if let Some(dialog) = &mut self.tree_dialog {
+            dialog.token = token;
             dialog.navigating = true;
             dialog.notice = None;
         }
@@ -133,7 +153,7 @@ impl RootView {
             (Some(session), result)
         });
         cx.spawn(async move |this, cx| {
-            let (session, result) = navigate.await;
+            let (mut session, result) = navigate.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(chat) = this
                     .chats
@@ -142,11 +162,11 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.tree_pending = false;
-                chat.session = session;
+                if !chat.chat_runtime.settle(&mut chat.session, token, &mut session) {
+                    return;
+                }
                 if let Some(dialog) = &mut this.tree_dialog
-                    && dialog.project == project
-                    && dialog.id == id
+                    && dialog.token == token
                 {
                     dialog.navigating = false;
                     match result {
@@ -175,6 +195,7 @@ impl RootView {
                 }
                 cx.notify();
             });
+            cx.background_executor().spawn(async move { drop(session) }).await;
         })
         .detach();
         cx.notify();

@@ -1,8 +1,8 @@
 //! SPI-053: Private chat-runtime module for per-chat operation ownership.
 //!
 //! This module introduces a compact state-machine seam that owns the Pi
-//! connection lifecycle for migrated operations (copy, statistics). The
-//! runtime ensures that connection acquisition and busy-marking are atomic,
+//! connection lifecycle for migrated operations (copy, statistics, rename and
+//! tree listing/navigation). Acquisition and busy-marking are atomic;
 //! completion tokens identify the owning chat and generation (not whichever
 //! chat is currently selected), and stale/duplicate tokens are rejected.
 //!
@@ -36,6 +36,9 @@ use crate::pi::PiSession;
 pub(super) enum OperationKind {
     Copy,
     Statistics,
+    Rename,
+    TreeListing,
+    TreeNavigation,
 }
 
 impl OperationKind {
@@ -44,6 +47,9 @@ impl OperationKind {
         match self {
             Self::Copy => "copy",
             Self::Statistics => "statistics",
+            Self::Rename => "rename",
+            Self::TreeListing => "tree listing",
+            Self::TreeNavigation => "tree navigation",
         }
     }
 }
@@ -160,6 +166,11 @@ impl ChatRuntime {
         self.current_token
     }
 
+    /// The active operation is the authoritative source for busy presentation.
+    pub(super) fn operation_kind(&self) -> Option<OperationKind> {
+        self.current_token.map(|token| token.kind)
+    }
+
     /// Check if the runtime is busy (an operation is active).
     pub(super) fn is_busy(&self) -> bool {
         self.state == RuntimeState::Busy
@@ -239,7 +250,13 @@ mod tests {
     fn no_connection_leaves_runtime_idle_and_generation_unchanged() {
         let mut runtime = ChatRuntime::new();
         let mut slot = None;
-        for kind in [OperationKind::Copy, OperationKind::Statistics] {
+        for kind in [
+            OperationKind::Copy,
+            OperationKind::Statistics,
+            OperationKind::Rename,
+            OperationKind::TreeListing,
+            OperationKind::TreeNavigation,
+        ] {
             assert!(runtime.begin(&mut slot, 1, kind).is_none());
             assert_eq!(runtime.state(), RuntimeState::Idle);
             assert_eq!(runtime.generation, 0);
@@ -285,9 +302,21 @@ mod tests {
         for (kind, label, other_kind) in [
             (OperationKind::Copy, "copy", OperationKind::Statistics),
             (OperationKind::Statistics, "statistics", OperationKind::Copy),
+            (OperationKind::Rename, "rename", OperationKind::Copy),
+            (
+                OperationKind::TreeListing,
+                "tree listing",
+                OperationKind::TreeNavigation,
+            ),
+            (
+                OperationKind::TreeNavigation,
+                "tree navigation",
+                OperationKind::TreeListing,
+            ),
         ] {
             let (token, session) = runtime.begin(&mut slot, 1, kind).unwrap();
             assert_eq!(token.kind, kind);
+            assert_eq!(runtime.operation_kind(), Some(kind));
             assert_eq!(token.kind.label(), label);
             let mut returned = Some(session);
             let wrong_kind = OperationToken {
