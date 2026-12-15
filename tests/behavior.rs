@@ -7282,7 +7282,12 @@ async fn spi033_rename_confirm_cancel_and_failure_retain_confirmed_name(cx: &mut
 async fn spi033_unconfirmed_or_changed_identity_requires_reopen_without_optimistic_title(
     cx: &mut TestAppContext,
 ) {
-    for failure in ["rename-disconnect", "rename-wrong-name", "resume-wrong-id"] {
+    for failure in [
+        "rename-disconnect",
+        "rename-wrong-name",
+        "resume-wrong-id",
+        "rename-malformed-state",
+    ] {
         let fixture = DisposableFixture::create();
         let history = install_spi031_history(&fixture);
         std::fs::write(
@@ -12851,4 +12856,402 @@ async fn sidebar_uses_section_plus_buttons_without_a_duplicate_new_chat_footer(
     assert_eq!(read_project_state(cx, &window).1, None);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
+}
+
+// SPI-054: keep the actual production UI/RPC lifecycle, substituting only Pi.
+// A socket barrier holds the external request until the test explicitly releases it.
+fn spi054_install_barrier(
+    fixture: &DisposableFixture,
+    script: &str,
+    kind: &str,
+) -> std::path::PathBuf {
+    let socket = fixture.root().join("rpc-barrier-port");
+    let script = script.replace(
+        "    kind = request['type']",
+        &format!(
+            r#"    kind = request['type']
+    if kind == {kind:?} and (root / 'hold-read').exists():
+        import socket
+        with socket.socket(socket.AF_INET) as barrier:
+            barrier.settimeout(10)
+            barrier.connect(('127.0.0.1', int((root / 'rpc-barrier-port').read_text())))
+            barrier.sendall(b'R')
+            assert barrier.recv(1) == b'G'
+        (root / 'hold-read').unlink()
+"#
+        ),
+    );
+    std::fs::write(fixture.root().join("bin/pi"), script).unwrap();
+    std::fs::write(fixture.root().join("hold-read"), "").unwrap();
+    socket
+}
+
+#[gpui::test]
+async fn spi054_pending_tree_dismissal_keeps_ownership_and_preserves_other_chat_draft(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let socket =
+        spi054_install_barrier(&fixture, include_str!("support/spi044_rpc.py"), "get_tree");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Loading the session tree from Pi"))
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    spi045_slash(cx, &mut vctx, "/tree");
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "History tree")
+    );
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("tree owner draft");
+    vctx.simulate_keystrokes("enter enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "tree owner draft", 16);
+    spi030_click(cx, &mut vctx, "delete-session");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Deletion blocked:"))
+    );
+    spi030_click(cx, &mut vctx, "close-delete");
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("other tree draft");
+    vctx.simulate_keystrokes("shift-left shift-left");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Still waiting for Pi to finish the tree listing"))
+    );
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    pending.release(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "History tree")
+    );
+    window
+        .update(cx, |root, w, cx| {
+            assert_eq!(
+                root.text_for_range(0..usize::MAX, &mut None, w, cx)
+                    .as_deref(),
+                Some("other tree draft")
+            );
+            assert_eq!(
+                root.selected_text_range(false, w, cx).unwrap().range,
+                14..16
+            );
+        })
+        .unwrap();
+    spi030_click(cx, &mut vctx, "unsent-chat-1");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "tree owner draft", 16);
+    spi045_slash(cx, &mut vctx, "/tree");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("branching history · 3 entries"))
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(
+        std::fs::read_to_string(fixture.root().join("tree-leaf"))
+            .unwrap()
+            .ends_with("0042")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi054_pending_navigation_is_exclusive_after_dismissal_and_quit_waits(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let socket = spi054_install_barrier(&fixture, include_str!("support/spi044_rpc.py"), "prompt");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi045_slash(cx, &mut vctx, "/tree");
+    vctx.simulate_keystrokes("down down");
+    settle_for_a11y(cx, &mut vctx);
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    vctx.simulate_keystrokes("enter enter escape");
+    settle_for_a11y(cx, &mut vctx);
+    spi045_slash(cx, &mut vctx, "/tree");
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "History tree")
+    );
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("navigation retained draft");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "delete-session");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Deletion blocked:"))
+    );
+    spi030_click(cx, &mut vctx, "close-delete");
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    spi053_click_quit(cx, &mut vctx, "Stop Runs and Quit");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Still waiting for Pi to finish the tree navigation"))
+    );
+    pending.release(cx, &mut vctx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Could not confirm"))
+    );
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "navigation retained draft", 25);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    assert!(
+        std::fs::read_to_string(fixture.root().join("tree-leaf"))
+            .unwrap()
+            .ends_with("0043")
+    );
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "History tree")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi054_pending_unconfirmed_rename_quit_retains_reopen_guidance(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let socket = spi054_install_barrier(
+        &fixture,
+        include_str!("support/spi033_rpc.py"),
+        "set_session_name",
+    );
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "rename-chat");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("SPI054 uncertain name");
+    settle_for_a11y(cx, &mut vctx);
+    std::fs::write(fixture.root().join("rename-disconnect"), "").unwrap();
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    vctx.simulate_keystrokes("enter escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Saving name…"))
+    );
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Pi is saving a session name"))
+    );
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    spi053_click_quit(cx, &mut vctx, "Stop Runs and Quit");
+    pending.release(cx, &mut vctx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    settle_for_a11y(cx, &mut vctx);
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Could not confirm the rename. Stay Open to see recovery details.")));
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Could not confirm the rename. The displayed name was not changed")));
+    spi030_click(cx, &mut vctx, "cancel-rename");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Resume fixture" || t == "Resume fixture in Disposable project")
+    );
+    assert!(!texts.iter().any(|t| t.contains("SPI054 uncertain name")));
+    assert!(
+        std::fs::read_to_string(&history)
+            .unwrap()
+            .contains("SPI054 uncertain name")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi054_tree_invalid_target_unsupported_and_failed_navigation_keep_history(
+    cx: &mut TestAppContext,
+) {
+    for mode in ["invalid-target", "unsupported", "unavailable"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let script = include_str!("support/spi044_rpc.py");
+        let script = match mode {
+            // Model a stale target: it was present in the listed tree but Pi
+            // no longer accepts it when the user confirms.
+            "invalid-target" => script.replace(
+                "if target in (ROOT_ID, ANSWER_ID, BRANCH_ID):",
+                "if target in (ROOT_ID, ANSWER_ID):",
+            ),
+            "unsupported" => script.replace("if extension_loaded:", "if False:"),
+            _ => script.to_owned(),
+        };
+        std::fs::write(fixture.root().join("bin/pi"), script).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        open_session_chooser(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        spi045_slash(cx, &mut vctx, "/tree");
+        vctx.simulate_keystrokes("down down");
+        settle_for_a11y(cx, &mut vctx);
+        if mode == "unavailable" {
+            std::fs::write(fixture.root().join("tree-fail"), "").unwrap();
+        }
+        vctx.simulate_keystrokes("enter");
+        settle_for_a11y(cx, &mut vctx);
+        let expected = match mode {
+            "invalid-target" => "Pi did not move the current position to the selected entry.",
+            "unsupported" => "Tree navigation is unavailable:",
+            _ => "Pi could not answer the read-only session-tree request.",
+        };
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|t| t.starts_with(expected)),
+            "{mode}: {texts:?}"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        if mode != "unavailable" {
+            assert!(
+                std::fs::read_to_string(fixture.root().join("tree-leaf"))
+                    .unwrap()
+                    .ends_with("0042")
+            );
+        }
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        if mode == "unavailable" {
+            std::fs::remove_file(fixture.root().join("tree-fail")).unwrap();
+        }
+        // Every existing tree failure mode returns the connection for retry.
+        spi045_slash(cx, &mut vctx, "/tree");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.contains("branching history · 3 entries"))
+        );
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    }
+}
+
+#[gpui::test]
+async fn spi054_late_tree_listing_does_not_replace_another_chats_dialog(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    // Only the first session waits, and its result is visibly distinguishable.
+    let script = include_str!("support/spi044_rpc.py").replace(
+        "    kind = request['type']",
+        "    kind = request['type']\n    if header['id'].endswith('0032'):\n        TREE['tree'][0]['entry']['message']['content'] = 'SPI054 second dialog question'",
+    );
+    let socket = spi054_install_barrier(&fixture, &script, "get_tree");
+    let script = std::fs::read_to_string(fixture.root().join("bin/pi")).unwrap().replace(
+        "if kind == \"get_tree\" and (root / 'hold-read').exists():",
+        "if kind == \"get_tree\" and header['id'].endswith('0031') and (root / 'hold-read').exists():",
+    );
+    std::fs::write(fixture.root().join("bin/pi"), script).unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    // Add a second saved session only after opening the first. The fixture SDK
+    // gives both the same modification time, so ID ordering lists this one second.
+    let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    entries[0]["id"] = serde_json::json!("00000000-0000-4000-8000-000000000032");
+    entries[0]["name"] = serde_json::json!("SPI054 second session");
+    let second = history.with_file_name("00000000-0000-4000-8000-000000000032.jsonl");
+    std::fs::write(
+        &second,
+        entries
+            .iter()
+            .map(|entry| format!("{entry}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/tree");
+    settle_for_a11y(cx, &mut vctx);
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    open_session_chooser(cx, &mut vctx);
+    vctx.simulate_keystrokes("tab end enter");
+    settle_for_a11y(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi045_slash(cx, &mut vctx, "/tree");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("SPI054 second dialog question")),
+        "{texts:?}"
+    );
+    pending.release(cx, &mut vctx);
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.contains("SPI054 second dialog question")),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|t| t.contains("SPI044 first question")),
+        "{texts:?}"
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }

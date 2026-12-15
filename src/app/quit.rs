@@ -1,5 +1,6 @@
 //! SPI-025: one quit guard for menu/keyboard, native termination and close.
 //! This runs before App::quit: GPUI's on_app_quit is cleanup, not a veto hook.
+use super::chat_runtime::OperationKind;
 use super::*;
 use std::time::Duration;
 
@@ -107,7 +108,7 @@ impl RootView {
                 self.chats
                     .get(path)
                     .and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    .is_some_and(|chat| chat.renaming || chat.deleting)
+                    .is_some_and(|chat| chat.deleting)
             })
             .cloned()
             .collect();
@@ -145,7 +146,6 @@ impl RootView {
                                 continue;
                             };
                             if chat.checking_pi
-                                || chat.renaming
                                 || chat.deleting
                                 || chat.session_operation_pending
                                 || chat.chat_runtime.is_busy()
@@ -228,7 +228,11 @@ impl RootView {
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let dialog = self.quit_dialog.as_ref().unwrap();
         let can_retry = !dialog.stopping || !dialog.failures.is_empty();
-        let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
+        let renaming = self
+            .chats
+            .values()
+            .flatten()
+            .any(|chat| chat.chat_runtime.operation_kind() == Some(OperationKind::Rename));
         let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
         let forking = self
             .chats
