@@ -1,8 +1,8 @@
 //! SPI-053: Private chat-runtime module for per-chat operation ownership.
 //!
 //! This module introduces a compact state-machine seam that owns the Pi
-//! connection lifecycle for migrated operations (copy, statistics, rename and
-//! tree listing/navigation). Acquisition and busy-marking are atomic;
+//! connection lifecycle for migrated operations (copy, statistics, rename,
+//! tree listing/navigation, fork/clone and compact). Acquisition and busy-marking are atomic;
 //! completion tokens identify the owning chat and generation (not whichever
 //! chat is currently selected), and stale/duplicate tokens are rejected.
 //!
@@ -20,7 +20,7 @@
 //! The minimal state-machine module is sufficient here because:
 //! 1. Operations are mutually exclusive per chat (no parallel operations needed)
 //! 2. The UI thread already coordinates all state transitions
-//! 3. Background work is bounded and predictable (copy/statistics RPCs)
+//! 3. Background work has operation-specific deadlines and cleanup contracts
 //! 4. The existing GPUI spawn/update pattern provides clean settlement callbacks
 //! 5. No message ordering or distributed state concerns exist
 //!
@@ -29,7 +29,119 @@
 //! It avoids speculative trait hierarchies and keeps the runtime private to
 //! the app module.
 
-use crate::pi::PiSession;
+use crate::pi::{ForkFailure, PiChecks, PiSession, Readiness, TranscriptEntry};
+use std::path::{Path, PathBuf};
+
+/// Mutation results are not generic success flags: approval and Pi veto are
+/// non-mutating outcomes; an unconfirmed external effect requires cleanup.
+pub(super) enum ForkOutcome {
+    NeedsApproval(PathBuf),
+    GuardFailed(Readiness),
+    Cancelled,
+    Forked(Vec<(String, TranscriptEntry)>),
+    Failed(ForkFailure),
+}
+
+pub(super) enum ForkRequest {
+    Fork(String),
+    Clone,
+}
+
+pub(super) enum CompactFailure {
+    Rejected(&'static str),
+    Unconfirmed(&'static str),
+}
+
+pub(super) enum CompactOutcome {
+    NeedsApproval,
+    Completed { summary: String, tokens_before: u64 },
+    Failed(CompactFailure),
+}
+
+/// Execute the exclusively leased connection off the UI thread. In particular,
+/// a deadline is not rollback: reap an uncertain writer before releasing cwd.
+pub(super) fn fork_session(
+    mut session: PiSession,
+    request: ForkRequest,
+    checks: PiChecks,
+    approved: bool,
+    cwd: &Path,
+    state: &Path,
+    owner: &Path,
+) -> (Option<PiSession>, ForkOutcome) {
+    let run = match checks.claim_run(cwd, approved) {
+        Ok(None) => return (Some(session), ForkOutcome::NeedsApproval(cwd.to_owned())),
+        Ok(Some(run)) => run,
+        Err(error) => return (Some(session), ForkOutcome::GuardFailed(error)),
+    };
+    let result = match request {
+        ForkRequest::Fork(entry) => session.fork(&entry),
+        ForkRequest::Clone => session.clone_session(),
+    };
+    let outcome = match result {
+        Ok(result) if result.cancelled => ForkOutcome::Cancelled,
+        Ok(_) => match session.refresh_forked_identity().and_then(|history| {
+            session
+                .bind(state, owner)
+                .map_err(|_| ForkFailure::Unconfirmed)?;
+            Ok(history)
+        }) {
+            Ok(history) => ForkOutcome::Forked(history),
+            Err(error) => ForkOutcome::Failed(error),
+        },
+        Err(error) => ForkOutcome::Failed(error),
+    };
+    let session = if matches!(outcome, ForkOutcome::Failed(ForkFailure::Unconfirmed)) {
+        drop(session);
+        None
+    } else {
+        Some(session)
+    };
+    drop(run);
+    (session, outcome)
+}
+
+pub(super) fn compact_session(
+    mut session: PiSession,
+    instructions: &str,
+    checks: PiChecks,
+    approved: bool,
+    cwd: &Path,
+) -> (Option<PiSession>, CompactOutcome) {
+    let run = match checks.claim_run(cwd, approved) {
+        Ok(None) => return (Some(session), CompactOutcome::NeedsApproval),
+        Ok(Some(run)) => run,
+        Err(_) => {
+            return (
+                Some(session),
+                CompactOutcome::Failed(CompactFailure::Rejected(
+                    "Pi could not compact: the working-folder run guard is unavailable.",
+                )),
+            );
+        }
+    };
+    // Keep the existing transport API at this boundary, not boolean uncertainty
+    // throughout the runtime or feature UI.
+    let outcome = match session.compact(instructions) {
+        Ok((summary, tokens_before)) => CompactOutcome::Completed {
+            summary,
+            tokens_before,
+        },
+        Err((false, notice)) => CompactOutcome::Failed(CompactFailure::Rejected(notice)),
+        Err((true, notice)) => CompactOutcome::Failed(CompactFailure::Unconfirmed(notice)),
+    };
+    let session = if matches!(
+        outcome,
+        CompactOutcome::Failed(CompactFailure::Unconfirmed(_))
+    ) {
+        drop(session);
+        None
+    } else {
+        Some(session)
+    };
+    drop(run);
+    (session, outcome)
+}
 
 /// The kind of operation that owns the chat runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +151,10 @@ pub(super) enum OperationKind {
     Rename,
     TreeListing,
     TreeNavigation,
+    ForkListing,
+    Fork,
+    Clone,
+    Compact,
 }
 
 impl OperationKind {
@@ -50,6 +166,10 @@ impl OperationKind {
             Self::Rename => "rename",
             Self::TreeListing => "tree listing",
             Self::TreeNavigation => "tree navigation",
+            Self::ForkListing => "fork-point listing",
+            Self::Fork => "fork",
+            Self::Clone => "clone",
+            Self::Compact => "compact",
         }
     }
 }
@@ -95,6 +215,7 @@ pub(super) struct ChatRuntime {
     current_token: Option<OperationToken>,
     /// Monotonically increasing generation counter.
     generation: u64,
+    last_kind: Option<OperationKind>,
 }
 
 impl ChatRuntime {
@@ -104,6 +225,7 @@ impl ChatRuntime {
             state: RuntimeState::Idle,
             current_token: None,
             generation: 0,
+            last_kind: None,
         }
     }
 
@@ -128,6 +250,7 @@ impl ChatRuntime {
         };
         self.state = RuntimeState::Busy;
         self.current_token = Some(token);
+        self.last_kind = Some(kind);
         Some((token, session))
     }
 
@@ -169,6 +292,11 @@ impl ChatRuntime {
     /// The active operation is the authoritative source for busy presentation.
     pub(super) fn operation_kind(&self) -> Option<OperationKind> {
         self.current_token.map(|token| token.kind)
+    }
+
+    /// Retain the typed identity after settlement for Quit/recovery notices.
+    pub(super) fn last_operation_kind(&self) -> Option<OperationKind> {
+        self.last_kind
     }
 
     /// Check if the runtime is busy (an operation is active).
@@ -256,6 +384,10 @@ mod tests {
             OperationKind::Rename,
             OperationKind::TreeListing,
             OperationKind::TreeNavigation,
+            OperationKind::ForkListing,
+            OperationKind::Fork,
+            OperationKind::Clone,
+            OperationKind::Compact,
         ] {
             assert!(runtime.begin(&mut slot, 1, kind).is_none());
             assert_eq!(runtime.state(), RuntimeState::Idle);
@@ -304,6 +436,14 @@ mod tests {
             (OperationKind::Statistics, "statistics", OperationKind::Copy),
             (OperationKind::Rename, "rename", OperationKind::Copy),
             (
+                OperationKind::ForkListing,
+                "fork-point listing",
+                OperationKind::Fork,
+            ),
+            (OperationKind::Fork, "fork", OperationKind::Clone),
+            (OperationKind::Clone, "clone", OperationKind::Fork),
+            (OperationKind::Compact, "compact", OperationKind::Fork),
+            (
                 OperationKind::TreeListing,
                 "tree listing",
                 OperationKind::TreeNavigation,
@@ -328,6 +468,7 @@ mod tests {
             assert!(slot.is_none());
             assert!(runtime.is_busy());
             assert!(runtime.settle(&mut slot, token, &mut returned));
+            assert_eq!(runtime.last_operation_kind(), Some(kind));
             assert!(slot.as_mut().unwrap().session_info().is_ok());
         }
     }

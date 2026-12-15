@@ -7,6 +7,9 @@
 //! guard reserves the working folder, so an active run in the same folder
 //! surfaces the existing concurrency warning instead of racing it. Canceling
 //! never creates a session and never changes the source.
+use super::chat_runtime::{
+    self, ForkOutcome as ForkGuard, ForkRequest, OperationKind, OperationToken,
+};
 use super::*;
 use crate::pi::{ForkFailure, ForkMessage};
 
@@ -19,6 +22,7 @@ pub(super) struct ForkDialog {
     id: u64,
     // Clone uses the same guarded identity transition, without fork points.
     clone: bool,
+    token: Option<OperationToken>,
     // None: still loading. Some(Ok/Err): the fork points or their honest
     // failure. A failed read never costs the idle conversation.
     messages: Option<Result<Vec<ForkMessage>, ForkFailure>>,
@@ -36,17 +40,6 @@ pub(super) struct ForkDialog {
     focus: FocusHandle,
 }
 
-/// The background outcome of a confirmed fork: either the folder reservation
-/// needs approval (a concurrent run is active), the reservation failed before
-/// any fork attempt, or the fork RPC itself answered.
-enum ForkGuard {
-    NeedsApproval(PathBuf),
-    GuardFailed(Readiness),
-    Cancelled,
-    Forked(Vec<(String, TranscriptEntry)>),
-    Failed(ForkFailure),
-}
-
 impl RootView {
     pub(super) fn show_fork(&mut self, cx: &mut Context<Self>) {
         let Some((project, id)) = self.selected_chat.clone() else {
@@ -62,17 +55,20 @@ impl RootView {
         if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
             return;
         }
-        let Some(mut session) = chat.session.take() else {
+        let Some((token, mut session)) =
+            chat.chat_runtime
+                .begin(&mut chat.session, id, OperationKind::ForkListing)
+        else {
             return;
         };
         // The read-only RPC keeps its idle conversation exclusive until the
         // background answer returns it; sending stays unavailable meanwhile.
-        chat.session_operation_pending = true;
-        chat.session_operation = "fork";
+        chat.session_notice = None;
         self.fork_dialog = Some(ForkDialog {
             project: project.clone(),
             id,
             clone: false,
+            token: Some(token),
             messages: None,
             cursor: 0,
             scroll: gpui::ScrollHandle::new(),
@@ -87,7 +83,7 @@ impl RootView {
             (Some(session), result)
         });
         cx.spawn(async move |this, cx| {
-            let (session, result) = fetch.await;
+            let (mut session, result) = fetch.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(chat) = this
                     .chats
@@ -96,16 +92,26 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.session_operation_pending = false;
-                chat.session = session;
+                if !chat
+                    .chat_runtime
+                    .settle(&mut chat.session, token, &mut session)
+                {
+                    return;
+                }
+                chat.session_notice = result
+                    .as_ref()
+                    .err()
+                    .map(|failure| failure.message().to_owned());
                 if let Some(dialog) = &mut this.fork_dialog
-                    && dialog.project == project
-                    && dialog.id == id
+                    && dialog.token == Some(token)
                 {
                     dialog.messages = Some(result);
                 }
                 cx.notify();
             });
+            cx.background_executor()
+                .spawn(async move { drop(session) })
+                .await;
         })
         .detach();
         cx.notify();
@@ -130,6 +136,7 @@ impl RootView {
             project,
             id,
             clone: true,
+            token: None,
             messages: Some(Ok(Vec::new())),
             cursor: 0,
             scroll: gpui::ScrollHandle::new(),
@@ -195,18 +202,25 @@ impl RootView {
         else {
             return;
         };
+        if chat.is_busy() || chat.connection_lost {
+            return;
+        }
         // The effective cwd for the shared-folder guard, same source as Send.
         let Some(Ok(context)) = &chat.working_context else {
             return;
         };
         let cwd = context.path.clone();
-        let Some(mut session) = chat.session.take() else {
+        let kind = if cloning {
+            OperationKind::Clone
+        } else {
+            OperationKind::Fork
+        };
+        let Some((token, session)) = chat.chat_runtime.begin(&mut chat.session, id, kind) else {
             return;
         };
-        chat.session_operation_pending = true;
-        chat.session_operation = if cloning { "clone" } else { "fork" };
         chat.session_notice = None;
         if let Some(dialog) = &mut self.fork_dialog {
+            dialog.token = Some(token);
             dialog.confirming = true;
             dialog.warning = None;
             dialog.notice = None;
@@ -215,40 +229,15 @@ impl RootView {
         let state = self.state_dir.clone();
         let owner = project.clone();
         let fork = cx.background_spawn(async move {
-            // Reserve the folder before the fork; a concurrent run needs the
-            // user's explicit approval, which Continue supplies.
-            match checks.claim_run(&cwd, approved) {
-                Ok(None) => (Some(session), ForkGuard::NeedsApproval(cwd)),
-                Ok(Some(run)) => {
-                    let result = if cloning {
-                        session.clone_session()
-                    } else {
-                        session.fork(&entry_id)
-                    };
-                    let outcome = match result {
-                        Ok(result) if result.cancelled => ForkGuard::Cancelled,
-                        Ok(_) => match session.refresh_forked_identity().and_then(|history| {
-                            session
-                                .bind(&state, &owner)
-                                .map_err(|_| ForkFailure::Unconfirmed)?;
-                            Ok(history)
-                        }) {
-                            Ok(history) => ForkGuard::Forked(history),
-                            Err(error) => ForkGuard::Failed(error),
-                        },
-                        Err(error) => ForkGuard::Failed(error),
-                    };
-                    drop(run);
-                    // A partially completed fork must not leave a writable
-                    // connection mislabeled as the old source session.
-                    let usable = !matches!(outcome, ForkGuard::Failed(ForkFailure::Unconfirmed));
-                    (usable.then_some(session), outcome)
-                }
-                Err(error) => (Some(session), ForkGuard::GuardFailed(error)),
-            }
+            let request = if cloning {
+                ForkRequest::Clone
+            } else {
+                ForkRequest::Fork(entry_id)
+            };
+            chat_runtime::fork_session(session, request, checks, approved, &cwd, &state, &owner)
         });
         cx.spawn(async move |this, cx| {
-            let (session, guard) = fork.await;
+            let (mut session, guard) = fork.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(chat) = this
                     .chats
@@ -257,8 +246,7 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.session_operation_pending = false;
-                chat.session = session;
+                if !chat.chat_runtime.settle(&mut chat.session, token, &mut session) { return; }
                 // The chat owns the outcome even if Escape removed its selector
                 // or Quit/Stay Open changes which modal is visible.
                 chat.session_notice = match &guard {
@@ -299,8 +287,7 @@ impl RootView {
                     chat.run_stopped = false;
                 }
                 if let Some(dialog) = &mut this.fork_dialog
-                    && dialog.project == project
-                    && dialog.id == id
+                    && dialog.token == Some(token)
                 {
                     dialog.confirming = false;
                     dialog.notice = chat.session_notice.clone();
@@ -308,11 +295,12 @@ impl RootView {
                         dialog.warning = Some(cwd);
                     }
                 }
-                if close {
+                if close && this.fork_dialog.as_ref().is_some_and(|d| d.token == Some(token)) {
                     this.fork_dialog = None;
                 }
                 cx.notify();
             });
+            cx.background_executor().spawn(async move { drop(session) }).await;
         })
         .detach();
         cx.notify();

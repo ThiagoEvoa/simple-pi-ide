@@ -34,7 +34,7 @@ impl RootView {
                     chats
                         .iter()
                         .filter(|chat| {
-                            chat.session_operation_pending || chat.chat_runtime.is_busy()
+                            chat.closing_for_project_delete || chat.chat_runtime.is_busy()
                         })
                         .map(|chat| (path.clone(), chat.id))
                 })
@@ -147,7 +147,7 @@ impl RootView {
                             };
                             if chat.checking_pi
                                 || chat.deleting
-                                || chat.session_operation_pending
+                                || chat.closing_for_project_delete
                                 || chat.chat_runtime.is_busy()
                             {
                                 pending.push(label.clone());
@@ -161,7 +161,7 @@ impl RootView {
                                 // connection; keep the recovery notice reachable.
                                 if chat.connection_lost {
                                     failures.push(format!(
-                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.session_operation
+                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.chat_runtime.last_operation_kind().map_or("session operation", OperationKind::label)
                                     ));
                                 }
                                 continue;
@@ -238,17 +238,21 @@ impl RootView {
             .chats
             .values()
             .flatten()
-            .any(|chat| chat.session_operation_pending || chat.chat_runtime.is_busy());
+            .any(|chat| chat.closing_for_project_delete || chat.chat_runtime.is_busy());
         let operation = self
             .chats
             .values()
             .flatten()
             .find(|chat| {
-                chat.session_operation_pending
+                chat.closing_for_project_delete
                     || chat.chat_runtime.is_busy()
                     || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
             })
-            .map_or("session operation", |chat| chat.session_operation);
+            .map_or("session operation", |chat| {
+                chat.chat_runtime
+                    .last_operation_kind()
+                    .map_or("session operation", OperationKind::label)
+            });
         let status = if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {

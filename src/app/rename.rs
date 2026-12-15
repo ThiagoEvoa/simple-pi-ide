@@ -127,7 +127,6 @@ impl RootView {
         else {
             return;
         };
-        chat.session_operation = token.kind.label();
         dialog.token = Some(token);
         dialog.pending = true;
         dialog.error = None;

@@ -783,6 +783,11 @@ impl PiSession {
         let history = self
             .resume_messages(deadline)
             .map_err(|_| ForkFailure::Unconfirmed)?;
+        // Identity/history validation can outlive a folder move. Never bind a
+        // newly forked runtime to a replacement at the advertised effective cwd.
+        if !self.working_folder_is_current() {
+            return Err(ForkFailure::Unconfirmed);
+        }
         self.selections = Some(selections);
         self.session_name = state
             .get("sessionName")
