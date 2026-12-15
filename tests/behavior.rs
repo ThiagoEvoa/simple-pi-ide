@@ -11174,6 +11174,292 @@ async fn spi048_copy_click_writes_response_without_sending_or_changing_history(
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
+// SPI-053: the test scheduler normally executes blocking RPC reads inline.
+// Move only the queued background read onto a real thread; the production
+// foreground callback and every UI action still run in TestAppContext. A loopback TCP
+// socket handshake proves Pi reached the request and cannot answer until release.
+struct Spi053PendingRead {
+    stream: std::net::TcpStream,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+fn spi053_click_quit(cx: &mut TestAppContext, vctx: &mut VisualTestContext, label: &str) {
+    vctx.simulate_keystrokes(if label == "Stay Open" {
+        "tab enter"
+    } else {
+        "tab tab enter"
+    });
+    settle_for_a11y(cx, vctx);
+}
+
+impl Spi053PendingRead {
+    fn start(
+        cx: &mut TestAppContext,
+        vctx: &mut VisualTestContext,
+        socket: &std::path::Path,
+    ) -> Self {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        std::fs::write(socket, listener.local_addr().unwrap().port().to_string()).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        // Prepare the command before spawning, so the only queued background
+        // work is its RPC read (not layout, readiness, or draft persistence).
+        vctx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx)
+        });
+        // This barrier deliberately mixes external I/O with the deterministic
+        // scheduler. GPUI requires opting in before the worker wakes a local task.
+        cx.dispatcher.allow_parking();
+        let dispatcher = cx.dispatcher.clone();
+        let worker = std::thread::spawn(move || {
+            assert!(dispatcher.tick(true), "the migrated RPC must be queued");
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "Pi never reached the barrier"
+                    );
+                    std::thread::yield_now();
+                }
+                Err(error) => panic!("barrier accept: {error}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut ready = [0];
+        stream.read_exact(&mut ready).unwrap();
+        assert_eq!(ready, [b'R']);
+        assert!(!worker.is_finished(), "the read must still be held");
+        settle_for_a11y(cx, vctx);
+        Self {
+            stream,
+            worker: Some(worker),
+        }
+    }
+
+    fn release(&mut self, cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+        use std::io::Write;
+        self.stream.write_all(b"G").unwrap();
+        self.worker.take().unwrap().join().unwrap();
+        settle_for_a11y(cx, vctx);
+    }
+}
+
+impl Drop for Spi053PendingRead {
+    fn drop(&mut self) {
+        // Release on assertion failure too: never strand a child or test thread.
+        use std::io::Write;
+        if let Some(worker) = self.worker.take() {
+            let _ = self.stream.write_all(b"G");
+            let _ = worker.join();
+        }
+    }
+}
+
+fn spi053_install_barrier(fixture: &DisposableFixture, kind: &str) -> std::path::PathBuf {
+    let socket = fixture.root().join("rpc-barrier-port");
+    let script = include_str!("support/spi045_rpc.py").replace(
+        "    kind = request['type']",
+        &format!(
+            r#"    kind = request['type']
+    if kind == {kind:?} and (root / 'hold-read').exists():
+        import socket
+        with socket.socket(socket.AF_INET) as barrier:
+            barrier.settimeout(10)
+            barrier.connect(('127.0.0.1', int((root / 'rpc-barrier-port').read_text())))
+            barrier.sendall(b'R')
+            assert barrier.recv(1) == b'G'
+        (root / 'hold-read').unlink()
+"#
+        ),
+    );
+    std::fs::write(fixture.root().join("bin/pi"), script).unwrap();
+    std::fs::write(fixture.root().join("hold-read"), "").unwrap();
+    socket
+}
+
+#[gpui::test]
+async fn spi053_pending_statistics_dismiss_navigation_edit_rejections_and_quit_wait(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let socket = spi053_install_barrier(&fixture, "get_session_stats");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/session");
+    settle_for_a11y(cx, &mut vctx);
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Loading session statistics"))
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Session information")
+    );
+    // Repeat the migrated action while its first result is still outstanding.
+    spi045_slash(cx, &mut vctx, "/session");
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Session information")
+    );
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("original pending draft");
+    vctx.simulate_keystrokes("enter enter");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "original pending draft", 22);
+    for _ in 0..2 {
+        spi030_click(cx, &mut vctx, "delete-session");
+        spi030_click(cx, &mut vctx, "confirm-delete");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.contains("Deletion blocked:"))
+        );
+        spi030_click(cx, &mut vctx, "close-delete");
+    }
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    // Actual sidebar navigation to another chat, which remains editable/usable.
+    spi030_click(cx, &mut vctx, "new-chat-project-0");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("new chat retained draft");
+    vctx.simulate_keystrokes("shift-left shift-left");
+    settle_for_a11y(cx, &mut vctx);
+    // Menu/keyboard quit remains available even when the owner is not selected.
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Still waiting for Pi to finish the statistics"))
+    );
+    // Stay Open allows us to inspect the retained selection after settlement.
+    // The second test below exercises Stop Runs and Quit through completion.
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    pending.release(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Session information")
+    );
+    window
+        .update(cx, |root, w, cx| {
+            assert_eq!(
+                root.text_for_range(0..usize::MAX, &mut None, w, cx)
+                    .as_deref(),
+                Some("new chat retained draft")
+            );
+            assert_eq!(
+                root.selected_text_range(false, w, cx).unwrap().range,
+                21..23
+            );
+        })
+        .unwrap();
+    // A resumed session is now an open chat row, not a saved-only session row.
+    spi030_click(cx, &mut vctx, "unsent-chat-1");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "original pending draft", 22);
+    spi045_slash(cx, &mut vctx, "/session");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Messages — Total: 4 · User: 2 · Assistant: 1")
+    );
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi053_pending_copy_failure_preserves_draft_selection_clipboard_and_quit_recovery(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let socket = spi053_install_barrier(&fixture, "get_last_assistant_text");
+    std::fs::write(fixture.root().join("copy-fail"), "").unwrap();
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("SPI053 sentinel".into()))
+    });
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/copy");
+    settle_for_a11y(cx, &mut vctx);
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    spi045_slash(cx, &mut vctx, "/copy");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("copy retained draft");
+    vctx.simulate_keystrokes("enter shift-left shift-left");
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    spi053_click_quit(cx, &mut vctx, "Stop Runs and Quit");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Still waiting for Pi to finish the copy"))
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    pending.release(cx, &mut vctx);
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(100));
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Could not confirm the copy. Stay Open to see recovery details."))
+    );
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+        "SPI053 sentinel"
+    );
+    window
+        .update(cx, |root, w, cx| {
+            assert_eq!(
+                root.text_for_range(0..usize::MAX, &mut None, w, cx)
+                    .as_deref(),
+                Some("copy retained draft")
+            );
+            assert_eq!(
+                root.selected_text_range(false, w, cx).unwrap().range,
+                17..19
+            );
+        })
+        .unwrap();
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("connection was closed"))
+    );
+    assert_eq!(std::fs::read(&history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
 // SPI-049: /quit is a built-in command that routes through the same
 // application quit action as the menu. From an idle chat the guard settles
 // immediately, the command draft is consumed, the chooser resets, and nothing
