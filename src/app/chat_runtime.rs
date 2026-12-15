@@ -38,6 +38,16 @@ pub(super) enum OperationKind {
     Statistics,
 }
 
+impl OperationKind {
+    /// Compatibility label retained by the UI for quit/recovery notices.
+    pub(super) fn label(self) -> &'static str {
+        match self {
+            Self::Copy => "copy",
+            Self::Statistics => "statistics",
+        }
+    }
+}
+
 /// Stable token identifying a specific operation instance.
 ///
 /// The token identifies the owning chat and generation, not whichever chat
@@ -49,6 +59,8 @@ pub(super) struct OperationToken {
     pub(super) chat_id: u64,
     /// Monotonically increasing generation counter.
     pub(super) generation: u64,
+    /// Typed operation identity, retained and checked by the runtime.
+    pub(super) kind: OperationKind,
 }
 
 /// The state of the chat runtime.
@@ -106,6 +118,7 @@ impl ChatRuntime {
         let token = OperationToken {
             chat_id,
             generation: self.generation,
+            kind,
         };
         self.state = RuntimeState::Busy;
         self.current_token = Some(token);
@@ -136,11 +149,13 @@ impl ChatRuntime {
     }
 
     /// Get the current state of the runtime.
+    #[cfg(test)]
     pub(super) fn state(&self) -> RuntimeState {
         self.state
     }
 
     /// Get the current operation token, if any.
+    #[cfg(test)]
     pub(super) fn current_token(&self) -> Option<OperationToken> {
         self.current_token
     }
@@ -151,6 +166,7 @@ impl ChatRuntime {
     }
 
     /// Check if the runtime is closed (connection must be reaped).
+    #[cfg(test)]
     pub(super) fn is_closed(&self) -> bool {
         self.state == RuntimeState::Closed
     }
@@ -259,6 +275,32 @@ mod tests {
         );
         assert!(slot.is_some());
         assert_eq!(runtime.current_token(), Some(token));
+    }
+
+    #[test]
+    fn operation_kind_is_retained_and_checked_during_settlement() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
+        let mut runtime = ChatRuntime::new();
+        for (kind, label, other_kind) in [
+            (OperationKind::Copy, "copy", OperationKind::Statistics),
+            (OperationKind::Statistics, "statistics", OperationKind::Copy),
+        ] {
+            let (token, session) = runtime.begin(&mut slot, 1, kind).unwrap();
+            assert_eq!(token.kind, kind);
+            assert_eq!(token.kind.label(), label);
+            let mut returned = Some(session);
+            let wrong_kind = OperationToken {
+                kind: other_kind,
+                ..token
+            };
+            assert!(!runtime.settle(&mut slot, wrong_kind, &mut returned));
+            assert!(returned.is_some());
+            assert!(slot.is_none());
+            assert!(runtime.is_busy());
+            assert!(runtime.settle(&mut slot, token, &mut returned));
+            assert!(slot.as_mut().unwrap().session_info().is_ok());
+        }
     }
 
     #[test]

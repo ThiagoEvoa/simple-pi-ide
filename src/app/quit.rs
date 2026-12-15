@@ -32,7 +32,9 @@ impl RootView {
                 .flat_map(|(path, chats)| {
                     chats
                         .iter()
-                        .filter(|chat| chat.session_operation_pending || chat.chat_runtime.is_busy())
+                        .filter(|chat| {
+                            chat.session_operation_pending || chat.chat_runtime.is_busy()
+                        })
                         .map(|chat| (path.clone(), chat.id))
                 })
                 .collect();

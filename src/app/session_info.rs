@@ -48,7 +48,8 @@ impl RootView {
         // The read-only RPC keeps its idle conversation exclusive until the
         // background answer returns it; sending stays unavailable meanwhile.
         // The runtime owns the connection lifecycle until settlement.
-        chat.session_operation = "statistics";
+        // Retain the runtime's typed identity for quit notices after settlement.
+        chat.session_operation = token.kind.label();
         self.session_info_dialog = Some(SessionInfoDialog {
             project: project.clone(),
             id,
