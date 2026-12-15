@@ -50,7 +50,6 @@ impl RootView {
         };
         // The read-only RPC keeps its idle conversation exclusive until the
         // background answer returns it; sending stays unavailable meanwhile.
-        chat.session_operation = token.kind.label();
         self.tree_dialog = Some(TreeDialog {
             project: project.clone(),
             id,
@@ -140,7 +139,6 @@ impl RootView {
         else {
             return;
         };
-        chat.session_operation = token.kind.label();
         if let Some(dialog) = &mut self.tree_dialog {
             dialog.token = token;
             dialog.navigating = true;

@@ -1,4 +1,5 @@
 //! SPI-047: graphical optional instructions and an exclusive, guarded Pi RPC.
+use super::chat_runtime::{self, CompactFailure, CompactOutcome, OperationKind, OperationToken};
 use super::rename::NameInput;
 use super::*;
 
@@ -7,15 +8,11 @@ pub(super) struct CompactDialog {
     id: u64,
     input: gpui::Entity<NameInput>,
     pending: bool,
+    token: Option<OperationToken>,
     finished: bool,
     warning: bool,
     notice: Option<String>,
     focus: FocusHandle,
-}
-
-enum Outcome {
-    Approval,
-    Finished(Result<(String, u64), (bool, &'static str)>),
 }
 
 impl RootView {
@@ -41,6 +38,7 @@ impl RootView {
             id,
             input,
             pending: false,
+            token: None,
             finished: false,
             warning: false,
             notice: None,
@@ -85,12 +83,14 @@ impl RootView {
             return;
         };
         let cwd = context.path.clone();
-        let Some(mut session) = chat.session.take() else {
+        let Some((token, session)) =
+            chat.chat_runtime
+                .begin(&mut chat.session, id, OperationKind::Compact)
+        else {
             return;
         };
-        chat.session_operation_pending = true;
-        chat.session_operation = "compact";
         chat.session_notice = None;
+        dialog.token = Some(token);
         dialog.pending = true;
         dialog.warning = false;
         dialog.notice = None;
@@ -100,35 +100,10 @@ impl RootView {
         });
         let checks = self.pi_checks.clone();
         let task = cx.background_spawn(async move {
-            let (outcome, reservation) = match checks.claim_run(&cwd, approved) {
-                Ok(None) => (Outcome::Approval, None),
-                Ok(Some(reservation)) => (
-                    Outcome::Finished(session.compact(&instructions)),
-                    Some(reservation),
-                ),
-                Err(_) => (
-                    Outcome::Finished(Err((
-                        false,
-                        "Pi could not compact: the working-folder run guard is unavailable.",
-                    ))),
-                    None,
-                ),
-            };
-            let uncertain = matches!(&outcome, Outcome::Finished(Err((true, _))));
-            // Reap uncertain processes off the UI thread, never reuse that stream.
-            let session = if uncertain {
-                drop(session);
-                None
-            } else {
-                Some(session)
-            };
-            // Keep the shared-folder reservation until an uncertain child has
-            // been reaped too; a deadline does not roll back Pi's mutation.
-            drop(reservation);
-            (session, outcome)
+            chat_runtime::compact_session(session, &instructions, checks, approved, &cwd)
         });
         cx.spawn(async move |this, cx| {
-            let (session, outcome) = task.await;
+            let (mut session, outcome) = task.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(chat) = this
                     .chats
@@ -137,24 +112,34 @@ impl RootView {
                 else {
                     return;
                 };
-                chat.session_operation_pending = false;
-                chat.session = session;
-                let approval = matches!(&outcome, Outcome::Approval);
+                if !chat
+                    .chat_runtime
+                    .settle(&mut chat.session, token, &mut session)
+                {
+                    return;
+                }
+                let approval = matches!(&outcome, CompactOutcome::NeedsApproval);
                 chat.session_notice = match outcome {
-                    Outcome::Approval => None,
-                    Outcome::Finished(Ok((summary, tokens))) => Some(format!(
+                    CompactOutcome::NeedsApproval => None,
+                    CompactOutcome::Completed {
+                        summary,
+                        tokens_before: tokens,
+                    } => Some(format!(
                         "Pi completed compaction. Tokens before: {tokens}. Pi summary:\n{summary}"
                     )),
-                    Outcome::Finished(Err((uncertain, notice))) => {
-                        if uncertain {
-                            chat.connection_lost = true;
-                        }
+                    CompactOutcome::Failed(failure) => {
+                        let notice = match failure {
+                            CompactFailure::Rejected(notice) => notice,
+                            CompactFailure::Unconfirmed(notice) => {
+                                chat.connection_lost = true;
+                                notice
+                            }
+                        };
                         Some(notice.to_owned())
                     }
                 };
                 if let Some(dialog) = &mut this.compact_dialog
-                    && dialog.project == project
-                    && dialog.id == id
+                    && dialog.token == Some(token)
                 {
                     dialog.pending = false;
                     dialog.finished = !approval;
@@ -167,6 +152,9 @@ impl RootView {
                 }
                 cx.notify();
             });
+            cx.background_executor()
+                .spawn(async move { drop(session) })
+                .await;
         })
         .detach();
         cx.notify();

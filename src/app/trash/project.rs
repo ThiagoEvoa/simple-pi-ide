@@ -169,7 +169,7 @@ impl RootView {
                 .filter(|chat| affects(&project, owner, chat, &keys))
             {
                 // Drafts stay in autosave until every history has been trashed.
-                chat.session_operation_pending = true;
+                chat.closing_for_project_delete = true;
                 if let Some(session) = chat.session.take() {
                     sessions.push(session);
                 }
@@ -236,7 +236,7 @@ impl RootView {
             return;
         }
         for chat in self.chats.get_mut(&project).into_iter().flatten() {
-            chat.session_operation_pending = false;
+            chat.closing_for_project_delete = false;
             chat.deleting = true; // Now exclude drafts from durable snapshots.
         }
         self.cache_drafts();
@@ -288,7 +288,7 @@ impl RootView {
                 .iter_mut()
                 .filter(|chat| affects(project, owner, chat, keys))
             {
-                chat.session_operation_pending = false;
+                chat.closing_for_project_delete = false;
                 chat.deleting = false;
                 if chat.history_key.is_some() {
                     chat.connection_lost = true;

@@ -13255,3 +13255,400 @@ async fn spi054_late_tree_listing_does_not_replace_another_chats_dialog(cx: &mut
     settle_for_a11y(cx, &mut vctx);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
+
+// SPI-055: delayed external mutation completion must not be confused with
+// selector lifetime, duplicate activation, or the user's Quit/Stay Open choice.
+#[gpui::test]
+async fn spi055_delayed_mutations_keep_ownership_and_recovery_after_stay_open(
+    cx: &mut TestAppContext,
+) {
+    for kind in ["fork", "clone", "compact"] {
+        for uncertain in [false, true] {
+            let fixture = DisposableFixture::create();
+            let history = install_spi045_history(&fixture);
+            let original = std::fs::read(&history).unwrap();
+            let socket = spi053_install_barrier(&fixture, kind);
+            if uncertain {
+                std::fs::write(
+                    fixture.root().join(if kind == "compact" {
+                        "compact-malformed"
+                    } else {
+                        "fork-history-fail"
+                    }),
+                    "",
+                )
+                .unwrap();
+            }
+            let launch =
+                isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+            let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+            open_session_chooser(cx, &mut vctx);
+            spi030_click(cx, &mut vctx, "open-resume-0");
+            spi030_click(cx, &mut vctx, "confirm-resume");
+            spi045_slash(cx, &mut vctx, &format!("/{kind}"));
+            let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+            vctx.simulate_keystrokes("enter enter escape");
+            settle_for_a11y(cx, &mut vctx);
+            if kind == "compact" {
+                assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Compacting through Pi… waiting for the actual result")), "pending compaction is not dismissible");
+                assert!(vctx.debug_bounds("confirm-compact").is_none());
+            } else {
+                assert!(
+                    !read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t == "Fork session" || t == "Clone session")
+                );
+                spi045_slash(cx, &mut vctx, &format!("/{kind}"));
+                assert!(
+                    !read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t == "Fork session" || t == "Clone session")
+                );
+                spi030_click(cx, &mut vctx, "chat-composer");
+                vctx.simulate_keystrokes("cmd-a");
+                vctx.simulate_input("owner draft must not send");
+                vctx.simulate_keystrokes("enter enter");
+                settle_for_a11y(cx, &mut vctx);
+                spi030_click(cx, &mut vctx, "delete-session");
+                spi030_click(cx, &mut vctx, "confirm-delete");
+                assert!(
+                    read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t.contains("Deletion blocked:"))
+                );
+                spi030_click(cx, &mut vctx, "close-delete");
+                spi030_click(cx, &mut vctx, "new-chat-project-0");
+                spi030_click(cx, &mut vctx, "chat-composer");
+                vctx.simulate_input("unrelated draft");
+                settle_for_a11y(cx, &mut vctx);
+            }
+            assert_eq!(std::fs::read(&history).unwrap(), original);
+            vctx.simulate_keystrokes("cmd-q");
+            settle_for_a11y(cx, &mut vctx);
+            assert!(
+                read_a11y_texts(cx, *window)
+                    .iter()
+                    .any(|t| t.contains(&format!("Still waiting for Pi to finish the {kind}")))
+            );
+            spi053_click_quit(cx, &mut vctx, "Stop Runs and Quit");
+            assert!(
+                read_a11y_texts(cx, *window)
+                    .iter()
+                    .any(|t| t == "Quit Simple Pi IDE?")
+            );
+            vctx.simulate_keystrokes("escape");
+            settle_for_a11y(cx, &mut vctx);
+            pending.release(cx, &mut vctx);
+            if kind == "compact" {
+                spi030_click(cx, &mut vctx, "close-compact");
+            } else {
+                assert_composer_text_and_caret(cx, &mut vctx, &window, "unrelated draft", 15);
+                spi030_click(cx, &mut vctx, "unsent-chat-1");
+                assert!(
+                    !read_a11y_texts(cx, *window)
+                        .iter()
+                        .any(|t| t == "Fork session" || t == "Clone session"),
+                    "late result cannot reopen a dismissed selector"
+                );
+            }
+            let texts = read_a11y_texts(cx, *window);
+            if uncertain {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("could not confirm compaction")
+                            || t.contains("Could not confirm the")),
+                    "{kind}: {texts:?}"
+                );
+                spi030_click(cx, &mut vctx, "chat-composer");
+                vctx.simulate_keystrokes("cmd-a");
+                vctx.simulate_input("must not use uncertain writer");
+                spi030_click(cx, &mut vctx, "send-message");
+            } else if kind == "compact" {
+                assert!(
+                    texts
+                        .iter()
+                        .any(|t| t.contains("Pi completed compaction. Tokens before: 1234."))
+                );
+            }
+            if kind != "compact" {
+                assert_eq!(
+                    std::fs::read(&history).unwrap(),
+                    original,
+                    "source is untouched"
+                );
+                assert_eq!(
+                    spi045_session_files(&history).len(),
+                    2,
+                    "duplicate activation must not fork a fork"
+                );
+            }
+            window.update(cx, |_, w, _| w.remove_window()).unwrap();
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui::test]
+async fn spi055_pending_fork_listing_dismissal_preserves_owner_and_quit_label(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi045_history(&fixture);
+    let original = std::fs::read(&history).unwrap();
+    let socket = spi053_install_barrier(&fixture, "get_fork_messages");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    open_session_chooser(cx, &mut vctx);
+    spi030_click(cx, &mut vctx, "open-resume-0");
+    spi030_click(cx, &mut vctx, "confirm-resume");
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("/fork");
+    settle_for_a11y(cx, &mut vctx);
+    let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
+    spi045_slash(cx, &mut vctx, "/fork");
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Fork session" || t == "Clone session")
+    );
+    vctx.simulate_keystrokes("cmd-q");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Still waiting for Pi to finish the fork-point listing"))
+    );
+    spi053_click_quit(cx, &mut vctx, "Stay Open");
+    pending.release(cx, &mut vctx);
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Fork session" || t == "Clone session")
+    );
+    assert_eq!(spi045_session_files(&history), vec![history.clone()]);
+    assert_eq!(std::fs::read(history).unwrap(), original);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
+#[gpui::test]
+async fn spi055_shared_effective_cwd_requires_explicit_approval_for_each_mutation(
+    cx: &mut TestAppContext,
+) {
+    for kind in ["fork", "clone", "compact"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi045_history(&fixture);
+        let cwd = fixture.root().join("shared-existing-worktree");
+        std::fs::create_dir(&cwd).unwrap();
+        let cwd = cwd.canonicalize().unwrap();
+        let mut entries: Vec<serde_json::Value> = std::fs::read_to_string(&history)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        entries[0]["cwd"] = serde_json::json!(cwd);
+        std::fs::write(
+            &history,
+            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        let bindings = fixture.root().join("state/session-associations");
+        std::fs::create_dir_all(&bindings).unwrap();
+        let bind = |path: &std::path::Path, id: &str| {
+            std::fs::write(bindings.join(format!("{id}.json")), serde_json::json!({
+                "version": 1, "session_id": id, "session_file": path,
+                "project_path": fixture.project_dir().canonicalize().unwrap(), "effective_cwd": cwd
+            }).to_string()).unwrap();
+        };
+        bind(&history, entries[0]["id"].as_str().unwrap());
+        let original = std::fs::read(&history).unwrap();
+        // Hold the post-effect history refresh, not just the mutating RPC:
+        // the folder must stay reserved until identity/history/binding settle.
+        let socket = spi053_install_barrier(&fixture, "get_messages");
+        let pi_script = fixture.root().join("bin/pi");
+        let script = std::fs::read_to_string(&pi_script).unwrap().replace(
+            "if kind == \"get_messages\" and (root / 'hold-read').exists():",
+            "if kind == \"get_messages\" and header.get('parentSession') and (root / 'hold-read').exists():",
+        );
+        std::fs::write(&pi_script, script).unwrap();
+        std::fs::remove_file(fixture.root().join("hold-read")).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        open_session_chooser(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        let second_id = "00000000-0000-4000-8000-000000000032";
+        entries[0]["id"] = serde_json::json!(second_id);
+        let second = history.with_file_name(format!("{second_id}.jsonl"));
+        std::fs::write(
+            &second,
+            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
+        )
+        .unwrap();
+        bind(&second, second_id);
+        let second_original = std::fs::read(&second).unwrap();
+        spi045_slash(cx, &mut vctx, "/fork");
+        std::fs::write(fixture.root().join("hold-read"), "").unwrap();
+        let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        open_session_chooser(cx, &mut vctx);
+        vctx.simulate_keystrokes("tab end enter");
+        settle_for_a11y(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        spi045_slash(cx, &mut vctx, &format!("/{kind}"));
+        vctx.simulate_keystrokes("enter");
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Another IDE run is active in this working folder")),
+            "{kind}: {texts:?}"
+        );
+        // Enter is never implicit approval, and cancellation must leave both
+        // sources untouched even though their cwd differs from project root.
+        vctx.simulate_keystrokes("enter enter");
+        settle_for_a11y(cx, &mut vctx);
+        assert_eq!(std::fs::read(&second).unwrap(), second_original);
+        assert_eq!(spi045_session_files(&history).len(), 3);
+        if kind == "compact" {
+            spi030_click(cx, &mut vctx, "close-compact");
+        } else {
+            spi030_click(cx, &mut vctx, "fork-shared-run-cancel");
+            vctx.simulate_keystrokes("escape");
+            settle_for_a11y(cx, &mut vctx);
+        }
+        assert_eq!(std::fs::read(&second).unwrap(), second_original);
+        spi045_slash(cx, &mut vctx, &format!("/{kind}"));
+        vctx.simulate_keystrokes("enter");
+        settle_for_a11y(cx, &mut vctx);
+        // The first request remains held; only the second is approved here.
+        // Remove the barrier marker so a second fork will not also be held.
+        std::fs::remove_file(fixture.root().join("hold-read")).unwrap();
+        spi030_click(
+            cx,
+            &mut vctx,
+            if kind == "compact" {
+                "compact-continue"
+            } else {
+                "fork-shared-run-continue"
+            },
+        );
+        let texts = read_a11y_texts(cx, *window);
+        if kind == "compact" {
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.starts_with("Pi completed compaction.")),
+                "{texts:?}"
+            );
+            spi030_click(cx, &mut vctx, "close-compact");
+        } else {
+            assert_eq!(spi045_session_files(&history).len(), 4);
+            assert_eq!(std::fs::read(&second).unwrap(), second_original);
+        }
+        // Recreate the one-shot marker for the blocked fixture's release path.
+        std::fs::write(fixture.root().join("hold-read"), "").unwrap();
+        pending.release(cx, &mut vctx);
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi055_quit_latches_uncertain_mutation_and_stay_open_restores_recovery(
+    cx: &mut TestAppContext,
+) {
+    for kind in ["fork", "clone", "compact"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi045_history(&fixture);
+        let socket = spi053_install_barrier(&fixture, kind);
+        std::fs::write(
+            fixture.root().join(if kind == "compact" {
+                "compact-malformed"
+            } else {
+                "fork-history-fail"
+            }),
+            "",
+        )
+        .unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        open_session_chooser(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        spi045_slash(cx, &mut vctx, &format!("/{kind}"));
+        let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+        if kind != "compact" {
+            vctx.simulate_keystrokes("escape");
+            settle_for_a11y(cx, &mut vctx);
+        }
+        vctx.simulate_keystrokes("cmd-q");
+        settle_for_a11y(cx, &mut vctx);
+        spi053_click_quit(cx, &mut vctx, "Stop Runs and Quit");
+        pending.release(cx, &mut vctx);
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(100));
+        settle_for_a11y(cx, &mut vctx);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.contains(&format!(
+                    "Could not confirm the {kind}. Stay Open to see recovery details."
+                )))
+        );
+        spi053_click_quit(cx, &mut vctx, "Stay Open");
+        if kind == "compact" {
+            spi030_click(cx, &mut vctx, "close-compact");
+        }
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.contains("could not confirm compaction")
+                    || t.contains("Could not confirm the"))
+        );
+        assert!(history.is_file());
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn spi055_moved_effective_cwd_during_fork_refresh_is_unconfirmed_not_adopted(
+    cx: &mut TestAppContext,
+) {
+    for kind in ["fork", "clone"] {
+        let fixture = DisposableFixture::create();
+        let history = install_spi045_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let socket = spi053_install_barrier(&fixture, "get_messages");
+        std::fs::remove_file(fixture.root().join("hold-read")).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        open_session_chooser(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, "open-resume-0");
+        spi030_click(cx, &mut vctx, "confirm-resume");
+        spi045_slash(cx, &mut vctx, &format!("/{kind}"));
+        std::fs::write(fixture.root().join("hold-read"), "").unwrap();
+        let mut pending = Spi053PendingRead::start(cx, &mut vctx, &socket);
+        std::fs::rename(fixture.project_dir(), fixture.root().join("moved-project")).unwrap();
+        std::fs::create_dir(fixture.project_dir()).unwrap();
+        pending.release(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts.iter().any(|t| t.contains("Could not confirm the")),
+            "{texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "SPI045 fork"),
+            "unverified identity is not announced"
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}

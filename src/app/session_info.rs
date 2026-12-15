@@ -49,7 +49,6 @@ impl RootView {
         // background answer returns it; sending stays unavailable meanwhile.
         // The runtime owns the connection lifecycle until settlement.
         // Retain the runtime's typed identity for quit notices after settlement.
-        chat.session_operation = token.kind.label();
         self.session_info_dialog = Some(SessionInfoDialog {
             project: project.clone(),
             id,

@@ -42,7 +42,6 @@ impl RootView {
         // connection lifecycle until settlement. The token is captured for
         // settlement and will be rejected if stale.
         // Retain the runtime's typed identity for quit notices after settlement.
-        chat.session_operation = token.kind.label();
         chat.session_notice = Some("Reading the last assistant response from Pi…".to_owned());
         let fetch = cx.background_spawn(async move {
             let result = session.last_assistant_text();

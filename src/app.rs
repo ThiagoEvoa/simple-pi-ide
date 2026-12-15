@@ -440,15 +440,12 @@ struct Chat {
     deleting: bool,
     delete_failed: bool,
     rename_unconfirmed: bool,
-    // Temporary legacy boundary: only unmigrated fork/clone/compact use this
-    // flag to own the conversation until their background answers return it.
-    // Migrated copy/statistics/rename/tree use chat_runtime, never this flag.
-    session_operation_pending: bool,
-    // Used by quit/recovery guidance for the shared session-operation lifecycle.
-    session_operation: &'static str,
+    // Project cascade alone closes idle writers before moving saved histories.
+    // Session RPC operations use the typed runtime, never this marker.
+    closing_for_project_delete: bool,
     // SPI-053: private chat-runtime module for per-chat operation ownership.
     // Owns the connection take/return lifecycle for migrated operations
-    // (copy, statistics, rename, tree). Ensures atomic connection acquisition,
+    // (copy, statistics, rename, tree, fork/clone, compact). Ensures atomic acquisition,
     // stable tokens, and rejection of stale/duplicate settlements.
     chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
@@ -576,8 +573,7 @@ impl Chat {
             deleting: false,
             delete_failed: false,
             rename_unconfirmed: false,
-            session_operation_pending: false,
-            session_operation: "fork",
+            closing_for_project_delete: false,
             chat_runtime: chat_runtime::ChatRuntime::new(),
             session_notice: None,
             pi_selections: None,
@@ -620,7 +616,7 @@ impl Chat {
 
     fn is_busy(&self) -> bool {
         self.deleting
-            || self.session_operation_pending
+            || self.closing_for_project_delete
             || self.checking_pi
             || self.run_state.is_active()
             || self.chat_runtime.is_busy()
