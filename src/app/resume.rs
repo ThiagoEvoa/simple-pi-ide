@@ -11,7 +11,9 @@ pub(super) struct SidebarResume {
 }
 
 impl Drop for SidebarResume {
-    fn drop(&mut self) { self.cancelled.store(true, Ordering::Release); }
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 pub(super) struct ResumeChooser {
@@ -34,7 +36,11 @@ impl Drop for ResumeChooser {
 }
 
 impl RootView {
-    pub(super) fn sidebar_resume_status(&self, project: &Path, row: &SavedSession) -> Option<&'static str> {
+    pub(super) fn sidebar_resume_status(
+        &self,
+        project: &Path,
+        row: &SavedSession,
+    ) -> Option<&'static str> {
         self.sidebar_resume.as_ref()
             .filter(|pending| pending.project == project && pending.row.path == row.path)
             .map(|pending| if pending.failed {
@@ -47,12 +53,21 @@ impl RootView {
     }
 
     pub(super) fn open_sidebar_session(
-        &mut self, project: PathBuf, row: SavedSession, window: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        project: PathBuf,
+        row: SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        if self.existing_resume(&row, window, cx) || self.resume_pending { return; }
+        if self.existing_resume(&row, window, cx) || self.resume_pending {
+            return;
+        }
         let token = Arc::new(AtomicBool::new(false));
         self.sidebar_resume = Some(SidebarResume {
-            project: project.clone(), row: row.clone(), cancelled: token.clone(), failed: false,
+            project: project.clone(),
+            row: row.clone(),
+            cancelled: token.clone(),
+            failed: false,
         });
         self.resume_pending = true;
         let launch = self.pi_launch.clone();
@@ -69,8 +84,12 @@ impl RootView {
                 // this worker until its result/owned child has been reaped.
                 this.resume_pending = false;
                 cx.notify();
-                let Some(pending) = &mut this.sidebar_resume else { return; };
-                if !Arc::ptr_eq(&pending.cancelled, &token) { return; }
+                let Some(pending) = &mut this.sidebar_resume else {
+                    return;
+                };
+                if !Arc::ptr_eq(&pending.cancelled, &token) {
+                    return;
+                }
                 match result {
                     Ok(resumed) => {
                         let project = pending.project.clone();
@@ -80,7 +99,8 @@ impl RootView {
                     Err(()) => pending.failed = true,
                 }
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
@@ -119,7 +139,8 @@ impl RootView {
                 if let Some(chooser) = &mut this.resume_chooser
                     && Arc::ptr_eq(&chooser.cancelled, &token)
                 {
-                    this.saved_sidebar.insert(chooser.project.clone(), result.clone());
+                    this.saved_sidebar
+                        .insert(chooser.project.clone(), result.clone());
                     chooser.rows = Some(result);
                     cx.notify();
                 }
@@ -236,7 +257,13 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn import_resumed(&mut self, project: PathBuf, resumed: ResumeOutcome, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn import_resumed(
+        &mut self,
+        project: PathBuf,
+        resumed: ResumeOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         // SPI-032: a missing saved working folder still opens as a
         // read-only, inspectable history; a present folder keeps the
         // live session. Neither recreates the folder nor falls back
@@ -289,7 +316,9 @@ impl RootView {
                 "Resumed in the original working folder. No new worktree was created."
             }),
         }));
-        chat.title = session.as_ref().and_then(|session| session.session_name.clone())
+        chat.title = session
+            .as_ref()
+            .and_then(|session| session.session_name.clone())
             .or(Some(saved.title));
         chat.session = session;
         self.chats.entry(project.clone()).or_default().push(chat);

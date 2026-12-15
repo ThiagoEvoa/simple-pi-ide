@@ -1476,7 +1476,13 @@ async fn removing_other_project_preserves_active_composer_and_selection(cx: &mut
             .unwrap();
         vctx.simulate_click(row.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
-        let action = vctx.debug_bounds(if other_first { "new-chat-project-1" } else { "new-chat-project-0" }).unwrap();
+        let action = vctx
+            .debug_bounds(if other_first {
+                "new-chat-project-1"
+            } else {
+                "new-chat-project-0"
+            })
+            .unwrap();
         vctx.simulate_click(action.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
         let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -5058,7 +5064,13 @@ async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with
         for (project, owner) in [("project-entry-0", "A"), ("project-entry-1", "B")] {
             click_sidebar_item(cx, &mut vctx, project);
             settle_for_a11y(cx, &mut vctx);
-            let new_chat = vctx.debug_bounds(if owner == "A" { "new-chat-project-0" } else { "new-chat-project-1" }).unwrap();
+            let new_chat = vctx
+                .debug_bounds(if owner == "A" {
+                    "new-chat-project-0"
+                } else {
+                    "new-chat-project-1"
+                })
+                .unwrap();
             vctx.simulate_click(new_chat.center(), gpui::Modifiers::none());
             settle_for_a11y(cx, &mut vctx);
             let composer = vctx.debug_bounds("chat-composer").unwrap();
@@ -5441,14 +5453,11 @@ async fn spi027_picker_applies_available_model_to_prompt_and_labels_response(
     vctx.simulate_click(send.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let after = read_a11y_texts(cx, *window);
-    assert!(!after.iter().any(|text| text.starts_with("Pi · ")),
-        "answer headers show only Pi, not model/thinking metadata");
     assert!(
-        after
-            .iter()
-            .any(|t| t == "Pi"),
-        "{after:?}"
+        !after.iter().any(|text| text.starts_with("Pi · ")),
+        "answer headers show only Pi, not model/thinking metadata"
     );
+    assert!(after.iter().any(|t| t == "Pi"), "{after:?}");
     let inbox: serde_json::Value = serde_json::from_slice(
         &std::fs::read(fixture.root().join("Keep this retry draft-request.json")).unwrap(),
     )
@@ -5785,11 +5794,7 @@ async fn spi028_thinking_picker_delivers_explicit_selection(cx: &mut TestAppCont
     .unwrap();
     assert_eq!(delivered["thinking"], "high");
     assert_eq!(delivered["model"], "reasoner");
-    assert!(
-        read_a11y_texts(cx, *window)
-            .iter()
-            .any(|t| t == "Pi")
-    );
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "Pi"));
     window
         .update(cx, |_, window, _| window.remove_window())
         .unwrap();
@@ -5981,7 +5986,9 @@ fn install_spi029_boundary(fixture: &DisposableFixture) {
 /// The UI creates/sends two isolated chats; external durable records, not
 /// private storage helpers, must retain their original parent across restart.
 #[gpui::test]
-async fn spi029_session_bindings_survive_restart_and_metadata_detachment_readd(cx: &mut TestAppContext) {
+async fn spi029_session_bindings_survive_restart_and_metadata_detachment_readd(
+    cx: &mut TestAppContext,
+) {
     let fixture = DisposableFixture::create();
     dirty_git_fixture(&fixture);
     install_spi029_boundary(&fixture);
@@ -6056,7 +6063,9 @@ async fn spi029_session_bindings_survive_restart_and_metadata_detachment_readd(c
     // available to that future flow; don't implement or pretend to drive it.
     // Exercise metadata-only detachment here. The user-facing delete action
     // now intentionally trashes every project session after confirmation.
-    reopened.update(cx, |root, _, cx| root.remove_project(&project, cx)).unwrap();
+    reopened
+        .update(cx, |root, _, cx| root.remove_project(&project, cx))
+        .unwrap();
     settle_for_a11y(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *reopened)
@@ -6403,7 +6412,9 @@ async fn spi030_lists_only_project_cli_and_saved_worktree_sessions_without_impor
     settle_for_a11y(cx, &mut vctx);
     // Exercise metadata-only detachment here. The user-facing delete action
     // now intentionally trashes every project session after confirmation.
-    reopened.update(cx, |root, _, cx| root.remove_project(&project, cx)).unwrap();
+    reopened
+        .update(cx, |root, _, cx| root.remove_project(&project, cx))
+        .unwrap();
     settle_for_a11y(cx, &mut vctx);
     reopened
         .update(cx, |root, _, cx| root.add_project(cx))
@@ -7545,7 +7556,8 @@ async fn spi034_full_length_name_keeps_confirmation_and_cancel_reachable(cx: &mu
     spi030_click(cx, &mut vctx, "confirm-rename");
     let original = std::fs::read(&history).unwrap();
     spi030_click(cx, &mut vctx, "delete-session");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == &format!("This moves “{name}” to Trash. Project files and worktrees are not deleted.")));
+    assert!(read_a11y_texts(cx, *window).iter().any(|t| t
+        == &format!("This moves “{name}” to Trash. Project files and worktrees are not deleted.")));
     for id in ["confirm-delete", "cancel-delete"] {
         let bounds = vctx.debug_bounds(id).unwrap();
         assert!(bounds.origin.y >= gpui::px(0.) && bounds.bottom() <= gpui::px(640.));
@@ -11254,56 +11266,96 @@ async fn composer_footer_keeps_settings_inside_card_and_popup_above_text(cx: &mu
     let card = vctx.debug_bounds("chat-composer").unwrap();
     for selector in ["choose-next-model", "choose-next-thinking", "send-message"] {
         let control = vctx.debug_bounds(selector).unwrap();
-        assert!(card.contains(&control.center()), "{selector} belongs inside composer");
+        assert!(
+            card.contains(&control.center()),
+            "{selector} belongs inside composer"
+        );
     }
     let model = vctx.debug_bounds("choose-next-model").unwrap();
     vctx.simulate_click(model.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     let popup = vctx.debug_bounds("model-picker").unwrap();
-    assert!(popup.bottom() <= card.top(), "popup must not cover editor: {popup:?}, {card:?}");
+    assert!(
+        popup.bottom() <= card.top(),
+        "popup must not cover editor: {popup:?}, {card:?}"
+    );
     vctx.simulate_keystrokes("escape");
-    assert!(!fixture.root().join("inbox.json").exists(), "settings do not send a prompt");
+    assert!(
+        !fixture.root().join("inbox.json").exists(),
+        "settings do not send a prompt"
+    );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
 #[gpui::test]
-async fn folder_icon_opens_working_directory_without_expanding_context_or_touching_draft(cx: &mut TestAppContext) {
+async fn folder_icon_opens_working_directory_without_expanding_context_or_touching_draft(
+    cx: &mut TestAppContext,
+) {
     let fixture = DisposableFixture::create();
     install_spi026_profile(&fixture, spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    assert_eq!(vctx.debug_bounds("working-context-details").unwrap().size.height, gpui::px(0.));
+    assert_eq!(
+        vctx.debug_bounds("working-context-details")
+            .unwrap()
+            .size
+            .height,
+        gpui::px(0.)
+    );
     let folder = vctx.debug_bounds("open-working-folder").unwrap();
     let rename = vctx.debug_bounds("rename-chat").unwrap();
     assert!(folder.right() <= rename.left(), "folder sits beside rename");
     assert!((folder.center().y - rename.center().y).abs() <= gpui::px(2.));
     vctx.simulate_click(folder.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
-    assert_eq!(cx.opened_path(), Some(fixture.project_dir().canonicalize().unwrap()),
-        "open the session directory itself, not its parent");
-    assert_eq!(vctx.debug_bounds("working-context-details").unwrap().size.height, gpui::px(0.));
+    assert_eq!(
+        cx.opened_path(),
+        Some(fixture.project_dir().canonicalize().unwrap()),
+        "open the session directory itself, not its parent"
+    );
+    assert_eq!(
+        vctx.debug_bounds("working-context-details")
+            .unwrap()
+            .size
+            .height,
+        gpui::px(0.)
+    );
     vctx.simulate_keystrokes("space");
     settle_for_a11y(cx, &mut vctx);
-    assert_eq!(vctx.debug_bounds("working-context-details").unwrap().size.height, gpui::px(0.));
+    assert_eq!(
+        vctx.debug_bounds("working-context-details")
+            .unwrap()
+            .size
+            .height,
+        gpui::px(0.)
+    );
     assert!(!fixture.root().join("inbox.json").exists());
     assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
 #[gpui::test]
-async fn composer_pickers_dismiss_outside_without_changing_settings_or_blocking_clicks(cx: &mut TestAppContext) {
+async fn composer_pickers_dismiss_outside_without_changing_settings_or_blocking_clicks(
+    cx: &mut TestAppContext,
+) {
     let fixture = DisposableFixture::create();
     install_spi026_profile(&fixture, spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
-    for (trigger, popup) in [("choose-next-model", "model-picker"), ("choose-next-thinking", "thinking-picker")] {
+    for (trigger, popup) in [
+        ("choose-next-model", "model-picker"),
+        ("choose-next-thinking", "thinking-picker"),
+    ] {
         let bounds = vctx.debug_bounds(trigger).unwrap();
         vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
         assert!(vctx.debug_bounds(popup).is_some());
         // Clicking inside the menu header must not dismiss it.
         let menu = vctx.debug_bounds(popup).unwrap();
-        vctx.simulate_click(gpui::point(menu.left() + gpui::px(10.), menu.top() + gpui::px(10.)), gpui::Modifiers::none());
+        vctx.simulate_click(
+            gpui::point(menu.left() + gpui::px(10.), menu.top() + gpui::px(10.)),
+            gpui::Modifiers::none(),
+        );
         settle_for_a11y(cx, &mut vctx);
         assert!(vctx.debug_bounds(popup).is_some());
         let editor = vctx.debug_bounds("composer-text-area").unwrap();
@@ -11312,18 +11364,30 @@ async fn composer_pickers_dismiss_outside_without_changing_settings_or_blocking_
         assert!(vctx.debug_bounds(popup).is_none());
         vctx.simulate_input("x");
         settle_for_a11y(cx, &mut vctx);
-        assert!(read_a11y_texts(cx, *window).iter().any(|text| text.contains('x') && text.contains("Keep this retry")), "outside click still focuses editor");
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|text| text.contains('x') && text.contains("Keep this retry")),
+            "outside click still focuses editor"
+        );
         let bounds = vctx.debug_bounds(trigger).unwrap();
         vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
         assert!(vctx.debug_bounds(popup).is_some());
         vctx.simulate_click(bounds.center(), gpui::Modifiers::none());
         settle_for_a11y(cx, &mut vctx);
-        assert!(vctx.debug_bounds(popup).is_none(), "trigger toggles closed, not reopened by outside handler");
+        assert!(
+            vctx.debug_bounds(popup).is_none(),
+            "trigger toggles closed, not reopened by outside handler"
+        );
     }
     assert!(!fixture.root().join("inbox.json").exists());
     let texts = read_a11y_texts(cx, *window);
-    assert!(texts.iter().any(|text| text == "Next prompt model: profile-provider/distinct-default"));
+    assert!(
+        texts
+            .iter()
+            .any(|text| text == "Next prompt model: profile-provider/distinct-default")
+    );
     assert!(texts.iter().any(|text| text == "Next thinking: high"));
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
@@ -11365,7 +11429,11 @@ async fn persisted_chats_relaunch_restores_draft_and_lists_history_without_openi
         "launch must not select or open a session"
     );
     spi030_click(cx, &mut vctx, "unsent-chat-0");
-    assert_eq!(effective_path(cx, &reopened), cwd, "restoration must reuse the original isolated working folder");
+    assert_eq!(
+        effective_path(cx, &reopened),
+        cwd,
+        "restoration must reuse the original isolated working folder"
+    );
     assert!(read_a11y_texts(cx, *reopened).iter().any(|t| t == draft));
     assert_eq!(std::fs::read(history).unwrap(), bytes);
     reopened
@@ -11427,10 +11495,16 @@ async fn persisted_chats_corrupt_drafts_are_not_overwritten_by_new_chat(cx: &mut
     let original = b"{ interrupted or damaged draft store";
     std::fs::write(state.join("drafts.json"), original).unwrap();
     let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Draft storage unreadable")));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Draft storage unreadable"))
+    );
     vctx.simulate_input("New draft must not destroy the damaged original");
     settle_for_a11y(cx, &mut vctx);
-    window.update(cx, |_, window, _| window.remove_window()).unwrap();
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
     cx.run_until_parked();
     assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
 }
@@ -11443,12 +11517,23 @@ async fn sidebar_session_click_opens_history_without_confirmation(cx: &mut TestA
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     spi030_click(cx, &mut vctx, "saved-session-0-0");
-    assert!(vctx.debug_bounds("resume-dialog").is_none(), "sidebar click must open the session, not a confirmation dialog");
+    assert!(
+        vctx.debug_bounds("resume-dialog").is_none(),
+        "sidebar click must open the session, not a confirmation dialog"
+    );
     let texts = read_a11y_texts(cx, *window);
-    for expected in ["SPI031 saved question", "SPI031 saved answer", "Next prompt model: fixture/reasoner", "Next thinking: high"] {
+    for expected in [
+        "SPI031 saved question",
+        "SPI031 saved answer",
+        "Next prompt model: fixture/reasoner",
+        "Next thinking: high",
+    ] {
         assert!(texts.iter().any(|t| t == expected), "{expected}: {texts:?}");
     }
-    assert!(vctx.debug_bounds("saved-session-0-0").is_none(), "opened history must not be duplicated in the sidebar");
+    assert!(
+        vctx.debug_bounds("saved-session-0-0").is_none(),
+        "opened history must not be duplicated in the sidebar"
+    );
     assert_eq!(std::fs::read(&history).unwrap(), original);
     assert!(!fixture.root().join("state/worktrees").exists());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
@@ -11465,27 +11550,60 @@ async fn sidebar_session_failed_open_keeps_draft_and_retries_inline(cx: &mut Tes
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     spi030_click(cx, &mut vctx, "saved-session-0-0");
     let texts = read_a11y_texts(cx, *window);
-    assert!(texts.iter().any(|t| t.starts_with("Could not open session.")), "{texts:?}");
+    assert!(
+        texts
+            .iter()
+            .any(|t| t.starts_with("Could not open session.")),
+        "{texts:?}"
+    );
     assert!(texts.iter().any(|t| t == "Keep this retry draft"));
-    assert!(!texts.iter().any(|t| t == "CLI writer closed — Open session"));
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t == "CLI writer closed — Open session")
+    );
     assert_eq!(std::fs::read(&history).unwrap(), original);
     std::fs::remove_file(fixture.root().join("resume-wrong-id")).unwrap();
     spi030_click(cx, &mut vctx, "saved-session-0-0");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 saved answer")
+    );
     spi030_click(cx, &mut vctx, "unsent-chat-0");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "Keep this retry draft"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "Keep this retry draft")
+    );
     spi030_click(cx, &mut vctx, "unsent-chat-1");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 saved answer")
+    );
     vctx.simulate_input("SPI031 resumed question");
     spi030_click(cx, &mut vctx, "send-message");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 resumed response"));
-    assert_eq!(std::fs::read_to_string(&history).unwrap().matches("SPI031 resumed question").count(), 1);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 resumed response")
+    );
+    assert_eq!(
+        std::fs::read_to_string(&history)
+            .unwrap()
+            .matches("SPI031 resumed question")
+            .count(),
+        1
+    );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
 
 #[gpui::test]
-async fn delete_confirmation_is_a_popup_over_chat_and_blocks_background_input(cx: &mut TestAppContext) {
+async fn delete_confirmation_is_a_popup_over_chat_and_blocks_background_input(
+    cx: &mut TestAppContext,
+) {
     let fixture = DisposableFixture::create();
     let history = install_spi031_history(&fixture);
     let original = std::fs::read(&history).unwrap();
@@ -11497,20 +11615,47 @@ async fn delete_confirmation_is_a_popup_over_chat_and_blocks_background_input(cx
     let project_bounds = vctx.debug_bounds("project-entry-0").unwrap();
     let transcript_bounds = vctx.debug_bounds("chat-transcript").unwrap();
     spi030_click(cx, &mut vctx, "delete-session");
-    assert_eq!(vctx.debug_bounds("project-entry-0"), Some(project_bounds), "confirmation must leave the sidebar visible");
-    assert_eq!(vctx.debug_bounds("chat-transcript"), Some(transcript_bounds), "confirmation must leave the current conversation in place");
+    assert_eq!(
+        vctx.debug_bounds("project-entry-0"),
+        Some(project_bounds),
+        "confirmation must leave the sidebar visible"
+    );
+    assert_eq!(
+        vctx.debug_bounds("chat-transcript"),
+        Some(transcript_bounds),
+        "confirmation must leave the current conversation in place"
+    );
     let popup_texts = read_a11y_texts(cx, *window);
-    for expected in ["Delete chat?", "Cancel", "Delete", "Close deletion popup", "This moves “Resume fixture” to Trash. Project files and worktrees are not deleted."] {
-        assert!(popup_texts.iter().any(|t| t == expected), "{expected}: {popup_texts:?}");
+    for expected in [
+        "Delete chat?",
+        "Cancel",
+        "Delete",
+        "Close deletion popup",
+        "This moves “Resume fixture” to Trash. Project files and worktrees are not deleted.",
+    ] {
+        assert!(
+            popup_texts.iter().any(|t| t == expected),
+            "{expected}: {popup_texts:?}"
+        );
     }
-    assert!(!popup_texts.iter().any(|t| t.starts_with("History:") || t.contains("both IDE and CLI history") || t.starts_with("Close this history in Pi CLI")));
+    assert!(!popup_texts.iter().any(|t| t.starts_with("History:")
+        || t.contains("both IDE and CLI history")
+        || t.starts_with("Close this history in Pi CLI")));
     let cancel_bounds = vctx.debug_bounds("cancel-delete").unwrap();
     let delete_bounds = vctx.debug_bounds("confirm-delete").unwrap();
-    assert!(cancel_bounds.right() <= delete_bounds.left(), "Cancel should precede Delete on the right-aligned footer");
-    let close_bounds = vctx.debug_bounds("close-delete").expect("top-right close icon");
+    assert!(
+        cancel_bounds.right() <= delete_bounds.left(),
+        "Cancel should precede Delete on the right-aligned footer"
+    );
+    let close_bounds = vctx
+        .debug_bounds("close-delete")
+        .expect("top-right close icon");
     assert!(close_bounds.top() < cancel_bounds.top());
     let popup = vctx.debug_bounds("delete-popup").unwrap();
-    assert!(popup.size.width <= gpui::px(560.) && popup.size.height <= gpui::px(480.), "confirmation should be a compact popup: {popup:?}");
+    assert!(
+        popup.size.width <= gpui::px(560.) && popup.size.height <= gpui::px(480.),
+        "confirmation should be a compact popup: {popup:?}"
+    );
     // The full-window backdrop must prevent pointer and text input reaching
     // the still-rendered workspace, not merely paint over it.
     spi030_click(cx, &mut vctx, "close-delete");
@@ -11522,12 +11667,23 @@ async fn delete_confirmation_is_a_popup_over_chat_and_blocks_background_input(cx
     vctx.simulate_keystrokes("escape");
     settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
-    assert!(texts.iter().any(|t| t == "Keep this draft behind the popup"));
-    assert!(!texts.iter().any(|t| t.contains("must not reach the composer") || t == "Unsent chat 3"));
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "Keep this draft behind the popup")
+    );
+    assert!(
+        !texts
+            .iter()
+            .any(|t| t.contains("must not reach the composer") || t == "Unsent chat 3")
+    );
     spi030_click(cx, &mut vctx, "delete-session");
     vctx.simulate_keystrokes("tab tab tab tab space");
     settle_for_a11y(cx, &mut vctx);
-    assert!(vctx.debug_bounds("delete-popup").is_none(), "Tab must stay within the popup; Space on Close dismisses it");
+    assert!(
+        vctx.debug_bounds("delete-popup").is_none(),
+        "Tab must stay within the popup; Space on Close dismisses it"
+    );
     assert_eq!(std::fs::read(&history).unwrap(), original);
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
@@ -11540,9 +11696,17 @@ async fn sidebar_opens_sessions_without_a_resume_button(cx: &mut TestAppContext)
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     assert!(vctx.debug_bounds("resume-pi-session").is_none());
-    assert!(!read_a11y_texts(cx, *window).iter().any(|t| t.starts_with("Resume Pi Session")));
+    assert!(
+        !read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.starts_with("Resume Pi Session"))
+    );
     spi030_click(cx, &mut vctx, "saved-session-0-0");
-    assert!(read_a11y_texts(cx, *window).iter().any(|t| t == "SPI031 saved answer"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == "SPI031 saved answer")
+    );
     assert!(vctx.debug_bounds("new-chat-project-0").is_some());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();

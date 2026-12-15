@@ -19,7 +19,9 @@ impl RootView {
     pub(super) fn request_quit(&mut self, cx: &mut Context<Self>) {
         // A project cascade can include unopened histories and no live chats.
         // Do not tear down the window between Trash and durable metadata saves.
-        if self.project_deletion_pending() { return; }
+        if self.project_deletion_pending() {
+            return;
+        }
         if self.quit_dialog.is_some() {
             return;
         }
