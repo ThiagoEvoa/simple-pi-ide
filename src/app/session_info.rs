@@ -3,8 +3,8 @@
 //! its history; fields the verified result does not report stay honestly
 //! labeled instead of being inferred.
 //! SPI-053: Routed through the chat-runtime seam for atomic connection ownership.
-use super::*;
 use super::chat_runtime::OperationKind;
+use super::*;
 use crate::pi::{SessionInfo, SessionInfoFailure};
 
 pub(super) struct SessionInfoDialog {
@@ -39,17 +39,16 @@ impl RootView {
         // SPI-053: Atomically acquire the connection and mark busy via the runtime.
         // The token identifies the owning chat and generation, not whichever chat
         // is currently selected. This ensures settlement applies to the correct chat.
-        let Some(token) = chat.chat_runtime.begin(id, OperationKind::Statistics) else {
-            // Runtime is busy or closed; cannot begin operation.
-            return;
-        };
-        let Some(mut session) = chat.session.take() else {
+        let Some((token, mut session)) =
+            chat.chat_runtime
+                .begin(&mut chat.session, id, OperationKind::Statistics)
+        else {
             return;
         };
         // The read-only RPC keeps its idle conversation exclusive until the
         // background answer returns it; sending stays unavailable meanwhile.
         // The runtime owns the connection lifecycle until settlement.
-        chat.session_info_pending = true;
+        chat.session_operation = "statistics";
         self.session_info_dialog = Some(SessionInfoDialog {
             project: project.clone(),
             id,
@@ -63,7 +62,7 @@ impl RootView {
             (Some(session), result)
         });
         cx.spawn(async move |this, cx| {
-            let (session, result) = fetch.await;
+            let (mut session, result) = fetch.await;
             let _ = this.update(cx, |this, cx| {
                 let Some(chat) = this
                     .chats
@@ -75,15 +74,15 @@ impl RootView {
                 // SPI-053: Settle the operation with the captured token.
                 // The runtime rejects stale/duplicate tokens safely.
                 // Statistics always succeeds in returning the connection (even on failure),
-                // so we settle with success=true to return to Idle state.
-                let accepted = chat.chat_runtime.settle(token, true);
+                // so the returned connection restores Idle state.
+                let accepted = chat
+                    .chat_runtime
+                    .settle(&mut chat.session, token, &mut session);
                 if !accepted {
                     // Token was stale; operation was already settled or chat changed.
                     // Do not touch a newer connection or activity.
                     return;
                 }
-                chat.session_info_pending = false;
-                chat.session = session;
                 if let Some(dialog) = &mut this.session_info_dialog
                     && dialog.project == project
                     && dialog.id == id
@@ -92,6 +91,11 @@ impl RootView {
                 }
                 cx.notify();
             });
+            // A removed chat or rejected token leaves the returned child here.
+            // Reap it off the foreground thread, never over a newer connection.
+            cx.background_executor()
+                .spawn(async move { drop(session) })
+                .await;
         })
         .detach();
         cx.notify();

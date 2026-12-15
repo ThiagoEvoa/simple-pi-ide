@@ -11014,6 +11014,55 @@ fn spi047_actual_pi_native_compaction_error_and_cli_reopen() {
     assert!(status.success(), "native evidence: {}", evidence.display());
 }
 
+// SPI-053: a production /copy with no connection must not reserve the runtime.
+// A second /copy and a fresh Send must still execute instead of inheriting
+// a phantom busy operation.
+#[gpui::test]
+async fn spi053_copy_without_session_keeps_chat_available(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let sentinel = "SPI053 unchanged clipboard";
+    cx.update(|cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(sentinel.to_owned())));
+    for _ in 0..2 {
+        spi045_slash(cx, &mut vctx, "/copy");
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("No assistant response to copy")),
+            "{texts:?}"
+        );
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().unwrap().text().unwrap()),
+            sentinel
+        );
+    }
+    spi045_slash(cx, &mut vctx, "/quit");
+    assert!(
+        vctx.debug_bounds("quit-dialog").is_none(),
+        "no phantom activity may require a quit guard"
+    );
+    // Sending a fresh draft must not be disabled by a failed acquisition.
+    spi030_click(cx, &mut vctx, "chat-composer");
+    vctx.simulate_input("SPI053 usable after session-less copy");
+    spi030_click(cx, &mut vctx, "send-message");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(
+        texts
+            .iter()
+            .any(|t| t == "SPI053 usable after session-less copy"),
+        "{texts:?}"
+    );
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    let inbox: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(fixture.root().join("inbox.json")).unwrap()).unwrap();
+    assert_eq!(inbox["message"], "SPI053 usable after session-less copy");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
+
 // SPI-048: production composer/chooser and actual clipboard interface; only
 // the external Pi executable is scripted here. Native paste is tested separately.
 #[gpui::test]

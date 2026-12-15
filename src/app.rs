@@ -441,14 +441,12 @@ struct Chat {
     deleting: bool,
     delete_failed: bool,
     rename_unconfirmed: bool,
-    // SPI-043: a read-only statistics read owns the idle conversation until
-    // its background answer returns it.
-    session_info_pending: bool,
     // SPI-044: the tree selector and its navigation confirmation own the idle
     // conversation until their background answers return it.
     tree_pending: bool,
-    // SPI-045–048: fork/clone/compact/copy owns the idle
-    // conversation until their background answers return it.
+    // Temporary legacy boundary: only unmigrated fork/clone/compact use this
+    // flag to own the conversation until their background answers return it.
+    // Migrated copy/statistics exclusively use chat_runtime, never this flag.
     session_operation_pending: bool,
     // Used by quit/recovery guidance for the shared session-operation lifecycle.
     session_operation: &'static str,
@@ -583,7 +581,6 @@ impl Chat {
             deleting: false,
             delete_failed: false,
             rename_unconfirmed: false,
-            session_info_pending: false,
             tree_pending: false,
             session_operation_pending: false,
             session_operation: "fork",
@@ -630,7 +627,6 @@ impl Chat {
     fn is_busy(&self) -> bool {
         self.deleting
             || self.renaming
-            || self.session_info_pending
             || self.tree_pending
             || self.session_operation_pending
             || self.checking_pi

@@ -29,7 +29,7 @@
 //! It avoids speculative trait hierarchies and keeps the runtime private to
 //! the app module.
 
-use std::sync::Arc;
+use crate::pi::PiSession;
 
 /// The kind of operation that owns the chat runtime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,46 +89,50 @@ impl ChatRuntime {
         }
     }
 
-    /// Begin an operation atomically: acquire the connection and mark busy.
-    ///
-    /// Returns the operation token if successful, or None if the runtime is
-    /// already busy or closed. The token identifies the owning chat and
-    /// generation for later settlement.
-    pub(super) fn begin(&mut self, chat_id: u64, kind: OperationKind) -> Option<OperationToken> {
-        match self.state {
-            RuntimeState::Idle => {
-                self.generation += 1;
-                let token = OperationToken {
-                    chat_id,
-                    generation: self.generation,
-                };
-                self.state = RuntimeState::Busy;
-                self.current_token = Some(token);
-                Some(token)
-            }
-            RuntimeState::Busy | RuntimeState::Closed => None,
+    /// Acquire the slot before marking busy. An unavailable connection leaves
+    /// both the slot and runtime unchanged, so a no-session action cannot wedge
+    /// the chat. The returned connection is exclusively leased to this token.
+    pub(super) fn begin(
+        &mut self,
+        slot: &mut Option<PiSession>,
+        chat_id: u64,
+        kind: OperationKind,
+    ) -> Option<(OperationToken, PiSession)> {
+        if self.state != RuntimeState::Idle {
+            return None;
         }
+        let session = slot.take()?;
+        self.generation += 1;
+        let token = OperationToken {
+            chat_id,
+            generation: self.generation,
+        };
+        self.state = RuntimeState::Busy;
+        self.current_token = Some(token);
+        Some((token, session))
     }
 
-    /// Settle an operation with the given token.
-    ///
-    /// Returns true if the settlement was accepted (token matched the current
-    /// operation), false if the token was stale or duplicate. The runtime
-    /// returns to Idle state on successful settlement, or Closed if the
-    /// operation failed and the connection must be reaped.
-    pub(super) fn settle(&mut self, token: OperationToken, success: bool) -> bool {
-        match self.current_token {
-            Some(current) if current == token => {
-                self.state = if success {
-                    RuntimeState::Idle
-                } else {
-                    RuntimeState::Closed
-                };
-                self.current_token = None;
-                true
-            }
-            _ => false,
+    /// Only the owning token may return the connection and release busy state.
+    /// A failed operation that reaped its connection settles Closed; a read
+    /// error that preserves its connection (statistics) settles Idle. A rejected
+    /// return stays with the caller so it can reap the child off the UI thread.
+    pub(super) fn settle(
+        &mut self,
+        slot: &mut Option<PiSession>,
+        token: OperationToken,
+        session: &mut Option<PiSession>,
+    ) -> bool {
+        if self.current_token != Some(token) {
+            return false;
         }
+        self.state = if session.is_some() {
+            RuntimeState::Idle
+        } else {
+            RuntimeState::Closed
+        };
+        *slot = session.take();
+        self.current_token = None;
+        true
     }
 
     /// Get the current state of the runtime.
@@ -155,6 +159,56 @@ impl ChatRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pi::{PiChecks, PiLaunch};
+    use std::{
+        path::PathBuf,
+        sync::atomic::{AtomicU64, Ordering},
+    };
+
+    // Only the external Pi executable is substituted. Runtime tests acquire and
+    // return real PiSession values through the same slot API as production.
+    struct Fixture(PathBuf);
+    impl Fixture {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            static NEXT: AtomicU64 = AtomicU64::new(0);
+            let path = std::env::temp_dir().join(format!(
+                "spi053-runtime-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            std::fs::create_dir(&path).unwrap();
+            let pi = path.join("pi");
+            std::fs::write(&pi, include_str!("../../tests/support/spi045_rpc.py")).unwrap();
+            std::fs::set_permissions(pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+            Self(path.canonicalize().unwrap())
+        }
+        fn session(&self) -> Option<PiSession> {
+            let checks = PiChecks::default();
+            let run = checks
+                .claim_run(&self.0, false)
+                .unwrap_or_else(|_| panic!("claim run"))
+                .unwrap();
+            let launch = PiLaunch::isolated(vec![
+                ("PATH".into(), self.0.as_os_str().to_owned()),
+                (
+                    "PI_CODING_AGENT_DIR".into(),
+                    self.0.join("agent").into_os_string(),
+                ),
+                ("HOME".into(), self.0.as_os_str().to_owned()),
+            ]);
+            Some(
+                launch
+                    .prepare(&run, None, None, None)
+                    .unwrap_or_else(|_| panic!("prepare fixture Pi")),
+            )
+        }
+    }
+    impl Drop for Fixture {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
 
     #[test]
     fn test_new_runtime_is_idle() {
@@ -166,11 +220,24 @@ mod tests {
     }
 
     #[test]
-    fn test_begin_returns_token_when_idle() {
+    fn no_connection_leaves_runtime_idle_and_generation_unchanged() {
         let mut runtime = ChatRuntime::new();
-        let token = runtime.begin(1, OperationKind::Copy);
-        assert!(token.is_some());
-        let token = token.unwrap();
+        let mut slot = None;
+        for kind in [OperationKind::Copy, OperationKind::Statistics] {
+            assert!(runtime.begin(&mut slot, 1, kind).is_none());
+            assert_eq!(runtime.state(), RuntimeState::Idle);
+            assert_eq!(runtime.generation, 0);
+            assert!(runtime.current_token().is_none());
+        }
+    }
+
+    #[test]
+    fn test_begin_returns_token_when_idle() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
+        let mut runtime = ChatRuntime::new();
+        let (token, _session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        assert!(slot.is_none());
         assert_eq!(token.chat_id, 1);
         assert_eq!(token.generation, 1);
         assert_eq!(runtime.state(), RuntimeState::Busy);
@@ -179,124 +246,142 @@ mod tests {
 
     #[test]
     fn test_begin_returns_none_when_busy() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        runtime.begin(1, OperationKind::Copy);
-        let token = runtime.begin(1, OperationKind::Statistics);
-        assert!(token.is_none());
+        let (token, _session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        // Even an accidentally populated slot cannot bypass the active lease.
+        slot = fixture.session();
+        assert!(
+            runtime
+                .begin(&mut slot, 1, OperationKind::Statistics)
+                .is_none()
+        );
+        assert!(slot.is_some());
+        assert_eq!(runtime.current_token(), Some(token));
     }
 
     #[test]
     fn test_settle_accepts_matching_token() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let token = runtime.begin(1, OperationKind::Copy).unwrap();
-        let accepted = runtime.settle(token, true);
-        assert!(accepted);
+        let (token, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        assert!(runtime.settle(&mut slot, token, &mut Some(session)));
+        assert!(slot.is_some());
         assert_eq!(runtime.state(), RuntimeState::Idle);
         assert!(runtime.current_token().is_none());
+        // The returned connection remains usable, not just present.
+        assert!(slot.as_mut().unwrap().session_info().is_ok());
     }
 
     #[test]
     fn test_settle_rejects_stale_token() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let token1 = runtime.begin(1, OperationKind::Copy).unwrap();
-        runtime.settle(token1, true);
-        let token2 = runtime.begin(1, OperationKind::Statistics).unwrap();
-        // Try to settle with the old token
-        let accepted = runtime.settle(token1, true);
-        assert!(!accepted);
-        assert_eq!(runtime.state(), RuntimeState::Busy);
+        let (token1, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        assert!(runtime.settle(&mut slot, token1, &mut Some(session)));
+        let (token2, session) = runtime
+            .begin(&mut slot, 1, OperationKind::Statistics)
+            .unwrap();
+        assert!(!runtime.settle(&mut slot, token1, &mut None));
+        assert!(runtime.is_busy());
+        assert_eq!(runtime.current_token(), Some(token2));
+        assert!(slot.is_none());
+        assert!(runtime.settle(&mut slot, token2, &mut Some(session)));
     }
 
     #[test]
     fn test_settle_rejects_duplicate_token() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let token = runtime.begin(1, OperationKind::Copy).unwrap();
-        let accepted1 = runtime.settle(token, true);
-        assert!(accepted1);
-        // Try to settle again with the same token
-        let accepted2 = runtime.settle(token, true);
-        assert!(!accepted2);
+        let (token, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        assert!(runtime.settle(&mut slot, token, &mut Some(session)));
+        assert!(!runtime.settle(&mut slot, token, &mut None));
+        assert!(slot.as_mut().unwrap().session_info().is_ok());
+        assert_eq!(runtime.state(), RuntimeState::Idle);
     }
 
     #[test]
     fn test_settle_failure_marks_closed() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let token = runtime.begin(1, OperationKind::Copy).unwrap();
-        let accepted = runtime.settle(token, false);
-        assert!(accepted);
-        assert_eq!(runtime.state(), RuntimeState::Closed);
+        let (token, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        drop(session);
+        assert!(runtime.settle(&mut slot, token, &mut None));
         assert!(runtime.is_closed());
+        assert!(!runtime.is_busy());
+        // Closed is enforced even if someone supplies another connection.
+        slot = fixture.session();
+        assert!(runtime.begin(&mut slot, 1, OperationKind::Copy).is_none());
+        assert!(slot.is_some());
     }
 
     #[test]
     fn test_generation_increments_monotonically() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let token1 = runtime.begin(1, OperationKind::Copy).unwrap();
-        assert_eq!(token1.generation, 1);
-        runtime.settle(token1, true);
-        let token2 = runtime.begin(1, OperationKind::Statistics).unwrap();
-        assert_eq!(token2.generation, 2);
-        runtime.settle(token2, true);
-        let token3 = runtime.begin(1, OperationKind::Copy).unwrap();
-        assert_eq!(token3.generation, 3);
+        for generation in 1..=3 {
+            let (token, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+            assert_eq!(token.generation, generation);
+            assert!(runtime.settle(&mut slot, token, &mut Some(session)));
+        }
     }
 
     #[test]
     fn test_delayed_completion_after_chat_switch() {
-        // Simulate: chat 1 begins copy, user switches to chat 2, chat 1 settles.
-        // The token must still identify chat 1, not the currently selected chat.
-        let mut runtime1 = ChatRuntime::new();
-        let mut runtime2 = ChatRuntime::new();
-        let token1 = runtime1.begin(1, OperationKind::Copy).unwrap();
-        let token2 = runtime2.begin(2, OperationKind::Copy).unwrap();
-        // Both chats are busy with their own operations.
-        assert!(runtime1.is_busy());
-        assert!(runtime2.is_busy());
-        // Chat 1 settles (delayed completion after user switched away).
-        let accepted = runtime1.settle(token1, true);
-        assert!(accepted);
+        let fixture = Fixture::new();
+        let (mut slot1, mut slot2) = (fixture.session(), fixture.session());
+        let (mut runtime1, mut runtime2) = (ChatRuntime::new(), ChatRuntime::new());
+        let (token1, session1) = runtime1.begin(&mut slot1, 1, OperationKind::Copy).unwrap();
+        let (token2, session2) = runtime2.begin(&mut slot2, 2, OperationKind::Copy).unwrap();
+        assert!(!runtime2.settle(&mut slot2, token1, &mut None));
+        assert!(runtime1.settle(&mut slot1, token1, &mut Some(session1)));
         assert!(!runtime1.is_busy());
-        // Chat 2 is still busy with its own operation.
         assert!(runtime2.is_busy());
-        // Chat 2 settles independently.
-        let accepted = runtime2.settle(token2, true);
-        assert!(accepted);
-        assert!(!runtime2.is_busy());
+        assert!(slot1.is_some());
+        assert!(slot2.is_none());
+        assert!(runtime2.settle(&mut slot2, token2, &mut Some(session2)));
     }
 
     #[test]
     fn test_dialog_dismissal_while_pending_does_not_affect_runtime() {
-        // Simulate: statistics dialog opens, user dismisses it, but the
-        // background operation continues and settles independently.
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let token = runtime.begin(1, OperationKind::Statistics).unwrap();
+        let (token, session) = runtime
+            .begin(&mut slot, 1, OperationKind::Statistics)
+            .unwrap();
+        // Dismissal is UI-only; it cannot return the leased connection.
         assert!(runtime.is_busy());
-        // Dialog dismissal does not settle the operation; it continues.
-        // The runtime remains busy until the background work completes.
-        assert!(runtime.is_busy());
-        // Background work completes and settles.
-        let accepted = runtime.settle(token, true);
-        assert!(accepted);
+        assert!(slot.is_none());
+        assert!(runtime.settle(&mut slot, token, &mut Some(session)));
         assert!(!runtime.is_busy());
+        assert!(slot.is_some());
     }
 
     #[test]
     fn test_rejected_stale_tokens_do_not_affect_newer_operation() {
-        // Simulate: chat begins copy, settles, begins statistics.
-        // A stale settlement attempt with the old copy token must not
-        // affect the newer statistics operation.
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
         let mut runtime = ChatRuntime::new();
-        let copy_token = runtime.begin(1, OperationKind::Copy).unwrap();
-        runtime.settle(copy_token, true);
-        let stats_token = runtime.begin(1, OperationKind::Statistics).unwrap();
-        // Try to settle with the stale copy token.
-        let accepted = runtime.settle(copy_token, true);
-        assert!(!accepted);
-        // The statistics operation is still busy.
+        let (copy, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        assert!(runtime.settle(&mut slot, copy, &mut Some(session)));
+        let (stats, session) = runtime
+            .begin(&mut slot, 1, OperationKind::Statistics)
+            .unwrap();
+        // An obsolete returned connection must not overwrite the newer lease.
+        let mut obsolete_session = fixture.session();
+        assert!(!runtime.settle(&mut slot, copy, &mut obsolete_session));
+        assert!(obsolete_session.is_some());
         assert!(runtime.is_busy());
-        // The statistics operation settles correctly.
-        let accepted = runtime.settle(stats_token, true);
-        assert!(accepted);
-        assert!(!runtime.is_busy());
+        assert!(slot.is_none());
+        assert_eq!(runtime.current_token(), Some(stats));
+        assert!(runtime.settle(&mut slot, stats, &mut Some(session)));
+        assert!(slot.as_mut().unwrap().session_info().is_ok());
     }
 }
