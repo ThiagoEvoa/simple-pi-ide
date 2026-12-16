@@ -1737,6 +1737,9 @@ impl RootView {
     ///   project instead of inserting an indistinguishable duplicate;
     /// - any other directory is inserted under its basename and selected.
     pub fn add_project(&mut self, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("addition", cx) {
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1765,6 +1768,9 @@ impl RootView {
     /// Metadata-only compatibility hook. The sidebar action instead asks for
     /// confirmation and deletes the project's sessions before removing its entry.
     pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("removal", cx) {
+            return;
+        }
         self.forget_project_entry(path, cx);
         self.pending_project_removals.remove(path);
         let _ = self.save_project_metadata(cx);
@@ -1806,6 +1812,9 @@ impl RootView {
     /// Adds the chosen directory as a project, or selects the existing
     /// project when the same directory is picked again.
     fn insert_or_select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("addition", cx) {
+            return;
+        }
         // Canonicalize so equivalent paths (symlinks, trailing slashes)
         // resolve to the same project; keep the given path when
         // canonicalization fails.

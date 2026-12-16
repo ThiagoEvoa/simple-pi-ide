@@ -1423,3 +1423,159 @@ async fn spi060_protected_project_add_and_quit_never_acknowledge_an_unsubmitted_
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
+
+#[gpui::test]
+async fn spi060_late_picker_and_public_mutations_are_rejected_after_quit_barrier(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let late = fixture.root().join("late-project");
+    std::fs::create_dir(&late).unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.project_writer.clone())
+        .unwrap();
+    let initial_save = state_writer::tests::gate(&writer);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx);
+    // Leave the actual native path-prompt callback pending across Quit's
+    // revision barrier, rather than calling an insertion helper ourselves.
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    let (cleanup_done, cleanup_pending) = futures::channel::oneshot::channel();
+    window
+        .update(cx, |root, _, _| {
+            assert!(!root.pi_checks.is_closed());
+            root.quit_dialog.as_mut().unwrap().cleanup_gate = Some(cleanup_pending);
+        })
+        .unwrap();
+    initial_save.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    assert!(tree(cx, *window).contains("Closing Pi conversations"));
+    let baseline = std::fs::read(state.join("projects.json")).unwrap();
+    let revision = writer.revision();
+    // Any incorrectly admitted late save would now be both held and destined
+    // to fail. Rejection must leave the acknowledged snapshot untouched.
+    let late_save = state_writer::tests::gate(&writer);
+    std::fs::remove_file(state.join("projects.json")).unwrap();
+    std::fs::create_dir(state.join("projects.json")).unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![late.clone()]));
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert_eq!(
+                root.projects.len(),
+                1,
+                "late picker must not accept an unsavable project"
+            );
+            assert_eq!(root.projects[0].path, owner);
+        })
+        .unwrap();
+    assert!(tree(cx, *window).contains("Project addition was not accepted"));
+    window
+        .update(cx, |root, _, cx| {
+            root.remove_project(&owner, cx);
+            root.show_project_delete(&owner, cx);
+            let _ = root.save_project_metadata(cx);
+            root.add_project(cx);
+            assert_eq!(root.projects.len(), 1);
+            assert!(root.delete_dialog.is_none());
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    assert_eq!(writer.revision(), revision);
+    std::fs::remove_dir(state.join("projects.json")).unwrap();
+    std::fs::write(state.join("projects.json"), &baseline).unwrap();
+    let _ = late_save.send(());
+    cleanup_done.send(()).unwrap();
+    settle(cx, &mut vctx);
+    assert_eq!(
+        std::fs::read(state.join("projects.json")).unwrap(),
+        baseline
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_failed_quit_keeps_picker_admissions_and_stay_open_recovery_usable(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let other = fixture.root().join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx);
+    let file = state.join("projects.json");
+    let baseline = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    window
+        .update(cx, |root, _, cx| {
+            root.remove_project(&owner, cx);
+            root.add_project(cx);
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save project changes."));
+    // An unsuccessful barrier must NOT close admissions or strand recovery.
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(!root.pi_checks.is_closed());
+            assert_eq!(root.projects.len(), 1);
+            assert_eq!(root.projects[0].path, other);
+        })
+        .unwrap();
+    vctx.simulate_keystrokes("tab enter"); // actual Stay Open action
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.quit_dialog.is_none()))
+        .unwrap();
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, baseline).unwrap();
+    click(&mut vctx, "retry-project-save");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Project changes saved."));
+    let saved = crate::local_state::load_projects(&file);
+    assert_eq!(saved.records.len(), 1);
+    assert_eq!(saved.records[0].path, other.to_string_lossy());
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}

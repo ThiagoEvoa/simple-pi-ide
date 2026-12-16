@@ -21,6 +21,9 @@ impl RootView {
     }
 
     pub(in crate::app) fn show_project_delete(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("deletion", cx) {
+            return;
+        }
         if self.delete_dialog.is_some() {
             return;
         }
@@ -94,6 +97,9 @@ impl RootView {
     }
 
     pub(super) fn confirm_project_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("deletion", cx) {
+            return;
+        }
         let Some(dialog) = &self.delete_dialog else {
             return;
         };

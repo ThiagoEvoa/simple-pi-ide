@@ -1802,6 +1802,18 @@ separate: if an unsaved project does not survive an abrupt exit, re-adding its
 original folder makes any independently saved drafts reachable again. Quit does
 not report success or close normally when required metadata cannot be saved.
 
+The final successful revision check and `begin_shutdown` close project mutation
+admissions together on the foreground thread, before asynchronous child cleanup.
+A folder picker that resolves **after** this boundary is explicitly rejected:
+it cannot insert/select a project or submit a new save. The closing status and
+stderr report that the addition was not accepted and can be retried after
+reopening. New Add Project, public metadata-only removal, cascade confirmation,
+and project Retry callbacks also reject work after admissions close. Selections
+received **before** that boundary are still accepted and covered by the latest
+revision barrier. Failed saves do not close admissions: Stay Open and Retry
+remain usable, including a pending picker response. The app-quit cleanup hook
+is only a fallback, not the normal-exit durability guarantee.
+
 Cascade outcomes remain distinct: incomplete Trash retains the remaining
 histories/drafts; failed draft deletion retains recoverable drafts; acknowledged
 draft deletion followed by failed project metadata retains an **empty project
@@ -1826,7 +1838,11 @@ change durability guarantee.
 
 Verification: `cargo test --locked --lib spi060` uses one-shot-held old/latest
 writes for rapid add/remove/re-add, navigation and standalone draft independence,
-latest-revision Quit, a cascade draft barrier plus late picker results, and a
+latest-revision Quit, a held child-cleanup completion with the actual pending
+path-prompt callback delivered after Quit's final revision check (and a held,
+unwritable project store), rejection of public mutation/Retry callbacks after
+shutdown, failed-Quit Stay Open/picker/Retry recovery, a cascade draft barrier
+plus late picker results, and a
 controlled ENOSPC filesystem seam with unchanged durable baseline and latest
 Retry, plus protected-store repair/Retry/Quit without a false acknowledgment. Behavior filters `spi060`, `project_delete`, project restart/remove and
 standalone Chat exercise user-visible failure/Retry, reopened unselected state,

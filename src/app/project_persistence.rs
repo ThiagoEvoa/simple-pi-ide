@@ -28,6 +28,9 @@ impl RootView {
     /// Returns the submitted revision, not a durable acknowledgment: the
     /// observer (or a durability-sensitive caller) must await its flush.
     pub(super) fn save_project_metadata(&mut self, cx: &mut Context<Self>) -> Result<u64, ()> {
+        if self.reject_project_change_during_shutdown("save request", cx) {
+            return Err(());
+        }
         self.project_save_generation += 1;
         let generation = self.project_save_generation;
         if self.project_restore_failed {

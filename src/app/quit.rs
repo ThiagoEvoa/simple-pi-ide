@@ -8,8 +8,11 @@ gpui::actions!(app, [Quit]);
 
 #[derive(Default)]
 pub(super) struct QuitDialog {
+    #[cfg(test)]
+    pub(super) cleanup_gate: Option<futures::channel::oneshot::Receiver<()>>,
     stopping: bool,
     saving_drafts: bool,
+    rejected_project_change: Option<String>,
     failures: Vec<String>,
     pending: Vec<String>,
     // Retain forks present when Quit was requested, including those that
@@ -18,6 +21,28 @@ pub(super) struct QuitDialog {
 }
 
 impl RootView {
+    /// begin_shutdown is the admission boundary shared with child producers.
+    /// Before it, Quit loops over all accepted project revisions and can still
+    /// fail back to Stay Open/Retry. After it, no new project intent is accepted.
+    pub(super) fn reject_project_change_during_shutdown(
+        &mut self,
+        operation: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.pi_checks.is_closed() {
+            return false;
+        }
+        let notice = format!(
+            "Project {operation} was not accepted because the app is closing. Reopen the app to try again. Previously saved projects are unchanged."
+        );
+        eprintln!("{notice}");
+        if let Some(dialog) = &mut self.quit_dialog {
+            dialog.rejected_project_change = Some(notice);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn request_quit(&mut self, cx: &mut Context<Self>) {
         // A project cascade can include unopened histories and no live chats.
         // Do not tear down the window between Trash and durable metadata saves.
@@ -105,6 +130,8 @@ impl RootView {
                         return Some(false);
                     }
                     this.finish_saved_project_removals(cx);
+                    // No foreground producer may mutate project intent after
+                    // this final revision check, including a pending picker.
                     this.pi_checks.begin_shutdown();
                     cx.notify();
                     Some(true)
@@ -117,7 +144,19 @@ impl RootView {
             }
             let checks = this.update(cx, |this, _| this.pi_checks.clone()).ok();
             if let Some(checks) = checks {
-                cx.background_executor().spawn(async move { checks.shutdown() }).await;
+                #[cfg(test)]
+                let cleanup_gate = this.update(cx, |this, _| {
+                    this.quit_dialog.as_mut().and_then(|dialog| dialog.cleanup_gate.take())
+                }).ok().flatten();
+                cx.background_executor().spawn(async move {
+                    checks.shutdown();
+                    // Control the cleanup-completion boundary, not a timer or
+                    // a replacement for the production shutdown/save path.
+                    #[cfg(test)]
+                    if let Some(gate) = cleanup_gate {
+                        let _ = gate.await;
+                    }
+                }).await;
                 cx.update(|cx| {
                     #[cfg(target_os = "macos")]
                     native::allow_termination();
@@ -314,9 +353,14 @@ impl RootView {
                     div()
                         .id("quit-status")
                         .role(gpui::Role::Status)
-                        .child(text!(
-                            "Closing Pi conversations — waiting for owned children to exit…"
-                        )),
+                        .child(text!(format!(
+                            "Closing Pi conversations — waiting for owned children to exit…{}",
+                            self.quit_dialog
+                                .as_ref()
+                                .and_then(|dialog| dialog.rejected_project_change.as_deref())
+                                .map(|notice| format!("\n{notice}"))
+                                .unwrap_or_default()
+                        ))),
                 )
                 .into_any_element();
         }
