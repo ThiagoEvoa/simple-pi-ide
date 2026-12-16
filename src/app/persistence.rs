@@ -4,12 +4,19 @@ use crate::local_state::{self, StoredDraft};
 use crate::pi::SavedSession;
 use std::sync::atomic::AtomicBool;
 
-#[derive(Default)]
 pub(super) struct DraftStore {
-    latest: Mutex<Vec<u8>>,
-    writer: Mutex<()>,
+    pub(super) writer: Arc<super::draft_writer::DraftWriter>,
     // Never replace an unreadable/corrupt store with a partial restoration.
     restore_failed: AtomicBool,
+}
+
+impl DraftStore {
+    pub(super) fn new(state: &Path, executor: gpui::BackgroundExecutor) -> Self {
+        Self {
+            writer: super::draft_writer::DraftWriter::new(state.join("drafts.json"), executor),
+            restore_failed: AtomicBool::new(false),
+        }
+    }
 }
 
 pub(super) type DraftBytes = Arc<DraftStore>;
@@ -19,24 +26,14 @@ pub(super) enum SidebarSession<'a> {
     Saved(usize, &'a SavedSession),
 }
 
-pub(super) fn write_drafts(state: &Path, latest: &DraftBytes) -> Result<(), ()> {
-    // The quit hook awaits a final flush. Pending writers take this same lock.
+pub(super) async fn write_drafts(latest: &DraftBytes, revision: u64) -> Result<(), ()> {
     if latest
         .restore_failed
         .load(std::sync::atomic::Ordering::Acquire)
     {
         return Err(());
     }
-    let _writer = latest.writer.lock().unwrap();
-    // Do not hold the UI snapshot lock during disk I/O.
-    let bytes = latest.latest.lock().unwrap().clone();
-    if bytes.is_empty() {
-        return Ok(());
-    }
-    let result = local_state::atomic_replace(&state.join("drafts.json"), &bytes);
-    result.map_err(|error| {
-        eprintln!("Could not save chat drafts: {error}");
-    })
+    latest.writer.flush(revision).await.map(|_| ())
 }
 
 impl RootView {
@@ -83,7 +80,7 @@ impl RootView {
         }
     }
 
-    pub(super) fn cache_drafts(&self) -> bool {
+    pub(super) fn draft_snapshot(&self) -> Vec<StoredDraft> {
         let mut rows = Vec::new();
         for (project, chats) in &self.chats {
             for chat in chats
@@ -106,40 +103,17 @@ impl RootView {
                 ));
             }
         }
-        // Stable ordering prevents unrelated UI notifications from writing.
+        // Stable ordering keeps durable captures comparable across map iteration.
         rows.sort_by_key(|(id, _)| *id);
-        let rows: Vec<_> = rows.into_iter().map(|(_, record)| record).collect();
-        let bytes = local_state::encode(&rows).expect("JSON draft records");
-        let mut pending = self.draft_bytes.latest.lock().unwrap();
-        if *pending == bytes {
-            return false;
-        }
-        *pending = bytes;
-        true
+        rows.into_iter().map(|(_, record)| record).collect()
     }
 
-    pub(super) fn watch_drafts(&self, cx: &mut Context<Self>) {
-        let latest = self.draft_bytes.clone();
-        cx.observe(&cx.entity(), move |this, _, cx| {
-            if latest
-                .restore_failed
-                .load(std::sync::atomic::Ordering::Acquire)
-            {
-                return;
-            }
-            if !this.cache_drafts() {
-                return;
-            }
-            let latest = latest.clone();
-            let state = this.state_dir.clone();
-            cx.background_spawn(async move {
-                // Serialize writers and read the newest snapshot under the same
-                // lock, so a delayed task cannot overwrite newer input.
-                let _ = write_drafts(&state, &latest);
-            })
-            .detach();
-        })
-        .detach();
+    /// Explicit durable mutation boundary; never called by render observation.
+    pub(super) fn cache_drafts(&self) -> u64 {
+        if self.drafts_unavailable() {
+            return self.draft_bytes.writer.revision();
+        }
+        self.draft_bytes.writer.submit(self.draft_snapshot())
     }
 
     pub(super) fn discover_sidebar_sessions(&mut self, project: PathBuf, cx: &mut Context<Self>) {

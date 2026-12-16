@@ -1704,3 +1704,68 @@ atomic-publish failure/retry, and original-byte preservation. The shared
 `bash scripts/fast-checks.sh` remains the required scripted gate. Scripted GPUI
 coverage does not establish native AppKit, actual-Pi, clipboard, VoiceOver, or
 packaged-runtime success.
+
+## SPI-059 — revision-aware draft scheduling
+
+Draft autosave is triggered by durable mutations, not RootView notifications.
+The mutation inventory is:
+
+| Producer | Durable capture |
+| --- | --- |
+| New project/standalone chat | New unsent row, before working-context preparation |
+| Composer native/IME insertion, replacement and deletion | Updated text |
+| Slash command/picker consumption and Copy | Cleared command draft |
+| Working-context completion/retry | Effective cwd, or `null` for incomplete/error setup (unchanged v1 schema) |
+| Send/history adoption, failed-acceptance recovery | Draft-to-history removal or recovered unsent text |
+| Rename/fork settlement | Updated title/history identity, including uncertain fork recovery |
+| Confirmed draft deletion / project cascade | Pending deletion excluded, retained through subsequent captures |
+| Failed deletion | Explicit recovery capture after restoring the retained chat's flags |
+| Normal Quit | Final coherent capture and revision-specific barrier |
+
+Focus, hover, scroll, selection, sidebar discovery, stream tokens and ordinary
+render notifications do not capture or encode drafts. Captures contain owned
+`StoredDraft` values sorted by runtime chat ID; schema v1 and legacy-read safety
+remain unchanged. Equal captures do not create a revision or rewrite the file.
+
+Each store owns one background-executor drain job and one replaceable latest
+snapshot. The job holds at most its in-flight capture plus that mailbox; edits
+while it is queued/in flight replace obsolete pending work instead of spawning
+more jobs. Encoding and the existing private, synced temporary-file/atomic-rename
+operation run off the UI. No debounce timer is needed: queued/in-flight work is
+the coalescing window. A global store revision captures all chats coherently;
+it is not a Pi/session generation and is not stored in the disk schema.
+
+`flush(r)` returns an acknowledgment only after a successful atomic replacement
+at revision `>= r`. Duplicate/concurrent flushes share the owned writer and do
+not rewrite an acknowledged revision. Dropping a flush future cancels only its
+acknowledgment, not the save. Failed writes leave the durable revision unchanged,
+fail pending acknowledgments, retain the newest dirty capture, and stop (no
+retry spin). A subsequent durable mutation or explicit flush retries it.
+Ordinary autosave failures are logged; failed deletion and Quit also expose
+recovery in the UI.
+
+Deletion keeps the chat in its deleting state until its flush succeeds. All
+newer captures exclude that chat, so an unrelated chat update cannot resurrect
+it or falsely satisfy the deletion barrier. Only after a failed acknowledgment
+may the UI restore the retained draft and publish a recovery revision. Project
+cascades await draft removal before saving project-list removal; partial Trash
+outcomes retain the existing recovery behavior.
+
+Normal Quit first waits for the latest required draft revision, rechecking for
+working-context completions while pending, then closes Pi admissions and awaits
+owned child cleanup. A failed/protected draft store keeps the app open with
+Stay Open/retry recovery rather than reporting save success. Late preparation
+results are not adopted after shutdown admissions close. The application quit
+hook retains a final flush as a fallback; the writer's owned job can outlive the
+view, but abrupt process termination is not a per-keystroke durability guarantee.
+Storage ownership/locks are separate from the process registry, and no mailbox
+lock crosses disk work or a UI callback.
+
+Verification uses disposable real storage and one-shot gates at the writer IO
+seam: 1,000 queued edits/two chats, held old/new writes, deletion plus another
+chat's edit and restart, duplicate/simultaneous flushes, invalid future targets,
+failed rename/retry, canceled acknowledgment, and Quit pending/failure/retry.
+Test-only persisted-revision instrumentation checks coalescing/duplicate-write
+bounds alongside reopened state. Scripted GPUI close/reopen is exercised; native
+AppKit close/relaunch, packaged runtime, VoiceOver and actual-provider Pi are not
+established by these checks.

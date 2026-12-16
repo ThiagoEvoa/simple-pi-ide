@@ -22,6 +22,14 @@ impl RootView {
         }
         chat.message.clear();
         chat.slash = slash::Chooser::default();
+        self.cache_drafts();
+        let chat = self
+            .chats
+            .get_mut(&project)
+            .unwrap()
+            .iter_mut()
+            .find(|c| c.id == id)
+            .unwrap();
         if chat.chat_runtime.is_closed() {
             chat.session_notice = Some("Could not read the last assistant response from Pi: the connection is closed. Reopen this saved session. The system clipboard is unchanged.".to_owned());
             cx.notify();

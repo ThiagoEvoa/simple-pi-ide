@@ -167,6 +167,7 @@ impl RootView {
             // command text. Shares the keyboard session-discovery operation.
             chat.message.clear();
             chat.slash = Chooser::default();
+            self.cache_drafts();
             window.dispatch_action(Box::new(BrowseSavedSessions), cx);
             return;
         }
@@ -179,6 +180,7 @@ impl RootView {
                 // command text.
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 if command == "/name" {
                     // Exactly the sidebar Rename chat operation, with its own
                     // availability rules; nothing is renamed before confirmation.
@@ -214,6 +216,7 @@ impl RootView {
                 // operation; canceling never changes the history position.
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 self.show_tree(cx);
             } else {
                 // The unavailable explanation follows the existing
@@ -237,6 +240,7 @@ impl RootView {
             if chat.session.is_some() && !chat.chat_runtime.is_closed() {
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 self.show_compact(window, cx);
             } else {
                 chat.slash.notice = Some("/compact is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent.".to_owned());
@@ -249,6 +253,7 @@ impl RootView {
             // owns the flow, and activating never sends the command text.
             chat.message.clear();
             chat.slash = Chooser::default();
+            self.cache_drafts();
             // Exactly the same quit action as the application menu, including
             // its active-run safeguards; an idle-only quit is the menu path too.
             self.request_quit(cx);
@@ -264,6 +269,7 @@ impl RootView {
                 // canceling never creates a session or changes the source.
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 if command == "/clone" {
                     self.show_clone(cx);
                 } else {
@@ -294,6 +300,7 @@ impl RootView {
         }
         chat.message.clear();
         chat.slash = Chooser::default();
+        self.cache_drafts();
         // Exactly the same operation as the sidebar New Chat control, not a second implementation.
         self.new_chat(cx);
         window.focus(&self.composer_focus, cx);
@@ -326,6 +333,7 @@ impl RootView {
         {
             chat.message.clear();
             chat.slash = Chooser::default();
+            self.cache_drafts();
             self.reset_composer_selection();
             window.notify_text_input_changed(&self.composer_focus);
         }

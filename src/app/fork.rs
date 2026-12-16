@@ -297,6 +297,7 @@ impl RootView {
                 if close && this.fork_dialog.as_ref().is_some_and(|d| d.token == Some(token)) {
                     this.fork_dialog = None;
                 }
+                this.cache_drafts();
                 cx.notify();
             });
             cx.background_executor().spawn(async move { drop(session) }).await;

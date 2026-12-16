@@ -1010,3 +1010,199 @@ async fn canceled_quit_releases_the_loop_without_disturbing_the_run(cx: &mut Tes
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
+
+#[gpui::test]
+async fn spi059_notifications_do_not_dirty_drafts_and_quit_waits_for_last_edit(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.draft_bytes.writer.clone())
+        .unwrap();
+    let before = writer.revision();
+    let original = std::fs::read(state.join("drafts.json")).unwrap();
+    for _ in 0..100 {
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+    }
+    settle(cx, &mut vctx);
+    assert_eq!(writer.revision(), before);
+    assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
+    let release = draft_writer::tests::gate(&writer);
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("last edited draft 漢🙂");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Saving chat drafts"));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
+    release.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    let rows = crate::local_state::load_drafts(&state.join("drafts.json")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message, "last edited draft 漢🙂");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi059_quit_failed_save_keeps_recovery_open_and_retry_saves_before_shutdown(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let file = state.join("drafts.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("recover after storage failure");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save chat drafts"));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    vctx.simulate_keystrokes("tab enter");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *window),
+        "recover after storage failure"
+    ));
+    std::fs::remove_dir(&file).unwrap();
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    assert_eq!(
+        crate::local_state::load_drafts(&file).unwrap()[0].message,
+        "recover after storage failure"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi059_pending_deletion_and_other_draft_edit_survive_coalescing_and_restart(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch.clone(), cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("Keep this draft");
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.draft_bytes.writer.clone())
+        .unwrap();
+    let release = draft_writer::tests::gate(&writer);
+    click(&mut vctx, "delete-session");
+    settle(cx, &mut vctx);
+    click(&mut vctx, "confirm-delete");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.delete_dialog.is_some());
+            assert!(
+                root.chats
+                    .values()
+                    .flatten()
+                    .find(|chat| chat.id == 1)
+                    .unwrap()
+                    .chat_runtime
+                    .is_deleting()
+            );
+            assert!(root.chats.values().flatten().any(|chat| chat.id == 1));
+            // Controlled interleaving at the production editor boundary. The UI
+            // modal prevents new gestures, but another producer can still complete.
+            root.selected_chat = Some((root.chat_group.path.clone(), 0));
+            root.reset_composer_selection();
+            root.replace_composer_text(None, " — concurrent edit")
+                .unwrap();
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.delete_dialog.is_none());
+            assert!(!root.chats.values().flatten().any(|chat| chat.id == 1));
+        })
+        .unwrap();
+    let rows = crate::local_state::load_drafts(&state.join("drafts.json")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message, "Keep this draft — concurrent edit");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "unsent-chat-0");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *reopened),
+        "Keep this draft — concurrent edit"
+    ));
+    assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
