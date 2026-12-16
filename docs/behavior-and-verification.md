@@ -1769,3 +1769,85 @@ Test-only persisted-revision instrumentation checks coalescing/duplicate-write
 bounds alongside reopened state. Scripted GPUI close/reopen is exercised; native
 AppKit close/relaunch, packaged runtime, VoiceOver and actual-provider Pi are not
 established by these checks.
+
+## SPI-060 — acknowledged asynchronous project metadata
+
+The project mutation/durability inventory is:
+
+| Producer | Snapshot / acknowledgment policy |
+| --- | --- |
+| Folder-picker result inserting a canonical project | Capture ordered projects; queue a background save; select immediately as runtime-only state |
+| Picker cancel / duplicate canonical path / permanent Chat | No metadata change or new save; retain existing navigation behavior |
+| Public metadata-only `remove_project` | Forget metadata immediately, capture the remainder; never touch files, worktrees, histories or drafts |
+| Confirmed sidebar cascade | Trash first; await draft deletion acknowledgment; then capture the **current** project list excluding the deleted project |
+| Retry project changes / cascade metadata-only retry | Flush latest retained project intent, not an old captured list |
+| Normal Quit / titlebar close / native termination guard | Flush required latest draft **and** project revisions; recheck revisions before closing admissions |
+
+Project snapshots use the same `StateWriter<T>` bounded mailbox/drain algorithm
+as drafts, with independent typed `StoredProject`/`StoredDraft` file owners. No
+second scheduling framework, disk schema, debounce timer or foreground JSON
+encoding/fsync is introduced. One owner serializes all ordinary and cascading
+project writes in this app window; at most an in-flight capture and the latest
+pending capture need encoding. Completion observers are generation-checked;
+old acknowledgments cannot mark a newer intent saved or alter selection by an
+outdated list index. Equal snapshots share revisions, including Retry. All
+runtime list cleanup uses canonical project paths, not captured indices.
+
+The sidebar shows `Saving project changes… Not yet confirmed saved.`,
+`Project changes saved.`, or `Project changes not saved.` with keyboard/click
+Retry. A failed addition stays visible and usable in memory (including its
+project-scoped drafts), but is **not** promised to survive restart. Retry uses
+the latest ordered list, including intervening adds/removes. Draft storage is
+separate: if an unsaved project does not survive an abrupt exit, re-adding its
+original folder makes any independently saved drafts reachable again. Quit does
+not report success or close normally when required metadata cannot be saved.
+
+The final successful revision check and `begin_shutdown` close project mutation
+admissions together on the foreground thread, before asynchronous child cleanup.
+A folder picker that resolves **after** this boundary is explicitly rejected:
+it cannot insert/select a project or submit a new save. The closing status and
+stderr report that the addition was not accepted and can be retried after
+reopening. New Add Project, public metadata-only removal, cascade confirmation,
+and project Retry callbacks also reject work after admissions close. Selections
+received **before** that boundary are still accepted and covered by the latest
+revision barrier. Failed saves do not close admissions: Stay Open and Retry
+remain usable, including a pending picker response. The app-quit cleanup hook
+is only a fallback, not the normal-exit durability guarantee.
+
+Cascade outcomes remain distinct: incomplete Trash retains the remaining
+histories/drafts; failed draft deletion retains recoverable drafts; acknowledged
+draft deletion followed by failed project metadata retains an **empty project
+pending removal**. That entry cannot accept new drafts/resumes until the removal
+is resolved. Its failed dialog, sidebar Retry, a subsequent metadata save, or
+Quit can finish the pending metadata intent. Retrying this last phase never
+rediscovers or re-Trashes histories (including new external histories created
+since the initial deletion). Cancelling the dialog does not undo completed
+external effects or discard the pending metadata intent. Project/worktree files
+remain unchanged. A late folder-picker completion is included in the current
+snapshot rather than overwritten by a pre-cascade captured list.
+
+Failed publishes keep the previous complete file and latest dirty in-memory
+snapshot; no automatic retry loop or corrupt-file repair is added. Legacy
+arrays, tolerant malformed-project entries, unknown-field/future-version
+protection, and repair-then-restart policy remain as documented above. Back up
+protected originals before repair. The shared writer does **not** solve
+cross-process last-writer-wins: simultaneous app instances can still overwrite
+each other's whole project lists. There is no hidden single-instance policy,
+merge algorithm or cross-process lock. Abrupt termination is not an unsaved
+change durability guarantee.
+
+Verification: `cargo test --locked --lib spi060` uses one-shot-held old/latest
+writes for rapid add/remove/re-add, navigation and standalone draft independence,
+latest-revision Quit, a held child-cleanup completion with the actual pending
+path-prompt callback delivered after Quit's final revision check (and a held,
+unwritable project store), rejection of public mutation/Retry callbacks after
+shutdown, failed-Quit Stay Open/picker/Retry recovery, a cascade draft barrier
+plus late picker results, and a
+controlled ENOSPC filesystem seam with unchanged durable baseline and latest
+Retry, plus protected-store repair/Retry/Quit without a false acknowledgment. Behavior filters `spi060`, `project_delete`, project restart/remove and
+standalone Chat exercise user-visible failure/Retry, reopened unselected state,
+all cascade partial outcomes, metadata-only retries preserving later external
+histories, and unchanged project/worktree files. Full library/behavior suites and
+`bash scripts/fast-checks.sh` are the scripted gate. These are GPUI test-context
+and disposable-storage checks, not native AppKit, VoiceOver, actual-provider Pi
+or packaged-runtime verification. CLI/packaging interfaces are unchanged.

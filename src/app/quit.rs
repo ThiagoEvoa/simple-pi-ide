@@ -8,8 +8,11 @@ gpui::actions!(app, [Quit]);
 
 #[derive(Default)]
 pub(super) struct QuitDialog {
+    #[cfg(test)]
+    pub(super) cleanup_gate: Option<futures::channel::oneshot::Receiver<()>>,
     stopping: bool,
     saving_drafts: bool,
+    rejected_project_change: Option<String>,
     failures: Vec<String>,
     pending: Vec<String>,
     // Retain forks present when Quit was requested, including those that
@@ -18,6 +21,28 @@ pub(super) struct QuitDialog {
 }
 
 impl RootView {
+    /// begin_shutdown is the admission boundary shared with child producers.
+    /// Before it, Quit loops over all accepted project revisions and can still
+    /// fail back to Stay Open/Retry. After it, no new project intent is accepted.
+    pub(super) fn reject_project_change_during_shutdown(
+        &mut self,
+        operation: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.pi_checks.is_closed() {
+            return false;
+        }
+        let notice = format!(
+            "Project {operation} was not accepted because the app is closing. Reopen the app to try again. Previously saved projects are unchanged."
+        );
+        eprintln!("{notice}");
+        if let Some(dialog) = &mut self.quit_dialog {
+            dialog.rejected_project_change = Some(notice);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn request_quit(&mut self, cx: &mut Context<Self>) {
         // A project cascade can include unopened histories and no live chats.
         // Do not tear down the window between Trash and durable metadata saves.
@@ -66,6 +91,7 @@ impl RootView {
         let generation = self.quit_generation;
         self.cache_drafts();
         let drafts = self.draft_bytes.clone();
+        let projects = self.project_writer.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             // Working-context completions can still arrive while the save is
@@ -73,7 +99,9 @@ impl RootView {
             // admissions; the modal already prevents any new composer edits.
             loop {
                 let revision = drafts.writer.revision();
+                let project_revision = projects.revision();
                 let result = persistence::write_drafts(&drafts, revision).await;
+                let project_result = projects.flush(project_revision).await;
                 let decision = this.update(cx, |this, cx| {
                     if this.quit_generation != generation || this.quit_dialog.is_none() {
                         return None;
@@ -86,9 +114,24 @@ impl RootView {
                         cx.notify();
                         return None;
                     }
+                    if project_result.is_err() || (this.project_restore_failed && this.project_save_generation != 0) {
+                        let dialog = this.quit_dialog.as_mut().unwrap();
+                        dialog.saving_drafts = false;
+                        dialog.stopping = false;
+                        dialog.failures = vec!["Could not save project changes. Changes may not survive restart. Stay Open to check app-state storage, or retry Quit.".into()];
+                        this.project_save_status = project_persistence::ProjectSaveStatus::Failed;
+                        cx.notify();
+                        return None;
+                    }
+                    if this.project_writer.revision() > project_revision {
+                        return Some(false);
+                    }
                     if this.draft_bytes.writer.revision() > revision {
                         return Some(false);
                     }
+                    this.finish_saved_project_removals(cx);
+                    // No foreground producer may mutate project intent after
+                    // this final revision check, including a pending picker.
                     this.pi_checks.begin_shutdown();
                     cx.notify();
                     Some(true)
@@ -101,7 +144,19 @@ impl RootView {
             }
             let checks = this.update(cx, |this, _| this.pi_checks.clone()).ok();
             if let Some(checks) = checks {
-                cx.background_executor().spawn(async move { checks.shutdown() }).await;
+                #[cfg(test)]
+                let cleanup_gate = this.update(cx, |this, _| {
+                    this.quit_dialog.as_mut().and_then(|dialog| dialog.cleanup_gate.take())
+                }).ok().flatten();
+                cx.background_executor().spawn(async move {
+                    checks.shutdown();
+                    // Control the cleanup-completion boundary, not a timer or
+                    // a replacement for the production shutdown/save path.
+                    #[cfg(test)]
+                    if let Some(gate) = cleanup_gate {
+                        let _ = gate.await;
+                    }
+                }).await;
                 cx.update(|cx| {
                     #[cfg(target_os = "macos")]
                     native::allow_termination();
@@ -298,9 +353,14 @@ impl RootView {
                     div()
                         .id("quit-status")
                         .role(gpui::Role::Status)
-                        .child(text!(
-                            "Closing Pi conversations — waiting for owned children to exit…"
-                        )),
+                        .child(text!(format!(
+                            "Closing Pi conversations — waiting for owned children to exit…{}",
+                            self.quit_dialog
+                                .as_ref()
+                                .and_then(|dialog| dialog.rejected_project_change.as_deref())
+                                .map(|notice| format!("\n{notice}"))
+                                .unwrap_or_default()
+                        ))),
                 )
                 .into_any_element();
         }
@@ -338,7 +398,8 @@ impl RootView {
                     .map_or("session operation", OperationKind::label)
             });
         let status = if dialog.saving_drafts {
-            "Saving chat drafts — waiting for durable storage before closing…".to_string()
+            "Saving chat drafts and project changes — waiting for durable storage before closing…"
+                .to_string()
         } else if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {

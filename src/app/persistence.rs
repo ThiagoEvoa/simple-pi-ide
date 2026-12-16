@@ -5,7 +5,7 @@ use crate::pi::SavedSession;
 use std::sync::atomic::AtomicBool;
 
 pub(super) struct DraftStore {
-    pub(super) writer: Arc<super::draft_writer::DraftWriter>,
+    pub(super) writer: Arc<super::state_writer::DraftWriter>,
     // Never replace an unreadable/corrupt store with a partial restoration.
     restore_failed: AtomicBool,
 }
@@ -13,7 +13,11 @@ pub(super) struct DraftStore {
 impl DraftStore {
     pub(super) fn new(state: &Path, executor: gpui::BackgroundExecutor) -> Self {
         Self {
-            writer: super::draft_writer::DraftWriter::new(state.join("drafts.json"), executor),
+            writer: super::state_writer::DraftWriter::new(
+                state.join("drafts.json"),
+                executor,
+                super::state_writer::save_drafts,
+            ),
             restore_failed: AtomicBool::new(false),
         }
     }

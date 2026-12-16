@@ -13181,10 +13181,30 @@ async fn project_delete_storage_failures_report_actual_state_and_allow_retry(
             )));
             assert!(vctx.debug_bounds("unsent-chat-0").is_none());
         }
+        // A metadata-only retry must not rediscover or delete histories that
+        // appeared after the already-completed Trash/draft effects.
+        let late_history = if blocked == "projects.json" {
+            let path = spi030_cli_history(
+                &fixture,
+                &fixture.project_dir(),
+                "later-history",
+                "Created after deletion",
+            );
+            std::fs::write(fixture.root().join("sdk-fail"), "").unwrap();
+            Some(path)
+        } else {
+            None
+        };
         std::fs::remove_dir(&store).unwrap();
         std::fs::write(&store, &original).unwrap();
         spi030_click(cx, &mut vctx, "confirm-delete");
         assert_eq!(read_project_state(cx, &window).0, 0);
+        if let Some(path) = late_history {
+            assert!(
+                path.is_file(),
+                "metadata Retry cannot authorize another Trash pass"
+            );
+        }
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(
                 &std::fs::read(state.join("drafts.json")).unwrap()
@@ -14262,4 +14282,114 @@ async fn persisted_chats_protected_projects_keep_original_and_require_restart_af
         window.update(cx, |_, w, _| w.remove_window()).unwrap();
         cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+async fn spi060_failed_project_add_is_unsaved_retryable_and_reopens_unselected(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    install_spi030_sdk(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let window = cx
+        .update(|cx| app::open_main_window_with_pi(&state, launch.clone(), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    std::fs::create_dir(state.join("projects.json")).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(read_project_state(cx, &window).0, 1);
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text.starts_with("Project changes not saved."))
+    );
+    std::fs::remove_dir(state.join("projects.json")).unwrap();
+    spi030_click(cx, &mut vctx, "retry-project-save");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Project changes saved.")
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let reopened = cx
+        .update(|cx| app::open_main_window_with_pi(&state, launch, cx))
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(read_project_state(cx, &reopened), (1, None));
+    assert!(
+        read_a11y_texts(cx, *reopened)
+            .iter()
+            .any(|text| text == "No chat selected")
+    );
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_cascade_metadata_banner_retry_keeps_later_histories_and_other_projects(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let history = install_spi031_history(&fixture);
+    let state = fixture.root().join("state");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let store = state.join("projects.json");
+    let old = std::fs::read(&store).unwrap();
+    std::fs::remove_file(&store).unwrap();
+    std::fs::create_dir(&store).unwrap();
+    spi030_click(cx, &mut vctx, "remove-project-0");
+    spi030_click(cx, &mut vctx, "confirm-delete");
+    assert!(!history.exists());
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text.starts_with("All sessions were deleted, but removing the project"))
+    );
+    spi030_click(cx, &mut vctx, "cancel-delete");
+    assert!(vctx.debug_bounds("new-chat-project-0").is_none());
+    // The failed empty removal is not a usable container for new drafts.
+    window.update(cx, |root, _, cx| root.new_chat(cx)).unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+    let late = spi030_cli_history(
+        &fixture,
+        &fixture.project_dir(),
+        "later-history",
+        "Later external session",
+    );
+    let bytes = std::fs::read(&late).unwrap();
+    std::fs::write(fixture.root().join("sdk-fail"), "").unwrap();
+    let other = fixture.root().join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    std::fs::remove_dir(&store).unwrap();
+    std::fs::write(&store, old).unwrap();
+    spi030_click(cx, &mut vctx, "retry-project-save");
+    assert_eq!(read_project_state(cx, &window).0, 1);
+    assert_eq!(std::fs::read(&late).unwrap(), bytes);
+    let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&store).unwrap()).unwrap();
+    assert_eq!(saved["records"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        saved["records"][0]["path"],
+        other.canonicalize().unwrap().to_str().unwrap()
+    );
+    assert!(fixture.project_dir().join("MARKER.txt").is_file());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
 }
