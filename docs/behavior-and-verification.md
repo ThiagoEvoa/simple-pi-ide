@@ -1409,9 +1409,15 @@ The gate runs, in order:
 | --- | --- |
 | Locked library tests | `cargo test --locked --lib` |
 | Behavior suite (non-ignored) | `cargo test --locked --test behavior` |
+| Dev-probes tests (independent configuration) | `cargo test --locked --features dev-probes --lib --test behavior` |
 | Python packaging tests | `python3 -m unittest discover -s tests -p test_macos_package.py -v` |
 | Release-runner regression | `python3 -m unittest discover -s tests -p test_release_spi051.py -v` |
 | Clippy (all targets) | `cargo clippy --locked --all-targets` |
+| Clippy (dev-probes targets) | `cargo clippy --locked --all-targets --features dev-probes` |
+
+The default and `dev-probes` configurations run as separate cargo invocations
+(SPI-064), so feature unification cannot hide a missing default dependency or
+a probe visibility problem.
 
 **Configured Rust selection.** The gate uses the repository's default `cargo` on
 `PATH` (the same `cargo test --locked` baseline the card specifies). In CI both
@@ -1431,7 +1437,13 @@ warning-as-error cleanup. Clippy is included because its baseline is clean
 the scripted, disposable-state checks above. It does **not** establish native
 AppKit behavior, an actual installed Pi, clipboard behavior, VoiceOver, or
 packaged-runtime success. The 10 ignored behavior checks require a real locally
-installed Pi and are never run by the gate; they remain explicit gaps. Real-Pi
+installed Pi and are never run by the gate; they remain explicit gaps. Since
+SPI-064 the five ignored checks that depend on the probe modules
+(`spi014`–`spi018` actual-Pi) additionally compile only with the explicit
+`dev-probes` feature (see below); the default gate still compiles the other
+five ignored checks, and the real-Pi evidence runner requests
+`--features dev-probes` explicitly so the gated checks are never silently
+skipped. Real-Pi
 and native/VoiceOver evidence is recorded separately (see the SPI-051 release
 report above) and is never substituted by a scripted CI pass.
 
@@ -1930,3 +1942,76 @@ rejection staying `Unavailable`, and scaled operation/partial-write deadline
 bounds. The existing `spi045`/`spi046`/`spi047` behavior suites pin the same
 contracts through the UI with the `spi045_rpc.py` boundary. No real provider
 requests, credentials or personal histories are touched.
+
+## SPI-064: dev-probes build boundary
+
+The retained SPI-002–SPI-007 spike/probe implementations are development-only
+validation tools. Since SPI-064 normal default production builds exclude them
+at Rust compilation time, not by linker dead-code elimination:
+
+- `src/lib.rs` declares the `spike`, `pi_probe`, `session_probe`, `run_probe`,
+  `pi_command_probe` and `session_handoff_probe` modules only under the
+  explicit `dev-probes` feature.
+- Each probe `[[bin]]` target in `Cargo.toml` declares
+  `required-features = ["dev-probes"]`. Selecting a gated binary without the
+  feature is a clear Cargo error (`target ... requires the features:
+  dev-probes`), not a silent skip; an ungated `cargo build`/`cargo test`
+  simply does not compile the probe binaries.
+- The five ignored actual-Pi behavior checks that use `pi_probe::discover_pi`
+  (`spi014`–`spi018`) compile only with `--features dev-probes`. They were
+  already `#[ignore]`d and never ran in the default suite; the explicit
+  developer validation path below is where their coverage now lives.
+
+Default production builds, `cargo test --locked`, and the default fast-gate
+checks never compile probe implementation code. Production `app`/`pi`
+behavior, library tests and the release binary are unchanged; no production
+dependency, trust behavior or user-visible app change is introduced.
+
+### Explicit developer commands
+
+Build every retained probe/spike (the `dev-probes` feature is required):
+
+```sh
+cargo build --locked --features dev-probes --bin spike
+cargo build --locked --features dev-probes --bin pi-probe
+cargo build --locked --features dev-probes --bin session-probe
+cargo build --locked --features dev-probes --bin run-probe
+cargo build --locked --features dev-probes --bin pi-command-probe
+cargo build --locked --features dev-probes --bin session-handoff-probe
+```
+
+Run a probe the way its binary documents, preserving the probe CLI flags,
+output/exit semantics, environment isolation and real-Pi prerequisites
+(installed Pi on `PATH`, disposable fixtures, no credentials):
+
+```sh
+cargo run --locked --features dev-probes --bin <probe-name> -- [probe-flags]
+```
+
+Developer validation path (probe unit tests plus the gated actual-Pi behavior
+checks; the ignored real-Pi checks still require a real locally installed Pi,
+so a compile pass is not a runtime pass):
+
+```sh
+cargo test --locked --features dev-probes --lib --test behavior
+cargo test --locked --features dev-probes --test behavior spi01 -- --ignored --nocapture --test-threads=1
+```
+
+The fast verification gate (`scripts/fast-checks.sh`) runs the default and
+`dev-probes` configurations as independent cargo invocations, so feature
+unification cannot hide a missing default dependency or a probe visibility
+problem. The SPI-051 real-Pi evidence runner (`tests/native_release_spi051.py`)
+requests `--features dev-probes` for its build, unit-and-doc and
+real-pi-behavior checks so it never silently stops building or running a
+required tool.
+
+### Route trade-off
+
+The probe binaries share probe modules (`session_probe` reuses `pi_probe`;
+`pi_command_probe` and `session_handoff_probe` reuse `session_probe`), so
+moving each implementation out of the library into its own binary would
+duplicate that shared code, and a separate tools crate would add
+workspace/dependency wiring without a concrete sharing need beyond same-crate
+module reuse. The smallest supported change is therefore the explicit
+`dev-probes` feature plus binary `required-features`; no workspace split is
+required.

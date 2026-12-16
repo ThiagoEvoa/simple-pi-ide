@@ -117,6 +117,9 @@ async fn spi015_send_runs_in_selected_shared_folder_and_renders_ordered_turns(
 /// Real Pi 1.9.0, real built-in filesystem tool, controlled model endpoint.
 /// No personal Pi home/auth/settings, inherited keys, or remote provider used.
 #[gpui::test]
+// SPI-064: probe-dependent actual-Pi check; compiles with the dev-probes
+// feature only (default production builds exclude the probe modules).
+#[cfg(feature = "dev-probes")]
 #[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
 async fn spi015_actual_pi_reads_fixture_only_in_selected_directory(cx: &mut TestAppContext) {
     use std::io::BufRead;
@@ -588,6 +591,9 @@ async fn spi016_linked_worktree_root_is_eligible_and_checkout_hooks_are_not_run(
 }
 
 #[gpui::test]
+// SPI-064: probe-dependent actual-Pi check; compiles with the dev-probes
+// feature only (default production builds exclude the probe modules).
+#[cfg(feature = "dev-probes")]
 #[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
 async fn spi016_actual_pi_reads_and_changes_only_its_chat_worktree(cx: &mut TestAppContext) {
     use std::io::BufRead;
@@ -993,6 +999,9 @@ async fn spi017_missing_file_or_escaping_symlink_at_commit_blocks_pi_and_retains
 }
 
 #[gpui::test]
+// SPI-064: probe-dependent actual-Pi check; compiles with the dev-probes
+// feature only (default production builds exclude the probe modules).
+#[cfg(feature = "dev-probes")]
 #[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
 async fn spi017_actual_pi_uses_nested_cwd_and_dirty_only_folder_never_launches(
     cx: &mut TestAppContext,
@@ -1433,6 +1442,7 @@ os.execv('/usr/bin/git', ['/usr/bin/git'] + sys.argv[1:])
     }
 }
 
+#[cfg(feature = "dev-probes")]
 const SPI018_INSPECT: &str = r#"
 import json, os
 from pathlib import Path
@@ -1440,6 +1450,9 @@ print('SPI016 snapshot: ' + json.dumps({'cwd': os.getcwd(), 'marker': Path('MARK
 "#;
 
 #[gpui::test]
+// SPI-064: probe-dependent actual-Pi check; compiles with the dev-probes
+// feature only (default production builds exclude the probe modules).
+#[cfg(feature = "dev-probes")]
 #[ignore = "requires actual locally installed Pi; isolated loopback provider, no credentials"]
 async fn spi018_actual_pi_shared_cases_and_worktree_failure_never_launches(
     cx: &mut TestAppContext,

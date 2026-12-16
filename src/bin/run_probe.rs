@@ -2,8 +2,9 @@
 //! cancellation with the installed Pi on real macOS (dev-only; see issue #5 /
 //! SPI-005).
 //!
-//! Launch this the way a user would launch the IDE (`cargo run --bin
-//! run-probe`). It discovers the installed `pi` executable, then runs
+//! Launch this the way a user would launch the IDE (`cargo run --features
+//! dev-probes --bin run-probe`; SPI-064 gates the probe binaries behind the
+//! explicit dev-probes feature). It discovers the installed `pi` executable, then runs
 //! scenarios against disposable fixtures, each asserting externally
 //! observable results (RPC event streams, abort confirmations, process exits):
 //!

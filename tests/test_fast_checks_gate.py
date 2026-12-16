@@ -30,9 +30,11 @@ FAST_YML = ROOT / ".github" / "workflows" / "fast-checks.yml"
 CHECK_NAMES = [
     "library tests",
     "behavior suite",
+    "dev-probes tests",
     "packaging tests",
     "release-runner tests",
     "clippy",
+    "clippy (dev-probes)",
 ]
 
 

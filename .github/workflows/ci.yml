@@ -38,5 +38,7 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run Rust tests
         run: cargo test --locked
+      - name: Run dev-probes Rust tests (independent configuration)
+        run: cargo test --locked --features dev-probes
       - name: Test macOS packaging
         run: python3 -m unittest discover -s tests -p test_macos_package.py -v

@@ -2,8 +2,10 @@
 //! choose the integration contract with the installed Pi on real macOS
 //! (dev-only; see issue #7 / SPI-006).
 //!
-//! Launch this the way a user would launch the IDE (`cargo run --bin
-//! pi-command-probe`). It discovers the installed `pi` executable, then
+//! Launch this the way a user would launch the IDE (`cargo run --features
+//! dev-probes --bin pi-command-probe`; SPI-064 gates the probe binaries
+//! behind the explicit dev-probes feature). It discovers the installed `pi`
+//! executable, then
 //! runs scenarios against disposable fixtures, each asserting externally
 //! observable results (RPC responses, `get_state` fields, the on-disk
 //! session store, process exit codes):

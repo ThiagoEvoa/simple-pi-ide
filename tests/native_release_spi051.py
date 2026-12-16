@@ -32,11 +32,16 @@ def digest(path):
 
 
 def plan(repo, pi, output):
-    checks = [('build', ['cargo', 'build', '--locked', '--bins'], 'build'),
+    # SPI-064: the probe binaries and the probe-dependent actual-Pi behavior
+    # tests compile only with the explicit dev-probes feature. The runner
+    # requests that feature deliberately so it keeps building every retained
+    # tool and running the gated spi01* checks instead of silently skipping
+    # them (a default-feature run would match zero spi01* tests).
+    checks = [('build', ['cargo', 'build', '--locked', '--bins', '--features', 'dev-probes'], 'build; dev-probes keeps the gated probe binaries in the compile check'),
               ('runner-regressions', [sys.executable, '-B', str(repo / 'tests/test_release_spi051.py')], 'public runner CLI, disposable Git fixtures'),
               ('behavior', ['cargo', 'test', '--locked', '--test', 'behavior', '--', '--test-threads=1'], 'scripted GPUI user actions'),
-              ('real-pi-behavior', ['cargo', 'test', '--locked', '--test', 'behavior', 'spi01', '--', '--ignored', '--nocapture', '--test-threads=1'], 'real Pi + loopback, GPUI user actions'),
-              ('unit-and-doc', ['cargo', 'test', '--locked', '--lib', '--bins'], 'automated'),
+              ('real-pi-behavior', ['cargo', 'test', '--locked', '--features', 'dev-probes', '--test', 'behavior', 'spi01', '--', '--ignored', '--nocapture', '--test-threads=1'], 'real Pi + loopback, GPUI user actions; dev-probes required for the gated spi01* checks'),
+              ('unit-and-doc', ['cargo', 'test', '--locked', '--features', 'dev-probes', '--lib', '--bins'], 'automated; dev-probes keeps the probe unit tests in the run'),
               ('doctests', ['cargo', 'test', '--locked', '--doc'], 'automated'),
               ('format', ['cargo', 'fmt', '--all', '--', '--check'], 'static'),
               ('clippy', ['cargo', 'clippy', '--locked', '--all-targets'], 'static; warnings are not errors')]
