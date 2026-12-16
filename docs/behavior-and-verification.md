@@ -1535,7 +1535,13 @@ not one worker per stream token or cleanup request.
   create writer reservations. Explicit Continue retains the existing permission
   to override a cwd warning; no new implicit concurrency is introduced.
 - Background readiness failures, unusable turns and uncertain mutations use
-  `PiSession::close` to settle only after reaping. Single-session, unsent-draft
+  `PiSession::close` to settle only after reaping. Successful first-connection
+  preparation that cannot dispatch (unavailable model/thinking or working
+  folder) also stays Preparing until the discarded connection is closed in
+  background and its run token is released. Send stays gated during cleanup;
+  an immediate retry must not conflict with its own previous writer. Existing
+  idle conversations are retained where appropriate rather than discarded.
+  Single-session, unsent-draft
   and project deletion wait for cleanup even when a failed session's slot is
   already empty. That conservative deletion barrier may wait for unrelated
   cleanup, but does not close unrelated live chats or block their UI/streaming.
@@ -1570,6 +1576,12 @@ cleanup/shutdown callers share the same reaped result, never double-waiting.
   streaming, normal EOF, forced kill, already-exited child, cwd aliases,
   concurrent cleanup/shutdown, 24 spawn/shutdown races, and spawn failure.
   `try_wait` exit evidence, not process searches, establishes reaping.
+- `cargo test --locked --test behavior spi057_first_connection_retry`:
+  a socket handshake holds the discarded first writer at EOF for unavailable
+  provider, thinking and working-folder cases. The UI remains Checking with
+  Send gated (including an attempted retry); a child acknowledgement proves
+  it remained alive through those assertions. Releasing exit then allows the
+  retained draft to send without a false self-concurrency warning.
 - The initial slow-EOF regression measured a **953.6 ms** foreground status
   block on the old implementation. The fixed regression bounds that status
   access below 200 ms while exit is held. This is controlled-subprocess

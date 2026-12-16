@@ -20,8 +20,8 @@ use crate::session_association::SessionIdentity;
 
 mod catalog;
 mod children;
-use children::PiProcess;
 pub(crate) use children::PiChecks;
+use children::PiProcess;
 mod fork;
 mod resume;
 mod tree;

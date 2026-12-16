@@ -98,8 +98,11 @@ impl PiLaunch {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         self.configure_command(&mut command);
-        if cancelled.load(Ordering::Acquire) { return Err(()); }
-        let (process, stdin, stdout) = checks.spawn(&mut command, project, false).map_err(|_| ())?;
+        if cancelled.load(Ordering::Acquire) {
+            return Err(());
+        }
+        let (process, stdin, stdout) =
+            checks.spawn(&mut command, project, false).map_err(|_| ())?;
         let mut stdin = stdin.ok_or(())?;
         let mut stdout = stdout.ok_or(())?;
         set_nonblocking(&stdin).map_err(|_| ())?;
@@ -152,7 +155,9 @@ impl PiLaunch {
         }
         // stdout EOF alone is not success. The reaper owns all OS waits,
         // including this short-lived SDK child, outside the registry lock.
-        if !process.finish().success() { return Err(()); }
+        if !process.finish().success() {
+            return Err(());
+        }
         let value: Value = serde_json::from_slice(&output).map_err(|_| ())?;
         let rows = value
             .as_array()

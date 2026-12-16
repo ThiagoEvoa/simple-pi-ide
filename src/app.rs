@@ -2493,7 +2493,6 @@ impl RootView {
                         } else {
                             Readiness::ProviderUnavailable
                         });
-                        chat.chat_runtime.settle_preparing();
                         cx.notify();
                         return None;
                     }
@@ -2503,7 +2502,6 @@ impl RootView {
                         })
                     {
                         chat.readiness = Some(Readiness::WorkingFolderUnavailable);
-                        chat.chat_runtime.settle_preparing();
                         cx.notify();
                         return None;
                     }
@@ -2544,6 +2542,7 @@ impl RootView {
             let Some((turn_serial, user_index, run_generation)) = dispatched else {
                 // No prompt was dispatched. A valid idle conversation survives
                 // unavailable thinking/context checks so retry never loses history.
+                let mut discarded = Some(session);
                 let _ = this.update(cx, |this, _| {
                     if had_session
                         && !this.pi_checks.is_closed()
@@ -2552,7 +2551,28 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
                     {
-                        chat.session = Some(session);
+                        chat.session = discarded.take();
+                    }
+                });
+                // Drop only queues cleanup. Keep Preparing and the run claim
+                // until a discarded first connection has actually been reaped;
+                // otherwise an immediate retry conflicts with its own writer.
+                // Even a missing view/chat must close off the foreground.
+                cx.background_spawn(async move {
+                    if let Some(session) = discarded {
+                        session.close();
+                    }
+                    drop(active_run);
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(chat) = this
+                        .chats
+                        .get_mut(&path)
+                        .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                    {
+                        chat.chat_runtime.settle_preparing();
+                        cx.notify();
                     }
                 });
                 return;

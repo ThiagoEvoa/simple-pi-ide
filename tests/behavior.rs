@@ -2325,6 +2325,159 @@ async fn spi014_tab_to_send_and_back_preserves_space_editing_and_retry(cx: &mut 
     );
 }
 
+/// First-connection rejection must remain busy until its discarded writer is
+/// actually reaped, not merely queued for cleanup. Only the external Pi is fake.
+#[gpui::test]
+async fn spi057_first_connection_retry_waits_for_discarded_writer(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+    for outcome in ["provider", "thinking", "context"] {
+        let fixture = DisposableFixture::create();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        // Finish the read-only preview before installing the held writer.
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        install_readiness_pi(
+            &fixture,
+            if outcome == "provider" {
+                "no-provider"
+            } else {
+                "ready"
+            },
+        );
+        let executable = fixture.root().join("bin/pi");
+        let mut script = std::fs::read_to_string(&executable).unwrap();
+        if outcome == "thinking" {
+            script = script.replace("'levels': ['off']", "'levels': []");
+        }
+        if outcome == "context" {
+            // Remove the owner path only after startup/readiness has begun;
+            // restore it after cleanup so retry uses exactly the same cwd.
+            script = script.replace(
+                "selected = ",
+                &format!(
+                    "os.rename({:?}, {:?})\nselected = ",
+                    fixture.project_dir(),
+                    fixture.root().join("held-project")
+                ),
+            );
+        }
+        script.push_str(&format!(
+            r#"
+import socket
+with socket.socket() as barrier:
+    barrier.settimeout(5)
+    barrier.connect(('127.0.0.1', {port}))
+    barrier.sendall(b'E')
+    assert barrier.recv(1) == b'G'
+    barrier.sendall(b'X')
+"#,
+            port = listener.local_addr().unwrap().port()
+        ));
+        std::fs::write(&executable, script).unwrap();
+        // Queue Send without automatically draining its background tasks.
+        vctx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("tab").unwrap(), cx)
+        });
+        vctx.update(|window, cx| {
+            window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx)
+        });
+        let expected = match outcome {
+            "provider" => "Pi has no usable configured provider/model.",
+            "thinking" => "Pi's selected thinking level is unavailable",
+            _ => "Working folder unavailable.",
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        // Stop immediately after the foreground readiness result. The next
+        // background task (explicit close) is migrated to a real worker, just
+        // as SPI-053 does for held RPC reads in this deterministic scheduler.
+        loop {
+            let texts = read_a11y_texts(cx, *window);
+            if texts.iter().any(|t| t.contains(expected)) {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "{outcome}: no rejection: {texts:?}"
+            );
+            cx.dispatcher.tick(false);
+        }
+        cx.dispatcher.allow_parking();
+        let dispatcher = cx.dispatcher.clone();
+        let worker = std::thread::spawn(move || while dispatcher.tick(true) {});
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    assert!(std::time::Instant::now() < deadline, "{outcome}: no EOF");
+                    std::thread::yield_now();
+                }
+                Err(e) => panic!("{e}"),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let mut signal = [0];
+        stream.read_exact(&mut signal).unwrap();
+        assert_eq!(signal, [b'E']);
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        // An attempted retry while held must neither dispatch nor queue a send.
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let retry_texts = read_a11y_texts(cx, *window);
+        // Release before asserting so failures cannot strand the fixture. The
+        // acknowledgement proves the child was alive through these UI checks,
+        // rather than silently reaching the reaper's forced-kill safety bound.
+        stream.write_all(b"G").unwrap();
+        stream.read_exact(&mut signal).unwrap();
+        worker.join().unwrap();
+        assert_eq!(signal, [b'X']);
+        for texts in [&texts, &retry_texts] {
+            assert!(
+                texts.iter().any(|t| t == "Checking Pi…")
+                    && texts
+                        .iter()
+                        .any(|t| t.contains("Send unavailable while Pi is being checked")),
+                "{outcome}: retry exposed before reap: {texts:?}"
+            );
+            assert!(
+                !texts
+                    .iter()
+                    .any(|t| t.contains("Another IDE run is active")),
+                "{outcome}: {texts:?}"
+            );
+        }
+        settle_for_a11y(cx, &mut vctx);
+        if outcome == "context" {
+            std::fs::rename(fixture.root().join("held-project"), fixture.project_dir()).unwrap();
+        }
+        assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+        install_chat_pi(&fixture, "success");
+        let send = vctx.debug_bounds("send-message").unwrap();
+        vctx.simulate_click(send.center(), gpui::Modifiers::none());
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("Turn 1: Keep this retry draft |")),
+            "{outcome}: {texts:?}"
+        );
+        assert!(
+            !texts
+                .iter()
+                .any(|t| t.contains("Another IDE run is active")),
+            "{outcome}: {texts:?}"
+        );
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
 #[gpui::test]
 async fn spi014_missing_pi_and_provider_have_distinct_guidance_and_draft_retries(
     cx: &mut TestAppContext,
@@ -11065,8 +11218,10 @@ async fn spi053_copy_without_session_keeps_chat_available(cx: &mut TestAppContex
     spi045_slash(cx, &mut vctx, "/quit");
     let texts = read_a11y_texts(cx, *window);
     assert!(texts.iter().any(|text| text == "Closing Simple Pi IDE"));
-    assert!(!texts.iter().any(|text| text == "Stop Runs and Quit"),
-        "no phantom activity may require a quit guard");
+    assert!(
+        !texts.iter().any(|text| text == "Stop Runs and Quit"),
+        "no phantom activity may require a quit guard"
+    );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
@@ -11489,7 +11644,11 @@ async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut 
     settle_for_a11y(cx, &mut vctx);
     // Quit enters an irreversible asynchronous child-cleanup phase rather
     // than exposing an editable composer behind a no-op test-platform quit.
-    assert!(read_a11y_texts(cx, *window).iter().any(|text| text == "Closing Simple Pi IDE"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Closing Simple Pi IDE")
+    );
     assert!(
         vctx.debug_bounds("slash-chooser").is_none(),
         "the chooser must reset after activating /quit"
@@ -11501,9 +11660,16 @@ async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut 
     );
     // The platform quit is a no-op here. Production has already closed the
     // window-owned child registry and must not offer Stay Open / Send again.
-    assert!(read_a11y_texts(cx, *window).iter().any(|text| text == "Closing Simple Pi IDE"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Closing Simple Pi IDE")
+    );
     let drafts = std::fs::read_to_string(fixture.root().join("state/drafts.json")).unwrap();
-    assert!(!drafts.contains("/quit"), "the command draft must be consumed");
+    assert!(
+        !drafts.contains("/quit"),
+        "the command draft must be consumed"
+    );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
@@ -13042,7 +13208,11 @@ async fn spi054_pending_navigation_is_exclusive_after_dismissal_and_quit_waits(
     );
     // Settlement has now committed Quit. The scripted platform does not
     // terminate, but it must not offer a fake Stay Open after children close.
-    assert!(read_a11y_texts(cx, *window).iter().any(|text| text == "Closing Simple Pi IDE"));
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|text| text == "Closing Simple Pi IDE")
+    );
     // Saved-session drafts are memory-only; their preservation was checked
     // before committing Quit, rather than inventing a persistence contract.
     assert_eq!(std::fs::read(&history).unwrap(), original);
