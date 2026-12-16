@@ -255,9 +255,11 @@ impl RootView {
                 name: p.name.clone(),
             })
             .collect();
+        let project_restore_failed = self.project_restore_failed;
         let saving = cx.background_spawn(async move {
             let drafts_saved = persistence::write_drafts(&state, &drafts).is_ok();
-            let projects_saved = drafts_saved && try_save_projects(&state, &projects).is_ok();
+            let projects_saved = drafts_saved
+                && try_save_projects(&state, &projects, project_restore_failed).is_ok();
             (drafts_saved, projects_saved)
         });
         cx.spawn_in(window, async move |this, cx| {

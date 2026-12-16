@@ -213,64 +213,24 @@ fn state_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_FILE_NAME)
 }
 
-/// Loads the persisted project list from `state_dir` (SPI-010).
-///
-/// Returns an empty list when the state file is missing (a fresh install)
-/// or cannot be read/parsed; read and parse failures are reported on stderr
-/// so the app still launches. Entries whose `path` or `name` is missing or
-/// not a string are dropped individually, each drop reported on stderr
-/// (review finding R1-F3: the drop must not be silent, matching the
-/// documented stderr reporting). Missing-directory handling for restored
-/// projects is a later card (SPI-012), so entries are restored as stored.
-fn load_projects(state_dir: &Path) -> Vec<Project> {
-    let state_file = state_file_path(state_dir);
-    let text = match std::fs::read_to_string(&state_file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            eprintln!("simple-pi-ide: could not read {state_file:?}: {error}");
-            return Vec::new();
-        }
-    };
-    let value: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: {error}");
-            return Vec::new();
-        }
-    };
-    let Some(items) = value.as_array() else {
-        eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: expected a JSON array");
-        return Vec::new();
-    };
-    let mut projects = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let path = match item.get("path").and_then(|value| value.as_str()) {
-            Some(path) => path,
-            None => {
-                eprintln!(
-                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
-                     missing or non-string \"path\""
-                );
-                continue;
-            }
-        };
-        let name = match item.get("name").and_then(|value| value.as_str()) {
-            Some(name) => name,
-            None => {
-                eprintln!(
-                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
-                     missing or non-string \"name\""
-                );
-                continue;
-            }
-        };
-        projects.push(Project {
-            path: PathBuf::from(path),
-            name: name.into(),
-        });
+/// Decode disk records before allocating any UI state. Diagnostics distinguish
+/// a fresh install from an unreadable/protected store; saves recheck protection.
+fn load_projects(state_dir: &Path) -> (Vec<Project>, bool, Option<String>) {
+    let loaded = crate::local_state::load_projects(&state_file_path(state_dir));
+    let warning = (!loaded.warnings.is_empty()).then(|| loaded.warnings.join("; "));
+    for warning in &loaded.warnings {
+        eprintln!("simple-pi-ide: {warning}");
     }
-    projects
+    let restore_failed = !loaded.writable;
+    let records = loaded
+        .records
+        .into_iter()
+        .map(|record| Project {
+            path: PathBuf::from(record.path),
+            name: record.name.into(),
+        })
+        .collect();
+    (records, restore_failed, warning)
 }
 
 /// Rewrites the persisted project list in `state_dir` (SPI-010).
@@ -295,30 +255,30 @@ fn load_projects(state_dir: &Path) -> Vec<Project> {
 /// Whether the product should run as a single instance, lock the state
 /// file, or merge additions is behavior this card does not specify, so the
 /// decision is deferred to a later card rather than guessed here.
-fn save_projects(state_dir: &Path, projects: &[Project]) {
-    if let Err(error) = try_save_projects(state_dir, projects) {
+fn save_projects(state_dir: &Path, projects: &[Project], restore_failed: bool) {
+    if let Err(error) = try_save_projects(state_dir, projects, restore_failed) {
         eprintln!("simple-pi-ide: could not save the project list: {error}");
     }
 }
 
-fn try_save_projects(state_dir: &Path, projects: &[Project]) -> std::io::Result<()> {
-    let items: Vec<_> = projects
+fn try_save_projects(
+    state_dir: &Path,
+    projects: &[Project],
+    restore_failed: bool,
+) -> std::io::Result<()> {
+    if restore_failed {
+        return Err(std::io::Error::other(
+            "project storage unavailable after restore; repair the original and restart before saving",
+        ));
+    }
+    let records: Vec<_> = projects
         .iter()
-        .map(|project| {
-            serde_json::json!({
-                "path": project.path.display().to_string(), "name": project.name.to_string(),
-            })
+        .map(|project| crate::local_state::StoredProject {
+            path: project.path.to_string_lossy().into_owned(),
+            name: project.name.to_string(),
         })
         .collect();
-    let text = serde_json::to_string_pretty(&items).map_err(std::io::Error::other)?;
-    std::fs::create_dir_all(state_dir)?;
-    let path = state_file_path(state_dir);
-    let temporary = state_dir.join(format!("{}.tmp-{}", STATE_FILE_NAME, std::process::id()));
-    let result = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    crate::local_state::save_projects(&state_file_path(state_dir), &records)
 }
 
 /// A project added through the system folder picker (SPI-009).
@@ -377,6 +337,10 @@ impl std::fmt::Display for SidebarGroup {
 /// never reopens a selected chat.
 pub struct RootView {
     projects: Vec<Project>,
+    // Latch failed/incompatible startup loads until restart; a repaired file
+    // must not be overwritten from this session's incomplete project list.
+    project_restore_failed: bool,
+    project_load_warning: Option<String>,
     // A permanent sidebar group, not an entry in the user's project list.
     chat_group: Project,
     // Runtime-only, keyed by path so removing another project cannot shift it.
@@ -1483,7 +1447,7 @@ impl RootView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let projects = load_projects(&state_dir);
+        let (projects, project_restore_failed, project_load_warning) = load_projects(&state_dir);
         // Resolve only the app-state directory here. A missing Chat working
         // folder must not be recreated by merely reopening saved drafts.
         if let Err(error) = std::fs::create_dir_all(&state_dir) {
@@ -1521,6 +1485,8 @@ impl RootView {
         });
         let mut view = Self {
             projects,
+            project_restore_failed,
+            project_load_warning,
             chat_group,
             collapsed_groups: HashSet::new(),
             pi_launch,
@@ -1558,6 +1524,8 @@ impl RootView {
             composer_goal_x: None,
         };
         view.restore_drafts(cx);
+        // Launch/discovery alone must not rewrite healthy legacy files.
+        view.cache_drafts();
         view.watch_drafts(cx);
         for project in view
             .sidebar_groups()
@@ -1810,7 +1778,7 @@ impl RootView {
     /// confirmation and deletes the project's sessions before removing its entry.
     pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.forget_project_entry(path, cx);
-        save_projects(&self.state_dir, &self.projects);
+        save_projects(&self.state_dir, &self.projects, self.project_restore_failed);
     }
 
     // In-memory metadata cleanup, after the cascade has durably saved both stores.
@@ -1880,7 +1848,7 @@ impl RootView {
             // SPI-010: persist the updated list so the next launch restores
             // it. The write is a small local file; the in-memory list stays
             // the source of truth for this session either way.
-            save_projects(&self.state_dir, &self.projects);
+            save_projects(&self.state_dir, &self.projects, self.project_restore_failed);
         }
         self.reset_composer_selection();
         cx.notify();
@@ -3769,8 +3737,12 @@ impl Render for RootView {
                                                     )),
                                             ),
                                     )
+                                    .when_some(self.project_load_warning.as_ref(), |list, warning| list.child(
+                                        div().text_sm().text_color(rgb(TEXT_SECONDARY))
+                                            .child(text!(format!("Project storage warning: {warning}")))
+                                    ))
                                     .children(self.sidebar_entries(false, cx))
-                                    .when(self.projects.is_empty(), |list| list.child(
+                                    .when(self.projects.is_empty() && !self.project_restore_failed, |list| list.child(
                                         div().text_sm().text_color(rgb(TEXT_QUIET)).child(text!("No projects yet"))
                                     ))
                             )

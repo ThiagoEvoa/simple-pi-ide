@@ -14,6 +14,7 @@ pub mod app;
 /// Pi RPC discovery, credential-safe readiness, and persistent chat execution.
 pub mod pi;
 
+mod local_state;
 mod session_association;
 mod worktree;
 

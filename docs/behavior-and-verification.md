@@ -1622,3 +1622,85 @@ force-closing the app. It is not counted as passing native streaming evidence;
 the cause was not established. The bounded disposable child fixture exits on
 its own deadline. The production-transport streaming regression and native
 SPI-025 concurrent-chat checks above are the verified evidence.
+
+## SPI-058: versioned app-owned local state
+
+`projects.json` and `drafts.json` accept the original unversioned JSON arrays
+(legacy version 0) and the explicit version 1 envelope:
+
+```json
+{"version": 1, "records": []}
+```
+
+Project records have required string `path` and `name` fields. Project array
+order is sidebar order; paths are restored exactly, not canonicalized or created
+by decoding. Draft records have required string `project` (the owning project
+path, or the app-state `chat-workspace` path for standalone Chat) and `message`.
+Optional `title` and `cwd` default to null when absent. Non-null values must be
+strings; draft project/cwd paths must be absolute. Missing cwd means working
+context setup did not complete, **not** permission to allocate a replacement.
+A saved cwd whose directory no longer exists remains unavailable. Text and
+multiline Unicode are preserved. Draft array order is authoritative; legacy
+numeric `order` is accepted but new saves omit that runtime-ID hint. Runtime
+chat IDs, selection, GPUI focus/entities, credentials, and Pi history/transcripts
+are not part of either schema. A restart selects no chat and does not open a
+live Pi writer while loading.
+
+Loading is read-only. Launch and session-discovery notifications do not require
+migration. The next ordinary successful project change or draft save (including
+the final quit flush) lazily publishes version 1 using a same-directory,
+create-new temporary file, file sync, and atomic rename. Failure before rename
+leaves the destination intact and removes the temporary file. This is not a
+multi-process transaction, a merge policy, or a power-loss durability guarantee;
+the last supported writer still wins. No database or debounce policy is added.
+
+Compatibility and preservation policy:
+
+- Missing files mean fresh state. Invalid JSON, unreadable files, invalid
+  envelopes, any unsupported version (including a future version), and unknown
+  envelope fields protect the original from ordinary saves.
+- Projects retain the legacy tolerant-row contract: entries with absent or
+  non-string `path`/`name`, including non-object entries, are skipped with indexed
+  diagnostics. Valid entries retain order. **These malformed rows may be omitted
+  by the next ordinary rewrite**, in both legacy and version 1 stores. Unknown
+  record fields are different: known project fields can still be displayed, but
+  the entire original store is protected so extension data is not discarded.
+  The sidebar reports load warnings instead of presenting a failed restore as
+  an empty fresh install. A protected startup project restore stays write-blocked
+  for the lifetime of that window, even if the file is repaired meanwhile.
+- Draft restore validates the entire snapshot before creating runtime chats.
+  Any malformed row, invalid path, unknown record field, or failed load disables
+  draft autosave (and the final flush); a valid prefix cannot replace the
+  original. This is at least as conservative as the previous draft policy.
+  New runtime edits can remain in memory but are **not durable** while the
+  existing “Draft storage unreadable” warning is shown.
+- Error results include the file/entry context; diagnostics do not log draft
+  contents. Project save also rechecks the on-disk compatibility policy before
+  replacing a file. This does not claim coordination with concurrent instances.
+
+Repair/retry: stop editing and copy any new in-memory text somewhere safe before
+closing a window with storage warnings. Back up the affected file before manual
+repair. Restore a complete supported legacy array or version 1 envelope; for a
+future version, reopen with a compatible newer app rather than downgrading or
+stripping fields. Correct filesystem permissions/free-space failures, then
+restart to reload the full store and clear startup protection. A publish-only
+failure does not latch restore protection: after fixing storage, another ordinary
+save/deletion retry can succeed. No automatic corrupt-file repair is attempted.
+
+Privacy: app state is local plaintext, not encrypted. Newly replaced project and
+draft files and their temporary files use owner-only Unix mode `0600`; containing
+directories retain the existing umask-based creation policy. Existing files are
+not chmod-ed merely by loading. Pi keeps ownership of its own configuration and
+history. `session-associations/*.json` remains the separate immutable version 1
+format: idempotent bind is allowed, but conflicting, malformed, or future records
+are never replaced. Its existing hard-link publish/permissions policy is unchanged.
+
+Verification uses disposable filesystem fixtures only: `cargo test --locked
+--lib local_state`, the library's association compatibility tests, and behavior
+filters `persisted_chats`, `standalone_chat`, `unsent_chat`, `project_delete`.
+These checks cover legacy/versioned round trips, lazy migration, null defaults,
+Unicode/order/ownership, missing context, corrupt/partial/future/unreadable state,
+atomic-publish failure/retry, and original-byte preservation. The shared
+`bash scripts/fast-checks.sh` remains the required scripted gate. Scripted GPUI
+coverage does not establish native AppKit, actual-Pi, clipboard, VoiceOver, or
+packaged-runtime success.

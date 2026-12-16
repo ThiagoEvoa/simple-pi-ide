@@ -505,7 +505,7 @@ async fn removing_project_preserves_files_and_worktree_across_restart_and_allows
     )
     .expect("updated project state is valid JSON");
     assert_eq!(
-        saved.as_array().unwrap().len(),
+        saved["records"].as_array().unwrap().len(),
         0,
         "metadata is removed from saved state"
     );
@@ -631,9 +631,10 @@ async fn project_list_persists_across_restart_without_selecting_a_chat(cx: &mut 
         &std::fs::read_to_string(&state_file).expect("state file should be readable"),
     )
     .expect("state file should be valid JSON");
-    let entries = persisted
+    assert_eq!(persisted["version"], 1, "ordinary saves use schema v1");
+    let entries = persisted["records"]
         .as_array()
-        .expect("state file should hold a JSON array");
+        .expect("state file should hold versioned records");
     let persisted_paths: Vec<String> = entries
         .iter()
         .map(|entry| {
@@ -844,7 +845,7 @@ async fn moved_project_remains_visible_but_unavailable_after_restart(cx: &mut Te
         .expect("original folder should canonicalize")
         .display()
         .to_string();
-    assert_eq!(saved[0]["path"], saved_path);
+    assert_eq!(saved["records"][0]["path"], saved_path);
 
     let first_entity = *first;
     cx.update_window(first_entity, |_, window, _| window.remove_window())
@@ -906,7 +907,7 @@ async fn moved_project_remains_visible_but_unavailable_after_restart(cx: &mut Te
         &std::fs::read(state_dir.join("projects.json")).expect("saved state remains readable"),
     )
     .expect("saved state remains valid JSON");
-    assert_eq!(persisted_after[0]["path"], saved_path);
+    assert_eq!(persisted_after["records"][0]["path"], saved_path);
     assert!(
         !after_select
             .iter()
@@ -6236,11 +6237,14 @@ async fn spi029_session_bindings_survive_restart_and_metadata_detachment_readd(
     let projects: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state.join("projects.json")).unwrap()).unwrap();
     assert_eq!(
-        projects.as_array().unwrap().len(),
+        projects["records"].as_array().unwrap().len(),
         1,
         "working folders are not extra projects"
     );
-    assert_eq!(projects[0]["path"], project.display().to_string());
+    assert_eq!(
+        projects["records"][0]["path"],
+        project.display().to_string()
+    );
     for (path, bytes) in records.into_iter().chain(saved_histories) {
         assert_eq!(
             std::fs::read(path).unwrap(),
@@ -12854,8 +12858,8 @@ async fn unsent_chats_can_be_deleted_without_removing_other_drafts_or_folders(
             assert_eq!(std::fs::read(&history).unwrap(), history_bytes);
             let drafts: serde_json::Value =
                 serde_json::from_slice(&std::fs::read(state.join("drafts.json")).unwrap()).unwrap();
-            assert_eq!(drafts.as_array().unwrap().len(), 1);
-            assert_eq!(drafts[0]["message"], "Keep the other draft");
+            assert_eq!(drafts["records"].as_array().unwrap().len(), 1);
+            assert_eq!(drafts["records"][0]["message"], "Keep the other draft");
             window.update(cx, |_, w, _| w.remove_window()).unwrap();
             cx.run_until_parked();
             let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
@@ -12907,7 +12911,10 @@ async fn unsent_chat_failed_delete_keeps_the_draft_and_can_retry(cx: &mut TestAp
     spi030_click(cx, &mut vctx, "confirm-delete");
     assert!(vctx.debug_bounds("delete-popup").is_none());
     assert!(vctx.debug_bounds("unsent-chat-0").is_none());
-    assert_eq!(std::fs::read_to_string(&file).unwrap(), "[]");
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&std::fs::read(&file).unwrap()).unwrap(),
+        serde_json::json!({"version": 1, "records": []})
+    );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
@@ -12978,8 +12985,11 @@ async fn project_delete_requires_confirmation_and_discards_its_drafts(cx: &mut T
     assert_eq!(read_project_state(cx, &window), (0, None));
     assert!(vctx.debug_bounds("unsent-chat-0").is_none());
     assert_eq!(
-        std::fs::read_to_string(state.join("drafts.json")).unwrap(),
-        "[]"
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(state.join("drafts.json")).unwrap()
+        )
+        .unwrap(),
+        serde_json::json!({"version": 1, "records": []})
     );
     assert!(fixture.project_dir().is_dir());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
@@ -13074,7 +13084,7 @@ async fn project_delete_trashes_all_owned_histories_and_preserves_other_groups_a
     let drafts: serde_json::Value =
         serde_json::from_slice(&std::fs::read(state.join("drafts.json")).unwrap()).unwrap();
     assert!(
-        drafts
+        drafts["records"]
             .as_array()
             .unwrap()
             .iter()
@@ -13176,12 +13186,18 @@ async fn project_delete_storage_failures_report_actual_state_and_allow_retry(
         spi030_click(cx, &mut vctx, "confirm-delete");
         assert_eq!(read_project_state(cx, &window).0, 0);
         assert_eq!(
-            std::fs::read_to_string(state.join("drafts.json")).unwrap(),
-            "[]"
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(state.join("drafts.json")).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"version": 1, "records": []})
         );
         assert_eq!(
-            std::fs::read_to_string(state.join("projects.json")).unwrap(),
-            "[]"
+            serde_json::from_slice::<serde_json::Value>(
+                &std::fs::read(state.join("projects.json")).unwrap()
+            )
+            .unwrap(),
+            serde_json::json!({"version": 1, "records": []})
         );
         window.update(cx, |_, w, _| w.remove_window()).unwrap();
         cx.run_until_parked();
@@ -14059,6 +14075,190 @@ async fn spi055_moved_effective_cwd_during_fork_refresh_is_unconfirmed_not_adopt
             "unverified identity is not announced"
         );
         assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+async fn persisted_chats_future_partial_and_unreadable_drafts_disable_autosave(
+    cx: &mut TestAppContext,
+) {
+    for case in ["future", "partial", "unreadable", "extension"] {
+        let fixture = DisposableFixture::create();
+        let state = fixture.root().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let file = state.join("drafts.json");
+        let original = match case {
+            "future" => serde_json::json!({"version":999,"records":[]}).to_string(),
+            "partial" => serde_json::json!([
+                {"project":fixture.project_dir(),"message":"Never discard this valid row"},
+                {"project":fixture.project_dir(),"message":false}
+            ])
+            .to_string(),
+            "extension" => serde_json::json!([
+                {"project":fixture.project_dir(),"message":"keep","new_field":"unknown content"}
+            ])
+            .to_string(),
+            _ => String::new(),
+        };
+        if case == "unreadable" {
+            std::fs::create_dir(&file).unwrap();
+            std::fs::write(file.join("sentinel"), b"keep").unwrap();
+        } else {
+            std::fs::write(&file, &original).unwrap();
+        }
+        let (window, mut vctx) = open_fixture_composer(cx, &fixture).await;
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t.contains("Draft storage unreadable"))
+        );
+        vctx.simulate_input("New text must not replace protected content");
+        settle_for_a11y(cx, &mut vctx);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+        if case == "unreadable" {
+            assert_eq!(std::fs::read(file.join("sentinel")).unwrap(), b"keep");
+        } else {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+    }
+}
+
+#[gpui::test]
+async fn persisted_chats_legacy_launch_is_read_only_and_save_migrates_without_reassignment(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    let state = state.canonicalize().unwrap();
+    let project = fixture.project_dir().canonicalize().unwrap();
+    let standalone = state.join("chat-workspace");
+    let missing = fixture.root().join("saved-missing-folder");
+    let projects = serde_json::json!([{"path":project,"name":"Project 漢"}]).to_string();
+    let drafts = serde_json::json!([
+        {"project":standalone,"message":"Standalone\n漢🙂","title":"Own title","cwd":missing,"order":90},
+        {"project":project,"message":"Incomplete setup stays incomplete","order":1}
+    ]).to_string();
+    std::fs::write(state.join("projects.json"), &projects).unwrap();
+    std::fs::write(state.join("drafts.json"), &drafts).unwrap();
+    let launch =
+        isolated_pi_environment(&fixture, fixture.root().join("absent-bin").into_os_string());
+    let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(read_project_state(cx, &window), (1, None));
+    assert!(vctx.debug_bounds("chat-composer").is_none());
+    assert_eq!(
+        std::fs::read_to_string(state.join("projects.json")).unwrap(),
+        projects
+    );
+    assert_eq!(
+        std::fs::read_to_string(state.join("drafts.json")).unwrap(),
+        drafts
+    );
+    assert!(!missing.exists() && !standalone.exists());
+    spi030_click(cx, &mut vctx, "unsent-chat-0");
+    assert_composer_text_and_caret(
+        cx,
+        &mut vctx,
+        &window,
+        "Standalone\n漢🙂",
+        "Standalone\n漢🙂".encode_utf16().count(),
+    );
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t == &format!("Effective working path: {}", missing.display()))
+    );
+    assert!(!missing.exists() && !standalone.exists());
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("drafts.json")).unwrap()).unwrap();
+    // Selection may notify, but an identical snapshot is not a migration trigger.
+    assert!(saved.is_array());
+    vctx.simulate_input(" appended");
+    settle_for_a11y(cx, &mut vctx);
+    let saved: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(state.join("drafts.json")).unwrap()).unwrap();
+    assert_eq!(saved["version"], 1);
+    assert_eq!(saved["records"][0]["project"], standalone.to_str().unwrap());
+    assert_eq!(saved["records"][0]["cwd"], missing.to_str().unwrap());
+    assert_eq!(saved["records"][0]["title"], "Own title");
+    assert_eq!(saved["records"][1]["project"], project.to_str().unwrap());
+    assert_eq!(saved["records"][1]["cwd"], serde_json::Value::Null);
+    assert!(saved["records"][0].get("order").is_none());
+    assert!(!missing.exists() && !standalone.exists());
+    spi030_click(cx, &mut vctx, "unsent-chat-1");
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Working folder setup did not finish"))
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn persisted_chats_protected_projects_keep_original_and_require_restart_after_repair(
+    cx: &mut TestAppContext,
+) {
+    for case in ["future", "corrupt", "unreadable", "extension"] {
+        let fixture = DisposableFixture::create();
+        let state = fixture.root().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let file = state.join("projects.json");
+        let original = match case {
+            "future" => serde_json::json!({"version":999,"records":[]}).to_string(),
+            "extension" => serde_json::json!([{"path":fixture.project_dir(),"name":"Known project","unknown":"keep"}]).to_string(),
+            _ => "[broken".to_owned(),
+        };
+        if case == "unreadable" {
+            std::fs::create_dir(&file).unwrap();
+        } else {
+            std::fs::write(&file, &original).unwrap();
+        }
+        let task = cx.update(|cx| app::open_main_window_with_state_dir(&state, cx));
+        let window = task.await.unwrap();
+        let mut vctx = VisualTestContext::from_window(*window, cx);
+        settle_for_a11y(cx, &mut vctx);
+        let texts = read_a11y_texts(cx, *window);
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.starts_with("Project storage warning:"))
+        );
+        assert!(!texts.iter().any(|t| t == "No projects yet"));
+        let added = fixture.root().join("added");
+        std::fs::create_dir(&added).unwrap();
+        window
+            .update(cx, |root, _, cx| root.add_project(cx))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![added]));
+        settle_for_a11y(cx, &mut vctx);
+        if case == "unreadable" {
+            assert!(file.is_dir());
+        } else {
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), original);
+        }
+        // Repair cannot make this session's incomplete snapshot safe. A
+        // subsequent ordinary save must still leave the repaired bytes alone.
+        if case == "unreadable" {
+            std::fs::remove_dir(&file).unwrap();
+        }
+        let repaired =
+            serde_json::json!([{"path":"/retained-after-repair","name":"Retained"}]).to_string();
+        std::fs::write(&file, &repaired).unwrap();
+        let another = fixture.root().join("another");
+        std::fs::create_dir(&another).unwrap();
+        window
+            .update(cx, |root, _, cx| root.add_project(cx))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![another]));
+        settle_for_a11y(cx, &mut vctx);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), repaired);
         window.update(cx, |_, w, _| w.remove_window()).unwrap();
         cx.run_until_parked();
     }
