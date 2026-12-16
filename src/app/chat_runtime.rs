@@ -787,9 +787,15 @@ mod tests {
     fn readiness_completing_while_quit_waits_settles_to_idle() {
         let mut runtime = ChatRuntime::new();
         assert!(runtime.begin_preparing());
-        assert!(runtime.activity().is_active(), "quit must wait while preparing");
+        assert!(
+            runtime.activity().is_active(),
+            "quit must wait while preparing"
+        );
         runtime.settle_preparing();
-        assert!(!runtime.activity().is_active(), "readiness completion releases quit");
+        assert!(
+            !runtime.activity().is_active(),
+            "readiness completion releases quit"
+        );
         assert_eq!(runtime.activity(), Activity::Idle);
         // A repeated/late settle cannot resurrect a completed preparation.
         runtime.settle_preparing();
@@ -913,5 +919,4 @@ mod tests {
         runtime.end_project_closing();
         assert_eq!(runtime.activity(), Activity::Idle);
     }
-
 }

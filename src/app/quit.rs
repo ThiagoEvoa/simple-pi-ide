@@ -111,9 +111,7 @@ impl RootView {
                 self.chats
                     .get(path)
                     .and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    .is_some_and(|chat| {
-                        chat.chat_runtime.activity() == Activity::Deleting
-                    })
+                    .is_some_and(|chat| chat.chat_runtime.activity() == Activity::Deleting)
             })
             .cloned()
             .collect();

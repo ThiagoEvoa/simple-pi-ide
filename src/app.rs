@@ -2811,9 +2811,7 @@ impl RootView {
             let stop_enabled = stop.is_some()
                 && match chat.chat_runtime.activity() {
                     chat_runtime::Activity::Running => true,
-                    chat_runtime::Activity::Stopping => {
-                        stop_outcome == Some(StopOutcome::Failed)
-                    }
+                    chat_runtime::Activity::Stopping => stop_outcome == Some(StopOutcome::Failed),
                     _ => false,
                 };
             let stop_description = if !stoppable {
