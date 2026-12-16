@@ -120,6 +120,7 @@ gpui::actions!(
 mod chat_runtime;
 mod compact;
 mod copy;
+mod draft_writer;
 mod files;
 mod fork;
 mod persistence;
@@ -1468,19 +1469,21 @@ impl RootView {
                 closing_checks.begin_shutdown();
             }
         });
-        let draft_bytes = Arc::new(persistence::DraftStore::default());
+        let draft_bytes = Arc::new(persistence::DraftStore::new(
+            &state_dir,
+            cx.background_executor().clone(),
+        ));
         let quitting_drafts = draft_bytes.clone();
-        let quitting_state = state_dir.clone();
         let quitting_checks = pi_checks.clone();
         let quit = cx.on_app_quit(move |_, cx| {
             // App-level hook also covers Quit while the window is still open.
             quitting_checks.begin_shutdown();
             let checks = quitting_checks.clone();
             let drafts = quitting_drafts.clone();
-            let state = quitting_state.clone();
+            let revision = drafts.writer.revision();
             cx.background_spawn(async move {
                 checks.shutdown();
-                let _ = persistence::write_drafts(&state, &drafts);
+                let _ = persistence::write_drafts(&drafts, revision).await;
             })
         });
         let mut view = Self {
@@ -1525,8 +1528,7 @@ impl RootView {
         };
         view.restore_drafts(cx);
         // Launch/discovery alone must not rewrite healthy legacy files.
-        view.cache_drafts();
-        view.watch_drafts(cx);
+        view.draft_bytes.writer.initialize(view.draft_snapshot());
         for project in view
             .sidebar_groups()
             .filter(|(_, p)| p.is_available())
@@ -1604,12 +1606,18 @@ impl RootView {
             let context = prepare.await;
             let effective = context.as_ref().ok().map(|context| context.path.clone());
             let _ = this.update(cx, |this, cx| {
+                // Quit has committed its final snapshot. Do not adopt a late
+                // preparation result after closing durable-state admissions.
+                if this.pi_checks.is_closed() {
+                    return;
+                }
                 if let Some(chat) = this
                     .chats
                     .get_mut(&owner)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
                     chat.working_context = Some(context);
+                    this.cache_drafts();
                     cx.notify();
                 }
             });
@@ -1711,6 +1719,7 @@ impl RootView {
             return;
         }
         chat.working_context = None;
+        self.cache_drafts();
         self.prepare_working_context(path, id, cx);
         cx.notify();
     }
@@ -1734,6 +1743,7 @@ impl RootView {
             .entry(path.clone())
             .or_default()
             .push(Chat::empty(id, cx));
+        self.cache_drafts();
         self.prepare_working_context(path.clone(), id, cx);
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
@@ -1985,6 +1995,7 @@ impl RootView {
         message.replace_range(replace.clone(), replacement);
         self.composer_goal_x = None;
         self.slash_edited();
+        self.cache_drafts();
         Some(replace.start..replace.start + replacement.len())
     }
 
@@ -2450,6 +2461,8 @@ impl RootView {
                     if session.session_name.is_some() {
                         chat.title = session.session_name.clone();
                     }
+                    this.cache_drafts();
+                    let chat = this.chats.get_mut(&path)?.iter_mut().find(|c| c.id == id)?;
                     let selections = session.selections().clone();
                     let available = selections.available();
                     let model_available = selections.model_available();
@@ -2502,6 +2515,7 @@ impl RootView {
                     if cleared && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
                         this.reset_composer_selection();
                     }
+                    this.cache_drafts();
                     cx.notify();
                     Some((turn_serial, user_index, run_generation))
                 })
@@ -2629,6 +2643,9 @@ impl RootView {
                     // Final result replaces only this turn's response rows,
                     // including any snapshot coalesced just before completion.
                     chat.replace_turn_entries(response_start, result.messages);
+                    if restored {
+                        this.cache_drafts();
+                    }
                     if restored && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
                         this.reset_composer_selection();
                     }

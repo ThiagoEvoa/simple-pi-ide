@@ -181,6 +181,7 @@ impl RootView {
                         }
                     }
                 }
+                this.cache_drafts();
                 cx.notify();
             });
             // Removed chats/rejected completions must not reap Pi on the UI thread.

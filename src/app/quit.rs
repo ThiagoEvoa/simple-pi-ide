@@ -9,6 +9,7 @@ gpui::actions!(app, [Quit]);
 #[derive(Default)]
 pub(super) struct QuitDialog {
     stopping: bool,
+    saving_drafts: bool,
     failures: Vec<String>,
     pending: Vec<String>,
     // Retain forks present when Quit was requested, including those that
@@ -53,30 +54,61 @@ impl RootView {
     }
 
     fn finish_quit(&mut self, cx: &mut Context<Self>) {
-        // Stop confirmation has already settled. Close idle conversations and
-        // include all cleanup already in flight before allowing AppKit to exit.
-        // GPUI's will-quit hook has a timeout, so it is only a fallback barrier.
         if self.pi_checks.is_closed() {
             return;
         }
-        self.quit_dialog.get_or_insert_with(QuitDialog::default);
-        self.pi_checks.begin_shutdown();
+        let dialog = self.quit_dialog.get_or_insert_with(QuitDialog::default);
+        if dialog.saving_drafts {
+            return;
+        }
+        dialog.saving_drafts = true;
+        dialog.failures.clear();
+        let generation = self.quit_generation;
+        self.cache_drafts();
+        let drafts = self.draft_bytes.clone();
         cx.notify();
-        let checks = self.pi_checks.clone();
-        let cleanup = cx.background_spawn(async move {
-            checks.shutdown();
-        });
-        cx.spawn(async move |_this, cx| {
-            cleanup.await;
-            // Does not depend on RootView still existing: the cleanup task owns
-            // its barrier, and native termination is allowed only after it.
-            let _ = cx.update(|cx| {
-                #[cfg(target_os = "macos")]
-                native::allow_termination();
-                cx.quit();
-            });
-        })
-        .detach();
+        cx.spawn(async move |this, cx| {
+            // Working-context completions can still arrive while the save is
+            // pending. Drain through the latest required revision before closing
+            // admissions; the modal already prevents any new composer edits.
+            loop {
+                let revision = drafts.writer.revision();
+                let result = persistence::write_drafts(&drafts, revision).await;
+                let decision = this.update(cx, |this, cx| {
+                    if this.quit_generation != generation || this.quit_dialog.is_none() {
+                        return None;
+                    }
+                    if result.is_err() {
+                        let dialog = this.quit_dialog.as_mut().unwrap();
+                        dialog.saving_drafts = false;
+                        dialog.stopping = false;
+                        dialog.failures = vec!["Could not save chat drafts. Nothing was reported saved. Stay Open to recover drafts/check app-state storage, or retry Quit.".into()];
+                        cx.notify();
+                        return None;
+                    }
+                    if this.draft_bytes.writer.revision() > revision {
+                        return Some(false);
+                    }
+                    this.pi_checks.begin_shutdown();
+                    cx.notify();
+                    Some(true)
+                }).ok().flatten();
+                match decision {
+                    Some(false) => continue,
+                    Some(true) => break,
+                    None => return,
+                }
+            }
+            let checks = this.update(cx, |this, _| this.pi_checks.clone()).ok();
+            if let Some(checks) = checks {
+                cx.background_executor().spawn(async move { checks.shutdown() }).await;
+                cx.update(|cx| {
+                    #[cfg(target_os = "macos")]
+                    native::allow_termination();
+                    cx.quit();
+                });
+            }
+        }).detach();
     }
 
     fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -97,7 +129,7 @@ impl RootView {
         let Some(dialog) = &mut self.quit_dialog else {
             return;
         };
-        if dialog.stopping && dialog.failures.is_empty() {
+        if dialog.saving_drafts || (dialog.stopping && dialog.failures.is_empty()) {
             return;
         }
         dialog.stopping = true;
@@ -273,7 +305,7 @@ impl RootView {
                 .into_any_element();
         }
         let dialog = self.quit_dialog.as_ref().unwrap();
-        let can_retry = !dialog.stopping || !dialog.failures.is_empty();
+        let can_retry = !dialog.saving_drafts && (!dialog.stopping || !dialog.failures.is_empty());
         let renaming = self
             .chats
             .values()
@@ -305,7 +337,9 @@ impl RootView {
                     .last_operation_kind()
                     .map_or("session operation", OperationKind::label)
             });
-        let status = if deleting && dialog.failures.is_empty() {
+        let status = if dialog.saving_drafts {
+            "Saving chat drafts — waiting for durable storage before closing…".to_string()
+        } else if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {
             "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()

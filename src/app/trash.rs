@@ -269,8 +269,7 @@ impl RootView {
         let session = chat.session.take();
         // Exclude the pending deletion from all snapshots. Persist it before
         // reporting success; failed writes keep the draft available to retry.
-        self.cache_drafts();
-        let state = self.state_dir.clone();
+        let revision = self.cache_drafts();
         let drafts = self.draft_bytes.clone();
         let dialog = self.delete_dialog.as_mut().unwrap();
         dialog.pending = true;
@@ -279,7 +278,7 @@ impl RootView {
         let saving = cx.background_spawn(async move {
             drop(session);
             cleanup_checks.wait_for_cleanup();
-            persistence::write_drafts(&state, &drafts)
+            persistence::write_drafts(&drafts, revision).await
         });
         cx.spawn_in(window, async move |this, cx| {
             let result = saving.await;
@@ -306,6 +305,7 @@ impl RootView {
                         chat.session_notice = Some("Could not save draft deletion. The draft has not been removed. Check app-state storage permissions and free space, then retry or cancel.".into());
                     }
                     dialog.pending = false;
+                    this.cache_drafts();
                 }
                 cx.notify();
             });

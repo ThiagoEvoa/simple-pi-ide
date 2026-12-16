@@ -243,7 +243,7 @@ impl RootView {
             chat.chat_runtime.end_project_closing();
             chat.chat_runtime.begin_deleting(); // Now exclude drafts from durable snapshots.
         }
-        self.cache_drafts();
+        let revision = self.cache_drafts();
         let drafts = self.draft_bytes.clone();
         let state = self.state_dir.clone();
         let projects: Vec<_> = self
@@ -257,7 +257,7 @@ impl RootView {
             .collect();
         let project_restore_failed = self.project_restore_failed;
         let saving = cx.background_spawn(async move {
-            let drafts_saved = persistence::write_drafts(&state, &drafts).is_ok();
+            let drafts_saved = persistence::write_drafts(&drafts, revision).await.is_ok();
             let projects_saved = drafts_saved
                 && try_save_projects(&state, &projects, project_restore_failed).is_ok();
             (drafts_saved, projects_saved)
@@ -305,6 +305,7 @@ impl RootView {
                 }
             }
         }
+        self.cache_drafts();
     }
 
     fn prune_deleted_chat_navigation(&mut self) {
