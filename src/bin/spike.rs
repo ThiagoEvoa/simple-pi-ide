@@ -4,7 +4,9 @@
 //! transcript receiving scripted events, and a large side-by-side diff with
 //! independent scroll regions. This binary is not part of the production app;
 //! it exists only to exercise the workspace through a user-facing path on
-//! real macOS (see issue #3 / SPI-002).
+//! real macOS (see issue #3 / SPI-002). Since SPI-064 this binary compiles
+//! only with the explicit dev-probes feature:
+//! `cargo build --locked --features dev-probes --bin spike`.
 
 use gpui::{
     App, Bounds, KeyBinding, QuitMode, SharedString, TitlebarOptions, WindowBounds, WindowOptions,

@@ -4,6 +4,9 @@
 
 These notes preserve the implementation details, acceptance checks, and known
 limitations previously documented in the README. Run commands from the repository root.
+For the implementation invariants behind these behaviors (ownership, process
+lifecycle, persistence, transport, cwd identity, storage), see the
+[Architecture guide](architecture.md).
 
 # simple-pi-ide
 
@@ -1384,3 +1387,631 @@ macOS/Pi environment, scenario results, reproduction steps and published evidenc
 The report is **not a release approval**: failing checks and inherited accessibility
 blockers remain explicit. Run `python3 -B tests/native_release_spi051.py --help`
 for the sequential disposable-fixture runner; it never installs Pi or waives gaps.
+
+## Fast verification gate (SPI-052)
+
+`scripts/fast-checks.sh` is the single documented fast verification entry point.
+It runs every required automated check, aggregates **all** failures (it does not
+stop at the first), and exits non-zero if any check fails. The macOS release
+workflow runs this gate as a `validate` job before the `release` job, so a public
+snapshot cannot be published unless the fast checks for that exact checked-out
+SHA pass.
+
+Exact local commands (run from the repository root):
+
+```sh
+bash scripts/fast-checks.sh
+```
+
+The gate runs, in order:
+
+| Check | Command |
+| --- | --- |
+| Locked library tests | `cargo test --locked --lib` |
+| Behavior suite (non-ignored) | `cargo test --locked --test behavior` |
+| Dev-probes tests (independent configuration) | `cargo test --locked --features dev-probes --lib --test behavior` |
+| Python packaging tests | `python3 -m unittest discover -s tests -p test_macos_package.py -v` |
+| Release-runner regression | `python3 -m unittest discover -s tests -p test_release_spi051.py -v` |
+| Clippy (all targets) | `cargo clippy --locked --all-targets` |
+| Clippy (dev-probes targets) | `cargo clippy --locked --all-targets --features dev-probes` |
+
+The default and `dev-probes` configurations run as separate cargo invocations
+(SPI-064), so feature unification cannot hide a missing default dependency or
+a probe visibility problem.
+
+**Configured Rust selection.** The gate uses the repository's default `cargo` on
+`PATH` (the same `cargo test --locked` baseline the card specifies). In CI both
+the `validate` and `release` jobs install the `stable` toolchain via `rustup`
+first, so the gate and the release build use the same stable Rust. Locally the
+gate uses whatever stable/default toolchain `rustup` resolves; no toolchain file
+is committed, so no pinned version is enforced beyond `--locked` dependency
+resolution.
+
+**Formatting is intentionally excluded.** `cargo fmt --all -- --check` reports
+pre-existing diffs at the SPI-052 baseline (89 measured diffs); bringing it to
+clean is out of scope for this gate and must not be silently introduced as
+warning-as-error cleanup. Clippy is included because its baseline is clean
+(0 errors).
+
+**Scripted checks vs. real-Pi/native evidence.** A green fast gate proves only
+the scripted, disposable-state checks above. It does **not** establish native
+AppKit behavior, an actual installed Pi, clipboard behavior, VoiceOver, or
+packaged-runtime success. The 10 ignored behavior checks require a real locally
+installed Pi and are never run by the gate; they remain explicit gaps. Since
+SPI-064 the five ignored checks that depend on the probe modules
+(`spi014`–`spi018` actual-Pi) additionally compile only with the explicit
+`dev-probes` feature (see below); the default gate still compiles the other
+five ignored checks, and the real-Pi evidence runner requests
+`--features dev-probes` explicitly so the gated checks are never silently
+skipped. Real-Pi
+and native/VoiceOver evidence is recorded separately (see the SPI-051 release
+report above) and is never substituted by a scripted CI pass.
+
+## SPI-056: authoritative chat activity contract
+
+`Chat.chat_runtime` (in `src/app/chat_runtime.rs`) is the single authoritative
+source of a chat's activity. Every consumer reads and transitions activity
+through this contract; no parallel booleans (`checking_pi`, `deleting`,
+`closing_for_project_delete`, `connection_lost`) or enums (`RunState`) remain.
+
+```
+                 ┌────────────────────────────────────────────────┐
+                 │              Chat.chat_runtime                │
+                 │                                                │
+  Send press ───▶│ begin_preparing ──▶ Preparing                  │
+                 │   │ settle_preparing      │ begin_run          │
+                 │   │                       ▼                    │
+                 │   │                    Running ◀── request_stop│
+                 │   │                       │        │          │
+                 │   │                       ▼        ▼          │
+                 │   │                    (settle_run) Stopping  │
+                 │   │                       │                   │
+                 │   ▼                       ▼                   │
+                 │  Idle ◀──────────────── Idle/Stopping         │
+                 │   │                                           │
+                 │   │ begin / settle (token-checked)            │
+                 │   ▼                                           │
+                 │  Operation(kind) ── settle ──▶ Idle | Closed  │
+                 │                                                │
+                 │  begin_deleting / end_deleting   (Idle|Closed) │
+                 │  begin_project_closing / end_project_closing   │
+                 │                                  (Idle|Closed) │
+                 │  mark_closed (writer reaped) ──▶ Closed       │
+                 └────────────────────────────────────────────────┘
+```
+
+**Invariants**
+
+1. **One source of truth.** `Chat::is_busy()` delegates to
+   `chat_runtime.activity().is_active()`; send/stop guidance, the sidebar
+   activity label, quit gating, and deletion gating all derive from the same
+   `Activity` view. `Idle` and `Closed` are not busy.
+2. **Token/generation-checked transitions.** Session operations settle with an
+   `OperationToken` (chat id + generation + kind); runs settle with a run
+   `generation`. A stale or foreign settlement is rejected and cannot disturb
+   a newer attempt (stale streaming completion, delayed completion after chat
+   switch, rejected stale tokens).
+3. **Snapshots are immutable per attempt.** Prompt/model/thinking/cwd captured
+   at Send press are held by the attempt, not by mutable chat fields; a later
+   selection change cannot alter an in-flight run.
+4. **Deletion never interrupts live activity.** `begin_deleting` /
+   `begin_project_closing` are accepted from `Idle` or `Closed` only; a live
+   run or session operation must settle first. `Closed` (writer already reaped)
+   may still be trashed or cascaded.
+5. **Bounded mailbox / per-chat updates.** The runtime keeps the bounded
+   latest-snapshot mailbox and per-chat/turn-serial update checks; runtime
+   settlement applies to the chat identified by the token, never to whichever
+   chat is currently selected.
+6. **Recovery-notice fields are not activity sources.** `delete_failed` and
+   `rename_unconfirmed` record that recovery is required; they never duplicate
+   activity. A reaped connection is represented solely by `Activity::Closed`.
+7. **UI editing/navigation state stays separate.** Drafts, focus, selection,
+   and dialogs are owned by the view and are never written by the runtime.
+
+## SPI-057: child ownership and asynchronous shutdown
+
+`src/pi/children.rs` owns the window's child registry and reaper. Compared with
+one cleanup thread per child (unbounded during rapid discovery), one worker per
+window polls all cleanup handles together. Unlike simply removing a child and
+unlocking before waiting, its registry entry survives ownership transfer:
+
+| State | Registry / authority | Completion |
+| --- | --- | --- |
+| Registered | Entry holds the `Child` | Pending |
+| Cleanup queued | Entry holds `Child`, cleanup requested | Pending |
+| Cleanup in progress | Entry stays present; single reaper holds `Child` | Pending |
+| Fully reaped | `Child::try_wait` returned `Some(ExitStatus)`; entry removed | Exit status retained by completion handle |
+
+Child/run keys are window-local monotonic IDs, **not PIDs**. No process-name,
+process-group or descendant killing is used. Already-exited children are reaped
+without signalling. Dropping session pipes requests EOF, and dropping its guard
+only queues cleanup. The worker allows one second of EOF grace, then calls
+`Child::kill` and polls until the owned handle has actually been waited for.
+Shutdown may skip grace; a successful kill alone never publishes completion.
+The worker exits when drained, and retains the registry independently of the
+root view while cleanup remains. There is at most one active reaper per window,
+not one worker per stream token or cleanup request.
+
+### Synchronization and reservations
+
+- `PiChecks::is_closed` is an atomic load; foreground status does not take the
+  registry mutex. Runtime/chat activity remains the SPI-056 UI-owned contract.
+- The registry lock serializes spawn/registration, closure, cleanup requests,
+  ownership transfer and completion publication. No registry lock spans child
+  polling, kill, sleep, RPC, or a completion wait. Spawn itself stays inside the
+  registration transaction: shutdown either includes the child or rejects it.
+- Lock order is **registry → completion status** when publishing a reap.
+  Completion waiters hold only the completion lock (released by the condition
+  variable), never acquire the registry while holding it, and perform no UI
+  callbacks. Registry-barrier waits also release their mutex while waiting.
+- Run tokens released during uncertain writer cleanup retain their canonical
+  effective-cwd claims until reap. The cleaning writer itself also reserves its
+  canonical cwd (including aliases). Read-only preview/catalog children never
+  create writer reservations. Explicit Continue retains the existing permission
+  to override a cwd warning; no new implicit concurrency is introduced.
+- Background readiness failures, unusable turns and uncertain mutations use
+  `PiSession::close` to settle only after reaping. Successful first-connection
+  preparation that cannot dispatch (unavailable model/thinking or working
+  folder) also stays Preparing until the discarded connection is closed in
+  background and its run token is released. Send stays gated during cleanup;
+  an immediate retry must not conflict with its own previous writer. Existing
+  idle conversations are retained where appropriate rather than discarded.
+  Resume uses the same completion rule: every post-open rejection explicitly
+  closes/reaps in its background worker. The application handoff slot remains
+  owned through disposal of cancelled, stale or duplicate successful results,
+  including loss of the original window. Reopening a chooser or navigating
+  the sidebar cannot open another same-history writer before that barrier.
+  No wait is performed inside a GPUI update and no real cwd claim is removed.
+  Single-session, unsent-draft
+  and project deletion wait for cleanup even when a failed session's slot is
+  already empty. That conservative deletion barrier may wait for unrelated
+  cleanup, but does not close unrelated live chats or block their UI/streaming.
+
+### Quit, teardown and failures
+
+After existing Stop/operation confirmation, Quit and native window-close begin
+closure on the foreground, await `shutdown` on GPUI's background executor, and
+only then allow AppKit termination. The UI shows an irreversible closing phase;
+Stay Open remains available **before** committing this phase, not after. The
+awaiting task retains its barrier even if the root entity disappears.
+`on_app_quit` repeats the barrier in background cleanup and flushes drafts;
+RootView Drop/window-closed fallback only queues shutdown. GPUI 0.3's will-quit
+hook has a 200 ms timeout, so it is not the normal child-termination gate.
+Abrupt OS/process termination cannot be made graceful by Drop.
+
+Spawn failure creates no child record. Pipe/setup failures retain an owning
+guard. Failed kill or wait retains the actual `Child`, registry entry and cwd
+claim; the worker retries and shutdown/deletion remains pending rather than
+claiming success or forgetting a possible writer. A wait error does not permit
+signalling a possibly recycled PID; kill is attempted only after `try_wait`
+confirms the owned child is still running. A worker-start failure keeps
+pending ownership, reports a sanitized diagnostic, and subsequent cleanup or
+shutdown requests retry starting the worker. Persistent OS failure deliberately
+prevents completion; it is not converted into a successful close. Multiple
+cleanup/shutdown callers share the same reaped result, never double-waiting.
+
+### Verification and limits
+
+- `cargo test --locked --lib spi057`: disposable Python children coordinate
+  startup/EOF/release; covers nonblocking status/drop, unrelated production RPC
+  streaming, normal EOF, forced kill, already-exited child, cwd aliases,
+  concurrent cleanup/shutdown, 24 spawn/shutdown races, and spawn failure.
+  `try_wait` exit evidence, not process searches, establishes reaping.
+- `cargo test --locked --test behavior spi057_first_connection_retry`:
+  a socket handshake holds the discarded first writer at EOF for unavailable
+  provider, thinking and working-folder cases. The UI remains Checking with
+  Send gated (including an attempted retry); a child acknowledgement proves
+  it remained alive through those assertions. Releasing exit then allows the
+  retained draft to send without a false self-concurrency warning.
+- `cargo test --locked --test behavior spi057_resume_retry`: chooser and
+  sidebar readiness, missing/mismatched identity, history canonicalization,
+  saved model/thinking, history, working-folder, binding and cancellation
+  failures hold an external writer at EOF. Retry remains unavailable until
+  release/reap, then opens the unchanged history. A child socket acknowledgement
+  proves it stayed alive during the gate assertions, without PID polling.
+- `cargo test --locked --lib spi057_stale_resume`: an already-successful
+  result at the application completion seam is cancelled, superseded or made
+  duplicate before import; an existing history is retained. Its real child is
+  held at EOF; the handoff slot stays occupied through disposal and becomes available after reap. This explicitly covers the race
+  after the background worker's last cancellation check.
+- The initial slow-EOF regression measured a **953.6 ms** foreground status
+  block on the old implementation. The fixed regression bounds that status
+  access below 200 ms while exit is held. This is controlled-subprocess
+  evidence, **not** a measurement of native UI stall duration.
+- `bash scripts/fast-checks.sh`: complete library/behavior/packaging/release-runner
+  suites and repository-policy Clippy. Focused Stop/Quit/project-delete paths
+  remain part of those suites. Scripted Quit tests no longer attempt to send
+  after the test platform's no-op native quit; they verify the closing phase
+  and preserved applicable drafts instead.
+- Native macOS `tests/native_spi025.py` passed with `--entry terminate --idle`,
+  `--entry close` (concurrent chats, failed Stop and retry), and
+  `--entry terminate --readiness`, using only disposable scripted Pi children.
+  These checks do not establish actual-provider, VoiceOver or packaged-runtime
+  behavior, nor inject OS kill/wait failures. Slow-EOF responsiveness itself is
+  covered by the controlled subprocess/transport regression, not a native
+  latency benchmark.
+
+An additional `tests/native_spi022.py` run timed out at its first
+`A-first`/running-sidebar assertion, and its failure cleanup timed out after
+force-closing the app. It is not counted as passing native streaming evidence;
+the cause was not established. The bounded disposable child fixture exits on
+its own deadline. The production-transport streaming regression and native
+SPI-025 concurrent-chat checks above are the verified evidence.
+
+## SPI-058: versioned app-owned local state
+
+`projects.json` and `drafts.json` accept the original unversioned JSON arrays
+(legacy version 0) and the explicit version 1 envelope:
+
+```json
+{"version": 1, "records": []}
+```
+
+Project records have required string `path` and `name` fields. Project array
+order is sidebar order; paths are restored exactly, not canonicalized or created
+by decoding. Draft records have required string `project` (the owning project
+path, or the app-state `chat-workspace` path for standalone Chat) and `message`.
+Optional `title` and `cwd` default to null when absent. Non-null values must be
+strings; draft project/cwd paths must be absolute. Missing cwd means working
+context setup did not complete, **not** permission to allocate a replacement.
+A saved cwd whose directory no longer exists remains unavailable. Text and
+multiline Unicode are preserved. Draft array order is authoritative; legacy
+numeric `order` is accepted but new saves omit that runtime-ID hint. Runtime
+chat IDs, selection, GPUI focus/entities, credentials, and Pi history/transcripts
+are not part of either schema. A restart selects no chat and does not open a
+live Pi writer while loading.
+
+Loading is read-only. Launch and session-discovery notifications do not require
+migration. The next ordinary successful project change or draft save (including
+the final quit flush) lazily publishes version 1 using a same-directory,
+create-new temporary file, file sync, and atomic rename. Failure before rename
+leaves the destination intact and removes the temporary file. This is not a
+multi-process transaction, a merge policy, or a power-loss durability guarantee;
+the last supported writer still wins. No database or debounce policy is added.
+
+Compatibility and preservation policy:
+
+- Missing files mean fresh state. Invalid JSON, unreadable files, invalid
+  envelopes, any unsupported version (including a future version), and unknown
+  envelope fields protect the original from ordinary saves.
+- Projects retain the legacy tolerant-row contract: entries with absent or
+  non-string `path`/`name`, including non-object entries, are skipped with indexed
+  diagnostics. Valid entries retain order. **These malformed rows may be omitted
+  by the next ordinary rewrite**, in both legacy and version 1 stores. Unknown
+  record fields are different: known project fields can still be displayed, but
+  the entire original store is protected so extension data is not discarded.
+  The sidebar reports load warnings instead of presenting a failed restore as
+  an empty fresh install. A protected startup project restore stays write-blocked
+  for the lifetime of that window, even if the file is repaired meanwhile.
+- Draft restore validates the entire snapshot before creating runtime chats.
+  Any malformed row, invalid path, unknown record field, or failed load disables
+  draft autosave (and the final flush); a valid prefix cannot replace the
+  original. This is at least as conservative as the previous draft policy.
+  New runtime edits can remain in memory but are **not durable** while the
+  existing “Draft storage unreadable” warning is shown.
+- Error results include the file/entry context; diagnostics do not log draft
+  contents. Project save also rechecks the on-disk compatibility policy before
+  replacing a file. This does not claim coordination with concurrent instances.
+
+Repair/retry: stop editing and copy any new in-memory text somewhere safe before
+closing a window with storage warnings. Back up the affected file before manual
+repair. Restore a complete supported legacy array or version 1 envelope; for a
+future version, reopen with a compatible newer app rather than downgrading or
+stripping fields. Correct filesystem permissions/free-space failures, then
+restart to reload the full store and clear startup protection. A publish-only
+failure does not latch restore protection: after fixing storage, another ordinary
+save/deletion retry can succeed. No automatic corrupt-file repair is attempted.
+
+Privacy: app state is local plaintext, not encrypted. Newly replaced project and
+draft files and their temporary files use owner-only Unix mode `0600`; containing
+directories retain the existing umask-based creation policy. Existing files are
+not chmod-ed merely by loading. Pi keeps ownership of its own configuration and
+history. `session-associations/*.json` remains the separate immutable version 1
+format: idempotent bind is allowed, but conflicting, malformed, or future records
+are never replaced. Its existing hard-link publish/permissions policy is unchanged.
+
+Verification uses disposable filesystem fixtures only: `cargo test --locked
+--lib local_state`, the library's association compatibility tests, and behavior
+filters `persisted_chats`, `standalone_chat`, `unsent_chat`, `project_delete`.
+These checks cover legacy/versioned round trips, lazy migration, null defaults,
+Unicode/order/ownership, missing context, corrupt/partial/future/unreadable state,
+atomic-publish failure/retry, and original-byte preservation. The shared
+`bash scripts/fast-checks.sh` remains the required scripted gate. Scripted GPUI
+coverage does not establish native AppKit, actual-Pi, clipboard, VoiceOver, or
+packaged-runtime success.
+
+## SPI-059 — revision-aware draft scheduling
+
+Draft autosave is triggered by durable mutations, not RootView notifications.
+The mutation inventory is:
+
+| Producer | Durable capture |
+| --- | --- |
+| New project/standalone chat | New unsent row, before working-context preparation |
+| Composer native/IME insertion, replacement and deletion | Updated text |
+| Slash command/picker consumption and Copy | Cleared command draft |
+| Working-context completion/retry | Effective cwd, or `null` for incomplete/error setup (unchanged v1 schema) |
+| Send/history adoption, failed-acceptance recovery | Draft-to-history removal or recovered unsent text |
+| Rename/fork settlement | Updated title/history identity, including uncertain fork recovery |
+| Confirmed draft deletion / project cascade | Pending deletion excluded, retained through subsequent captures |
+| Failed deletion | Explicit recovery capture after restoring the retained chat's flags |
+| Normal Quit | Final coherent capture and revision-specific barrier |
+
+Focus, hover, scroll, selection, sidebar discovery, stream tokens and ordinary
+render notifications do not capture or encode drafts. Captures contain owned
+`StoredDraft` values sorted by runtime chat ID; schema v1 and legacy-read safety
+remain unchanged. Equal captures do not create a revision or rewrite the file.
+
+Each store owns one background-executor drain job and one replaceable latest
+snapshot. The job holds at most its in-flight capture plus that mailbox; edits
+while it is queued/in flight replace obsolete pending work instead of spawning
+more jobs. Encoding and the existing private, synced temporary-file/atomic-rename
+operation run off the UI. No debounce timer is needed: queued/in-flight work is
+the coalescing window. A global store revision captures all chats coherently;
+it is not a Pi/session generation and is not stored in the disk schema.
+
+`flush(r)` returns an acknowledgment only after a successful atomic replacement
+at revision `>= r`. Duplicate/concurrent flushes share the owned writer and do
+not rewrite an acknowledged revision. Dropping a flush future cancels only its
+acknowledgment, not the save. Failed writes leave the durable revision unchanged,
+fail pending acknowledgments, retain the newest dirty capture, and stop (no
+retry spin). A subsequent durable mutation or explicit flush retries it.
+Ordinary autosave failures are logged; failed deletion and Quit also expose
+recovery in the UI.
+
+Deletion keeps the chat in its deleting state until its flush succeeds. All
+newer captures exclude that chat, so an unrelated chat update cannot resurrect
+it or falsely satisfy the deletion barrier. Only after a failed acknowledgment
+may the UI restore the retained draft and publish a recovery revision. Project
+cascades await draft removal before saving project-list removal; partial Trash
+outcomes retain the existing recovery behavior.
+
+Normal Quit first waits for the latest required draft revision, rechecking for
+working-context completions while pending, then closes Pi admissions and awaits
+owned child cleanup. A failed/protected draft store keeps the app open with
+Stay Open/retry recovery rather than reporting save success. Late preparation
+results are not adopted after shutdown admissions close. The application quit
+hook retains a final flush as a fallback; the writer's owned job can outlive the
+view, but abrupt process termination is not a per-keystroke durability guarantee.
+Storage ownership/locks are separate from the process registry, and no mailbox
+lock crosses disk work or a UI callback.
+
+Verification uses disposable real storage and one-shot gates at the writer IO
+seam: 1,000 queued edits/two chats, held old/new writes, deletion plus another
+chat's edit and restart, duplicate/simultaneous flushes, invalid future targets,
+failed rename/retry, canceled acknowledgment, and Quit pending/failure/retry.
+Test-only persisted-revision instrumentation checks coalescing/duplicate-write
+bounds alongside reopened state. Scripted GPUI close/reopen is exercised; native
+AppKit close/relaunch, packaged runtime, VoiceOver and actual-provider Pi are not
+established by these checks.
+
+## SPI-060 — acknowledged asynchronous project metadata
+
+The project mutation/durability inventory is:
+
+| Producer | Snapshot / acknowledgment policy |
+| --- | --- |
+| Folder-picker result inserting a canonical project | Capture ordered projects; queue a background save; select immediately as runtime-only state |
+| Picker cancel / duplicate canonical path / permanent Chat | No metadata change or new save; retain existing navigation behavior |
+| Public metadata-only `remove_project` | Forget metadata immediately, capture the remainder; never touch files, worktrees, histories or drafts |
+| Confirmed sidebar cascade | Trash first; await draft deletion acknowledgment; then capture the **current** project list excluding the deleted project |
+| Retry project changes / cascade metadata-only retry | Flush latest retained project intent, not an old captured list |
+| Normal Quit / titlebar close / native termination guard | Flush required latest draft **and** project revisions; recheck revisions before closing admissions |
+
+Project snapshots use the same `StateWriter<T>` bounded mailbox/drain algorithm
+as drafts, with independent typed `StoredProject`/`StoredDraft` file owners. No
+second scheduling framework, disk schema, debounce timer or foreground JSON
+encoding/fsync is introduced. One owner serializes all ordinary and cascading
+project writes in this app window; at most an in-flight capture and the latest
+pending capture need encoding. Completion observers are generation-checked;
+old acknowledgments cannot mark a newer intent saved or alter selection by an
+outdated list index. Equal snapshots share revisions, including Retry. All
+runtime list cleanup uses canonical project paths, not captured indices.
+
+The sidebar shows `Saving project changes… Not yet confirmed saved.`,
+`Project changes saved.`, or `Project changes not saved.` with keyboard/click
+Retry. A failed addition stays visible and usable in memory (including its
+project-scoped drafts), but is **not** promised to survive restart. Retry uses
+the latest ordered list, including intervening adds/removes. Draft storage is
+separate: if an unsaved project does not survive an abrupt exit, re-adding its
+original folder makes any independently saved drafts reachable again. Quit does
+not report success or close normally when required metadata cannot be saved.
+
+The final successful revision check and `begin_shutdown` close project mutation
+admissions together on the foreground thread, before asynchronous child cleanup.
+A folder picker that resolves **after** this boundary is explicitly rejected:
+it cannot insert/select a project or submit a new save. The closing status and
+stderr report that the addition was not accepted and can be retried after
+reopening. New Add Project, public metadata-only removal, cascade confirmation,
+and project Retry callbacks also reject work after admissions close. Selections
+received **before** that boundary are still accepted and covered by the latest
+revision barrier. Failed saves do not close admissions: Stay Open and Retry
+remain usable, including a pending picker response. The app-quit cleanup hook
+is only a fallback, not the normal-exit durability guarantee.
+
+Cascade outcomes remain distinct: incomplete Trash retains the remaining
+histories/drafts; failed draft deletion retains recoverable drafts; acknowledged
+draft deletion followed by failed project metadata retains an **empty project
+pending removal**. That entry cannot accept new drafts/resumes until the removal
+is resolved. Its failed dialog, sidebar Retry, a subsequent metadata save, or
+Quit can finish the pending metadata intent. Retrying this last phase never
+rediscovers or re-Trashes histories (including new external histories created
+since the initial deletion). Cancelling the dialog does not undo completed
+external effects or discard the pending metadata intent. Project/worktree files
+remain unchanged. A late folder-picker completion is included in the current
+snapshot rather than overwritten by a pre-cascade captured list.
+
+Failed publishes keep the previous complete file and latest dirty in-memory
+snapshot; no automatic retry loop or corrupt-file repair is added. Legacy
+arrays, tolerant malformed-project entries, unknown-field/future-version
+protection, and repair-then-restart policy remain as documented above. Back up
+protected originals before repair. The shared writer does **not** solve
+cross-process last-writer-wins: simultaneous app instances can still overwrite
+each other's whole project lists. There is no hidden single-instance policy,
+merge algorithm or cross-process lock. Abrupt termination is not an unsaved
+change durability guarantee.
+
+Verification: `cargo test --locked --lib spi060` uses one-shot-held old/latest
+writes for rapid add/remove/re-add, navigation and standalone draft independence,
+latest-revision Quit, a held child-cleanup completion with the actual pending
+path-prompt callback delivered after Quit's final revision check (and a held,
+unwritable project store), rejection of public mutation/Retry callbacks after
+shutdown, failed-Quit Stay Open/picker/Retry recovery, a cascade draft barrier
+plus late picker results, and a
+controlled ENOSPC filesystem seam with unchanged durable baseline and latest
+Retry, plus protected-store repair/Retry/Quit without a false acknowledgment. Behavior filters `spi060`, `project_delete`, project restart/remove and
+standalone Chat exercise user-visible failure/Retry, reopened unselected state,
+all cascade partial outcomes, metadata-only retries preserving later external
+histories, and unchanged project/worktree files. Full library/behavior suites and
+`bash scripts/fast-checks.sh` are the scripted gate. These are GPUI test-context
+and disposable-storage checks, not native AppKit, VoiceOver, actual-provider Pi
+or packaged-runtime verification. CLI/packaging interfaces are unchanged.
+
+## SPI-062: consolidated mutating RPC envelope
+
+SPI-061 extracted the private request primitive (`src/pi/request.rs`) for the
+read/rename/tree helpers; SPI-062 completes the bounded extraction for the
+mutating fork/clone/compact loops and records the final transport-versus-
+feature boundary.
+
+### Transport layer (the primitive)
+
+`PiSession::request` owns request-ID allocation (`ide-<namespace>-<n>`,
+monotonic and checked), envelope construction (`id`/`type` fields), the
+`MAX_RECORD` request bound before any pipe side effect, deadline/IO bounds for
+write and read, response correlation by ID, envelope validation (`type` is
+`response`, `command` matches, `success` is a JSON boolean) and the outcome
+split: `RequestReply::Accepted(Value)` / `Rejected(Option<String>)` against
+`RequestFailure::NotSent` / `PossiblySent`. The raw `error` diagnostic is
+carried only inside the crate so a command boundary can match it against its
+own allowlist; it is never surfaced verbatim as user text.
+
+### Feature layer (command boundaries)
+
+Each command keeps payload construction, per-command deadline selection,
+post-answer validation and the error/retry policy:
+
+- Migrated in SPI-062: `fork_command` (backs `fork_messages`, `fork`,
+  `clone_session` and the `get_state` step of `refresh_forked_identity`) and
+  `compact` (via `compact_with_deadline`, keeping the 300-second window and
+  the validated summary / first-kept-entry / token-count checks and the
+  allowlisted notices). `NotSent` and `PossiblySent` both stay uncertain for
+  mutations: fork/clone map to `ForkFailure::Unconfirmed`, read-only fork
+  queries to `Unavailable`, compact to its uncertain tuple. A valid
+  `success:false` keeps its command-specific meaning (compact's allowlist,
+  rename's rejection); negatives are never globally mapped to safe rejection
+  and nothing is transparently retried.
+- Already on the primitive (SPI-061): `rename`, `session_info`,
+  `last_assistant_text`, `tree`, `navigate_tree`.
+
+### Deliberately retained special protocols
+
+- `run_inner` + `drain_stop_request` (SPI-015/024/025): the streaming event
+  loop and abort writer. They own interleaved `message_*`, `tool_execution_*`
+  and `agent_settled` records, stop-attempt bookkeeping and prompt
+  acceptance; they are not request/response and were not reduced to one.
+- `read_selections` (SPI-026–028): a batched three-request readiness probe
+  with fixed IDs, interleaved response collection and identity validation;
+  the primitive correlates one request at a time.
+- `select_model` / `select_thinking` (SPI-026–028): readiness state-machine
+  loops that map a transport failure onto `Readiness::TimedOut` vs
+  `CheckFailed` and re-validate selections as a post-condition; the
+  primitive's `RequestFailure` does not carry that distinction.
+- `resume_messages` (SPI-031/045): fixed-id `get_messages` whose `()` error
+  is the feature's own outcome.
+
+### Version assumptions and interleaved events
+
+The wire contract modeled is Pi 1.9/1.10: responses are
+`{id, type:"response", command, success, data|error}`; Pi owns history,
+configuration and the fork/clone runtime switch, and the IDE never edits
+session JSONL. Idle feature requests ignore unrelated IDs/events under one
+deadline; streaming keeps its own event loop and polls stop requests between
+records, so interleaved replies/events cannot be mistaken for a correlated
+answer. Long operations keep holding their runtime/cwd reservations until
+real settlement or completed uncertain-child cleanup; a transport deadline is
+never cancellation or rollback.
+
+### Verification
+
+`src/pi/mutation_tests.rs` with `tests/support/spi062_rpc.py` characterizes
+the migrated loops at the PiSession seam: mutation negative reply after a
+committed side effect, lost acknowledgement, malformed success payload,
+wrong-command reply, stale correlation and interleaved noise, read-only
+rejection staying `Unavailable`, and scaled operation/partial-write deadline
+bounds. The existing `spi045`/`spi046`/`spi047` behavior suites pin the same
+contracts through the UI with the `spi045_rpc.py` boundary. No real provider
+requests, credentials or personal histories are touched.
+
+## SPI-064: dev-probes build boundary
+
+The retained SPI-002–SPI-007 spike/probe implementations are development-only
+validation tools. Since SPI-064 normal default production builds exclude them
+at Rust compilation time, not by linker dead-code elimination:
+
+- `src/lib.rs` declares the `spike`, `pi_probe`, `session_probe`, `run_probe`,
+  `pi_command_probe` and `session_handoff_probe` modules only under the
+  explicit `dev-probes` feature.
+- Each probe `[[bin]]` target in `Cargo.toml` declares
+  `required-features = ["dev-probes"]`. Selecting a gated binary without the
+  feature is a clear Cargo error (`target ... requires the features:
+  dev-probes`), not a silent skip; an ungated `cargo build`/`cargo test`
+  simply does not compile the probe binaries.
+- The five ignored actual-Pi behavior checks that use `pi_probe::discover_pi`
+  (`spi014`–`spi018`) compile only with `--features dev-probes`. They were
+  already `#[ignore]`d and never ran in the default suite; the explicit
+  developer validation path below is where their coverage now lives.
+
+Default production builds, `cargo test --locked`, and the default fast-gate
+checks never compile probe implementation code. Production `app`/`pi`
+behavior, library tests and the release binary are unchanged; no production
+dependency, trust behavior or user-visible app change is introduced.
+
+### Explicit developer commands
+
+Build every retained probe/spike (the `dev-probes` feature is required):
+
+```sh
+cargo build --locked --features dev-probes --bin spike
+cargo build --locked --features dev-probes --bin pi-probe
+cargo build --locked --features dev-probes --bin session-probe
+cargo build --locked --features dev-probes --bin run-probe
+cargo build --locked --features dev-probes --bin pi-command-probe
+cargo build --locked --features dev-probes --bin session-handoff-probe
+```
+
+Run a probe the way its binary documents, preserving the probe CLI flags,
+output/exit semantics, environment isolation and real-Pi prerequisites
+(installed Pi on `PATH`, disposable fixtures, no credentials):
+
+```sh
+cargo run --locked --features dev-probes --bin <probe-name> -- [probe-flags]
+```
+
+Developer validation path (probe unit tests plus the gated actual-Pi behavior
+checks; the ignored real-Pi checks still require a real locally installed Pi,
+so a compile pass is not a runtime pass):
+
+```sh
+cargo test --locked --features dev-probes --lib --test behavior
+cargo test --locked --features dev-probes --test behavior spi01 -- --ignored --nocapture --test-threads=1
+```
+
+The fast verification gate (`scripts/fast-checks.sh`) runs the default and
+`dev-probes` configurations as independent cargo invocations, so feature
+unification cannot hide a missing default dependency or a probe visibility
+problem. The SPI-051 real-Pi evidence runner (`tests/native_release_spi051.py`)
+requests `--features dev-probes` for its build, unit-and-doc and
+real-pi-behavior checks so it never silently stops building or running a
+required tool.
+
+### Route trade-off
+
+The probe binaries share probe modules (`session_probe` reuses `pi_probe`;
+`pi_command_probe` and `session_handoff_probe` reuse `session_probe`), so
+moving each implementation out of the library into its own binary would
+duplicate that shared code, and a separate tools crate would add
+workspace/dependency wiring without a concrete sharing need beyond same-crate
+module reuse. The smallest supported change is therefore the explicit
+`dev-probes` feature plus binary `required-features`; no workspace split is
+required.

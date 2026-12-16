@@ -11,7 +11,9 @@ pub(super) struct SidebarResume {
 }
 
 impl Drop for SidebarResume {
-    fn drop(&mut self) { self.cancelled.store(true, Ordering::Release); }
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
 }
 
 pub(super) struct ResumeChooser {
@@ -34,7 +36,11 @@ impl Drop for ResumeChooser {
 }
 
 impl RootView {
-    pub(super) fn sidebar_resume_status(&self, project: &Path, row: &SavedSession) -> Option<&'static str> {
+    pub(super) fn sidebar_resume_status(
+        &self,
+        project: &Path,
+        row: &SavedSession,
+    ) -> Option<&'static str> {
         self.sidebar_resume.as_ref()
             .filter(|pending| pending.project == project && pending.row.path == row.path)
             .map(|pending| if pending.failed {
@@ -47,12 +53,21 @@ impl RootView {
     }
 
     pub(super) fn open_sidebar_session(
-        &mut self, project: PathBuf, row: SavedSession, window: &mut Window, cx: &mut Context<Self>,
+        &mut self,
+        project: PathBuf,
+        row: SavedSession,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        if self.existing_resume(&row, window, cx) || self.resume_pending { return; }
+        if self.existing_resume(&row, window, cx) || self.resume_pending {
+            return;
+        }
         let token = Arc::new(AtomicBool::new(false));
         self.sidebar_resume = Some(SidebarResume {
-            project: project.clone(), row: row.clone(), cancelled: token.clone(), failed: false,
+            project: project.clone(),
+            row: row.clone(),
+            cancelled: token.clone(),
+            failed: false,
         });
         self.resume_pending = true;
         let launch = self.pi_launch.clone();
@@ -62,25 +77,7 @@ impl RootView {
         let opening = cx.background_spawn(async move {
             launch.resume(&project, &state, &row, &checks, &cancelled)
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = opening.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                // Navigation can cancel the request, but the slot belongs to
-                // this worker until its result/owned child has been reaped.
-                this.resume_pending = false;
-                cx.notify();
-                let Some(pending) = &mut this.sidebar_resume else { return; };
-                if !Arc::ptr_eq(&pending.cancelled, &token) { return; }
-                match result {
-                    Ok(resumed) => {
-                        let project = pending.project.clone();
-                        this.sidebar_resume = None;
-                        this.import_resumed(project, resumed, window, cx);
-                    }
-                    Err(()) => pending.failed = true,
-                }
-            });
-        }).detach();
+        self.finish_resume(opening, token, true, window, cx);
         cx.notify();
     }
 
@@ -119,7 +116,8 @@ impl RootView {
                 if let Some(chooser) = &mut this.resume_chooser
                     && Arc::ptr_eq(&chooser.cancelled, &token)
                 {
-                    this.saved_sidebar.insert(chooser.project.clone(), result.clone());
+                    this.saved_sidebar
+                        .insert(chooser.project.clone(), result.clone());
                     chooser.rows = Some(result);
                     cx.notify();
                 }
@@ -210,33 +208,98 @@ impl RootView {
         let opening = cx.background_spawn(async move {
             launch.resume(&project, &state, &row, &checks, &cancelled)
         });
-        cx.spawn_in(window, async move |this, cx| {
-            let result = opening.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.resume_pending = false;
-                cx.notify();
-                let Some(chooser) = &mut this.resume_chooser else {
-                    return;
-                };
-                if !Arc::ptr_eq(&chooser.cancelled, &token) {
-                    return;
-                }
-                chooser.opening = false;
-                let Ok(resumed) = result else {
-                    chooser.open_error = true;
-                    cx.notify();
-                    return;
-                };
-                let project = chooser.project.clone();
-                this.resume_chooser = None;
-                this.import_resumed(project, resumed, window, cx);
-            });
-        })
-        .detach();
+        self.finish_resume(opening, token, false, window, cx);
         cx.notify();
     }
 
-    pub(super) fn import_resumed(&mut self, project: PathBuf, resumed: ResumeOutcome, window: &mut Window, cx: &mut Context<Self>) {
+    /// The handoff slot covers the worker AND disposal of any stale success.
+    /// Keep ownership outside the foreground closure so window/entity loss
+    /// cannot implicitly drop a writer and advertise completion before reap.
+    fn finish_resume(
+        &mut self,
+        opening: gpui::Task<Result<ResumeOutcome, ()>>,
+        token: Arc<AtomicBool>,
+        sidebar: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut result = Some(opening.await);
+            let _ = this.update_in(cx, |this, window, cx| {
+                let project = if sidebar {
+                    this.sidebar_resume
+                        .as_ref()
+                        .filter(|pending| Arc::ptr_eq(&pending.cancelled, &token))
+                        .map(|pending| pending.project.clone())
+                } else {
+                    this.resume_chooser
+                        .as_ref()
+                        .filter(|chooser| Arc::ptr_eq(&chooser.cancelled, &token))
+                        .map(|chooser| chooser.project.clone())
+                };
+                if token.load(Ordering::Acquire) || this.pi_checks.is_closed() {
+                    return;
+                }
+                let Some(project) = project else { return };
+                match result.take().expect("one Resume result") {
+                    Ok(resumed) => {
+                        // A duplicate may have appeared while opening. Return
+                        // its unimported session for background disposal too.
+                        if let Some(discarded) = this.import_resumed(project, resumed, window, cx) {
+                            result = Some(Ok(discarded));
+                        }
+                        if sidebar {
+                            this.sidebar_resume = None;
+                        } else {
+                            this.resume_chooser = None;
+                        }
+                    }
+                    Err(()) => {
+                        if sidebar {
+                            if let Some(pending) = &mut this.sidebar_resume {
+                                pending.failed = true;
+                            }
+                        } else if let Some(chooser) = &mut this.resume_chooser {
+                            chooser.open_error = true;
+                        }
+                    }
+                }
+                cx.notify();
+            });
+            if let Some(Ok(ResumeOutcome::Session(resumed))) = result {
+                cx.background_spawn(async move {
+                    resumed.session.close();
+                })
+                .await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                // No replacement worker can acquire this slot before now.
+                this.resume_pending = false;
+                if let Some(chooser) = &mut this.resume_chooser
+                    && Arc::ptr_eq(&chooser.cancelled, &token)
+                {
+                    chooser.opening = false;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn import_resumed(
+        &mut self,
+        project: PathBuf,
+        resumed: ResumeOutcome,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<ResumeOutcome> {
+        let saved = match &resumed {
+            ResumeOutcome::Session(resumed) => &resumed.saved,
+            ResumeOutcome::HistoryOnly(history) => &history.saved,
+        };
+        if self.existing_resume(saved, window, cx) {
+            return Some(resumed);
+        }
         // SPI-032: a missing saved working folder still opens as a
         // read-only, inspectable history; a present folder keeps the
         // live session. Neither recreates the folder nor falls back
@@ -249,9 +312,6 @@ impl RootView {
                 (history_only.saved, history_only.history, None)
             }
         };
-        if self.existing_resume(&saved, window, cx) {
-            return;
-        }
         // No New Chat path: never allocate a fresh worktree or preview.
         let id = self.next_chat_id;
         self.next_chat_id += 1;
@@ -289,12 +349,15 @@ impl RootView {
                 "Resumed in the original working folder. No new worktree was created."
             }),
         }));
-        chat.title = session.as_ref().and_then(|session| session.session_name.clone())
+        chat.title = session
+            .as_ref()
+            .and_then(|session| session.session_name.clone())
             .or(Some(saved.title));
         chat.session = session;
         self.chats.entry(project.clone()).or_default().push(chat);
         self.select_chat(&project, id, cx);
         self.composer_focus.focus(window, cx);
+        None
     }
 
     fn resume_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -455,5 +518,198 @@ impl RootView {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.cancel_resume(window, cx); cx.stop_propagation(); }
                     }))))
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::app::tests::support;
+
+    // Arrange an already-successful result at the application completion seam:
+    // cancellation can happen after the background worker's last token check.
+    // The session/transport/child and application completion are all real.
+    #[gpui::test]
+    async fn spi057_stale_resume_success_keeps_handoff_until_reaped(cx: &mut TestAppContext) {
+        for sidebar in [false, true] {
+            for mode in ["cancelled", "stale", "duplicate"] {
+                let stale = mode == "stale";
+                let fixture = support::DisposableFixture::create();
+                let bin = fixture.root().join("bin");
+                std::fs::create_dir_all(&bin).unwrap();
+                let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                listener.set_nonblocking(true).unwrap();
+                let script = format!(
+                    "{}\nimport socket\nwith socket.socket() as barrier:\n    barrier.settimeout(5)\n    barrier.connect(('127.0.0.1', {}))\n    barrier.sendall(b'E')\n    assert barrier.recv(1) == b'G'\n    barrier.sendall(b'X')\n",
+                    include_str!("../../tests/support/spi031_rpc.py"),
+                    listener.local_addr().unwrap().port(),
+                );
+                std::fs::write(bin.join("pi"), script).unwrap();
+                std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755))
+                    .unwrap();
+                let launch = PiLaunch::isolated(vec![
+                    ("PATH".into(), bin.into_os_string()),
+                    ("HOME".into(), fixture.root().join("home").into_os_string()),
+                    (
+                        "PI_CODING_AGENT_DIR".into(),
+                        fixture.root().join("agent").into_os_string(),
+                    ),
+                ]);
+                let task = cx.update(|cx| {
+                    open_main_window_with_pi(&fixture.root().join("state"), launch.clone(), cx)
+                });
+                let window = task.await.unwrap();
+                let mut vctx = VisualTestContext::from_window(*window, cx);
+                cx.run_until_parked();
+                let checks = window
+                    .read_with(cx, |root, _| root.pi_checks.clone())
+                    .unwrap();
+                let project = fixture.project_dir().canonicalize().unwrap();
+                let run = checks.claim_run(&project, false).ok().unwrap().unwrap();
+                let session = launch.prepare(&run, None, None, None).ok().unwrap();
+                drop(run);
+                let saved = SavedSession {
+                    id: "stale-result".into(),
+                    path: fixture.root().join("saved.jsonl"),
+                    launch_path: fixture.root().join("saved.jsonl"),
+                    cwd: project.clone(),
+                    title: "Discarded result".into(),
+                    modified: String::new(),
+                    messages: 0,
+                    associated: true,
+                    saved_model: None,
+                    explicit_model: None,
+                    saved_thinking: None,
+                    history: None,
+                };
+                let retry_row = saved.clone();
+                window
+                    .update(cx, |root, window, cx| {
+                        if mode == "duplicate" {
+                            assert!(
+                                root.import_resumed(
+                                    project.clone(),
+                                    ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
+                                        saved: saved.clone(),
+                                        history: vec![],
+                                    })),
+                                    window,
+                                    cx
+                                )
+                                .is_none()
+                            );
+                        }
+                        let token = Arc::new(AtomicBool::new(mode == "cancelled"));
+                        // A newer chooser/sidebar has a different identity; a
+                        // cancelled completion retains its original identity.
+                        let visible = if stale {
+                            Arc::new(AtomicBool::new(false))
+                        } else {
+                            token.clone()
+                        };
+                        if sidebar {
+                            root.sidebar_resume = Some(SidebarResume {
+                                project: project.clone(),
+                                row: saved.clone(),
+                                cancelled: visible,
+                                failed: false,
+                            });
+                        } else {
+                            root.resume_chooser = Some(ResumeChooser {
+                                project: project.clone(),
+                                name: "Fixture".into(),
+                                rows: Some(Ok(vec![saved.clone()])),
+                                cancelled: visible,
+                                scroll: gpui::ScrollHandle::new(),
+                                cursor: 0,
+                                selected: Some(saved.clone()),
+                                opening: !stale,
+                                open_error: false,
+                                focus: cx.focus_handle(),
+                            });
+                        }
+                        root.resume_pending = true;
+                        root.finish_resume(
+                            gpui::Task::ready(Ok(ResumeOutcome::Session(Box::new(
+                                crate::pi::ResumedSession {
+                                    session,
+                                    history: vec![],
+                                    saved,
+                                },
+                            )))),
+                            token,
+                            sidebar,
+                            window,
+                            cx,
+                        );
+                    })
+                    .unwrap();
+                // The ready foreground completion queues background disposal.
+                // Drain only that callback before migrating the blocking close.
+                assert!(cx.dispatcher.tick(false));
+                cx.dispatcher.allow_parking();
+                let dispatcher = cx.dispatcher.clone();
+                let worker = std::thread::spawn(move || while dispatcher.tick(true) {});
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                let mut stream = loop {
+                    match listener.accept() {
+                        Ok((stream, _)) => break stream,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(
+                                std::time::Instant::now() < deadline,
+                                "no discarded-child EOF"
+                            );
+                            std::thread::yield_now();
+                        }
+                        Err(e) => panic!("{e}"),
+                    }
+                };
+                stream.set_nonblocking(false).unwrap();
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .unwrap();
+                let mut signal = [0];
+                stream.read_exact(&mut signal).unwrap();
+                assert_eq!(signal, [b'E']);
+                cx.run_until_parked();
+                vctx.simulate_accessibility_activation();
+                let held = window
+                    .read_with(cx, |root, _| {
+                        (
+                            root.resume_pending,
+                            root.chats.values().map(Vec::len).sum::<usize>(),
+                        )
+                    })
+                    .unwrap();
+                // A competing same-history handoff must be ignored, not queued.
+                window
+                    .update(cx, |root, window, cx| {
+                        root.open_sidebar_session(project.clone(), retry_row, window, cx);
+                    })
+                    .unwrap();
+                let pending = window.read_with(cx, |root, _| root.resume_pending).unwrap();
+                stream.write_all(b"G").unwrap();
+                stream.read_exact(&mut signal).unwrap();
+                worker.join().unwrap();
+                assert_eq!(signal, [b'X']);
+                assert!(
+                    held.0 && pending,
+                    "{mode} success released its slot before reap"
+                );
+                assert_eq!(
+                    held.1,
+                    usize::from(mode == "duplicate"),
+                    "discarded result imported a chat or removed the existing history"
+                );
+                cx.run_until_parked();
+                assert!(!window.read_with(cx, |root, _| root.resume_pending).unwrap());
+                window.update(cx, |_, w, _| w.remove_window()).unwrap();
+                cx.run_until_parked();
+            }
+        }
     }
 }

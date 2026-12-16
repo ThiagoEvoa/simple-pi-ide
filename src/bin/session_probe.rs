@@ -1,8 +1,9 @@
 //! SPI-004 dev probe binary — verify session and settings round trips with
 //! the installed Pi on real macOS (dev-only; see issue #2 / SPI-004).
 //!
-//! Launch this the way a user would launch the IDE (`cargo run --bin
-//! session-probe`). It discovers the installed `pi` executable, then runs
+//! Launch this the way a user would launch the IDE (`cargo run --features
+//! dev-probes --bin session-probe`; SPI-064 gates the probe binaries behind
+//! the explicit dev-probes feature). It discovers the installed `pi` executable, then runs
 //! three scenarios against disposable fixtures, each asserting externally
 //! observable results (RPC `get_state` responses, CLI output, and the
 //! on-disk session store):

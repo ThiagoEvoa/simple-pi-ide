@@ -25,18 +25,18 @@
 //! - The app-local state directory follows the macOS convention
 //!   `~/Library/Application Support/simple-pi-ide/` (the app has no bundle
 //!   identifier yet, so the product name is the directory name). The project
-//!   list is stored as `projects.json`, a JSON array of
-//!   `{ "path", "name" }` objects in sidebar order.
-//! - The list is rewritten to that file whenever a project is added or removed,
-//!   so quitting never loses entries and no save-on-quit step is needed.
-//!   The rewrite is atomic (a temporary file in the same directory is
-//!   renamed over the state file), so an interrupted write cannot leave a
-//!   truncated state file behind.
+//!   list is stored as `projects.json`, a versioned envelope containing
+//!   `{ "path", "name" }` records in sidebar order (legacy arrays still load).
+//! - Mutations submit coherent snapshots to one background revision-aware
+//!   owner. Pending/failed changes are not promised durable; Retry retains the
+//!   latest intent. Quit waits for acknowledgment or keeps recovery open.
+//!   A synced temporary file is atomically renamed over the state file, so a
+//!   failed publish preserves the previous complete state.
 //! - On launch the restored list is shown with **nothing selected**: the
 //!   selection is runtime state, and launching must never reopen a selected
 //!   chat (spec P1.3). A missing state file starts an empty list; a
-//!   malformed state file, or an entry whose `path` or `name` is missing or
-//!   not a string, is ignored, and every such failure is reported on stderr.
+//!   malformed entry is skipped with a warning; unreadable/unsupported files
+//!   and unknown fields protect the original from writes until repair/restart.
 //! - [`open_main_window_with_state_dir`] exposes the state directory as a
 //!   parameter so the behavior tests inject a disposable directory and
 //!   never read or write the real app state.
@@ -117,16 +117,19 @@ gpui::actions!(
         CloseFilePane
     ]
 );
+mod chat_runtime;
 mod compact;
 mod copy;
 mod files;
 mod fork;
+mod persistence;
+mod project_persistence;
 mod quit;
 mod rename;
-mod persistence;
 mod resume;
 mod session_info;
 mod slash;
+mod state_writer;
 mod trash;
 mod tree;
 use quit::{Quit, QuitDialog};
@@ -212,112 +215,24 @@ fn state_file_path(state_dir: &Path) -> PathBuf {
     state_dir.join(STATE_FILE_NAME)
 }
 
-/// Loads the persisted project list from `state_dir` (SPI-010).
-///
-/// Returns an empty list when the state file is missing (a fresh install)
-/// or cannot be read/parsed; read and parse failures are reported on stderr
-/// so the app still launches. Entries whose `path` or `name` is missing or
-/// not a string are dropped individually, each drop reported on stderr
-/// (review finding R1-F3: the drop must not be silent, matching the
-/// documented stderr reporting). Missing-directory handling for restored
-/// projects is a later card (SPI-012), so entries are restored as stored.
-fn load_projects(state_dir: &Path) -> Vec<Project> {
-    let state_file = state_file_path(state_dir);
-    let text = match std::fs::read_to_string(&state_file) {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Vec::new(),
-        Err(error) => {
-            eprintln!("simple-pi-ide: could not read {state_file:?}: {error}");
-            return Vec::new();
-        }
-    };
-    let value: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(value) => value,
-        Err(error) => {
-            eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: {error}");
-            return Vec::new();
-        }
-    };
-    let Some(items) = value.as_array() else {
-        eprintln!("simple-pi-ide: ignoring malformed {state_file:?}: expected a JSON array");
-        return Vec::new();
-    };
-    let mut projects = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let path = match item.get("path").and_then(|value| value.as_str()) {
-            Some(path) => path,
-            None => {
-                eprintln!(
-                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
-                     missing or non-string \"path\""
-                );
-                continue;
-            }
-        };
-        let name = match item.get("name").and_then(|value| value.as_str()) {
-            Some(name) => name,
-            None => {
-                eprintln!(
-                    "simple-pi-ide: ignoring entry {index} of {state_file:?}: \
-                     missing or non-string \"name\""
-                );
-                continue;
-            }
-        };
-        projects.push(Project {
-            path: PathBuf::from(path),
-            name: name.into(),
-        });
+/// Decode disk records before allocating any UI state. Diagnostics distinguish
+/// a fresh install from an unreadable/protected store; saves recheck protection.
+fn load_projects(state_dir: &Path) -> (Vec<Project>, bool, Option<String>) {
+    let loaded = crate::local_state::load_projects(&state_file_path(state_dir));
+    let warning = (!loaded.warnings.is_empty()).then(|| loaded.warnings.join("; "));
+    for warning in &loaded.warnings {
+        eprintln!("simple-pi-ide: {warning}");
     }
-    projects
-}
-
-/// Rewrites the persisted project list in `state_dir` (SPI-010).
-///
-/// Called after every insert so the on-disk list always matches the sidebar
-/// and quitting cannot lose entries. The state directory is created when
-/// missing. The state file is replaced **atomically** (review finding
-/// R1-F1): the new content is written to a uniquely named temporary file in
-/// the same directory and then renamed over the state file, so an
-/// interrupted write can never leave a truncated state file behind — either
-/// the previous file or the complete new file survives. Failures are
-/// reported on stderr; the in-memory list stays the source of truth for the
-/// running session.
-///
-/// Paths are stored as UTF-8 strings (the folder picker returns UTF-8
-/// paths); a path that is not valid UTF-8 would round-trip lossily.
-///
-/// Concurrency is deliberately not guarded here (review finding R1-F2):
-/// two simultaneously running app instances each hold their own in-memory
-/// list and rewrite the whole file on insert, so the last write wins and
-/// the other instance's additions are dropped from the persisted list.
-/// Whether the product should run as a single instance, lock the state
-/// file, or merge additions is behavior this card does not specify, so the
-/// decision is deferred to a later card rather than guessed here.
-fn save_projects(state_dir: &Path, projects: &[Project]) {
-    if let Err(error) = try_save_projects(state_dir, projects) {
-        eprintln!("simple-pi-ide: could not save the project list: {error}");
-    }
-}
-
-fn try_save_projects(state_dir: &Path, projects: &[Project]) -> std::io::Result<()> {
-    let items: Vec<_> = projects
-        .iter()
-        .map(|project| {
-            serde_json::json!({
-                "path": project.path.display().to_string(), "name": project.name.to_string(),
-            })
+    let restore_failed = !loaded.writable;
+    let records = loaded
+        .records
+        .into_iter()
+        .map(|record| Project {
+            path: PathBuf::from(record.path),
+            name: record.name.into(),
         })
         .collect();
-    let text = serde_json::to_string_pretty(&items).map_err(std::io::Error::other)?;
-    std::fs::create_dir_all(state_dir)?;
-    let path = state_file_path(state_dir);
-    let temporary = state_dir.join(format!("{}.tmp-{}", STATE_FILE_NAME, std::process::id()));
-    let result = std::fs::write(&temporary, text).and_then(|()| std::fs::rename(&temporary, &path));
-    if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
-    }
-    result
+    (records, restore_failed, warning)
 }
 
 /// A project added through the system folder picker (SPI-009).
@@ -376,6 +291,14 @@ impl std::fmt::Display for SidebarGroup {
 /// never reopens a selected chat.
 pub struct RootView {
     projects: Vec<Project>,
+    // Latch failed/incompatible startup loads until restart; a repaired file
+    // must not be overwritten from this session's incomplete project list.
+    project_restore_failed: bool,
+    project_load_warning: Option<String>,
+    project_writer: Arc<state_writer::ProjectWriter>,
+    project_save_status: project_persistence::ProjectSaveStatus,
+    project_save_generation: u64,
+    pending_project_removals: HashSet<PathBuf>,
     // A permanent sidebar group, not an entry in the user's project list.
     chat_group: Project,
     // Runtime-only, keyed by path so removing another project cannot shift it.
@@ -431,26 +354,22 @@ struct Chat {
     message: String,
     slash: slash::Chooser,
     readiness: Option<Readiness>,
-    checking_pi: bool,
-    run_state: RunState,
     session: Option<PiSession>,
     history_key: Option<(String, PathBuf)>,
     title: Option<String>,
-    renaming: bool,
-    deleting: bool,
+    // SPI-056: recovery-notice fields, NOT duplicate activity sources. They
+    // explain *why* a chat is Closed/unavailable and drive honest user
+    // notices; they never make a chat busy or independently change a Send,
+    // Stop, session-operation or lifecycle decision (those read the runtime
+    // Activity contract only).
     delete_failed: bool,
     rename_unconfirmed: bool,
-    // SPI-043: a read-only statistics read owns the idle conversation until
-    // its background answer returns it.
-    session_info_pending: bool,
-    // SPI-044: the tree selector and its navigation confirmation own the idle
-    // conversation until their background answers return it.
-    tree_pending: bool,
-    // SPI-045–048: fork/clone/compact/copy owns the idle
-    // conversation until their background answers return it.
-    session_operation_pending: bool,
-    // Used by quit/recovery guidance for the shared session-operation lifecycle.
-    session_operation: &'static str,
+    // SPI-053: private chat-runtime module for per-chat operation ownership.
+    // Owns the connection take/return lifecycle for migrated operations
+    // (copy, statistics, rename, tree, fork/clone, compact) and the
+    // authoritative Send/Stop/lifecycle activity. Ensures atomic acquisition,
+    // stable tokens, and rejection of stale/duplicate settlements.
+    chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
     session_notice: Option<String>,
@@ -489,7 +408,6 @@ struct Chat {
     run_error: Option<TurnError>,
     completed_pi: bool,
     turn_serial: u64,
-    connection_lost: bool,
     // None while New Chat prepares the context. Errors block Send, never fall back.
     working_context: Option<Result<WorkingContext, String>>,
     pending_send: Option<PendingSend>,
@@ -518,32 +436,6 @@ struct ChatMessage {
     role: String,
 }
 
-/// A run remains active until settlement, including the interval after a stop
-/// request. SPI-024 owns requesting/confirming Stop; it must not unlock Send
-/// merely because cancellation was requested.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum RunState {
-    Idle,
-    Running,
-    /// A stop was requested and the run stays visible until Pi confirms the
-    /// cancellation (SPI-024); Send stays unavailable for the whole interval.
-    Stopping,
-}
-
-impl RunState {
-    fn is_active(self) -> bool {
-        self != Self::Idle
-    }
-
-    fn label(self) -> Option<&'static str> {
-        match self {
-            Self::Idle => None,
-            Self::Running => Some("Running"),
-            Self::Stopping => Some("Stopping"),
-        }
-    }
-}
-
 impl Chat {
     /// The chat name rendered in the sidebar and the chat header. Both must
     /// stay in sync: the renamed title when set, otherwise the default
@@ -552,7 +444,11 @@ impl Chat {
         self.title.clone().unwrap_or_else(|| {
             format!(
                 "{} {}",
-                if self.messages.is_empty() { "Unsent chat" } else { "Chat" },
+                if self.messages.is_empty() {
+                    "Unsent chat"
+                } else {
+                    "Chat"
+                },
                 self.id + 1
             )
         })
@@ -564,19 +460,12 @@ impl Chat {
             message: String::new(),
             slash: slash::Chooser::default(),
             readiness: None,
-            checking_pi: false,
-            run_state: RunState::Idle,
             session: None,
             history_key: None,
             title: None,
-            renaming: false,
-            deleting: false,
             delete_failed: false,
             rename_unconfirmed: false,
-            session_info_pending: false,
-            tree_pending: false,
-            session_operation_pending: false,
-            session_operation: "fork",
+            chat_runtime: chat_runtime::ChatRuntime::new(),
             session_notice: None,
             pi_selections: None,
             pi_selection_error: None,
@@ -608,7 +497,6 @@ impl Chat {
             run_error: None,
             completed_pi: false,
             turn_serial: 0,
-            connection_lost: false,
             working_context: None,
             pending_send: None,
             stop: None,
@@ -616,14 +504,11 @@ impl Chat {
         }
     }
 
+    /// SPI-056: the authoritative activity contract is the only busy source.
+    /// Preparing/Running/Stopping/Operation/Deleting/ProjectClosing are busy;
+    /// Idle and Closed are not.
     fn is_busy(&self) -> bool {
-        self.deleting
-            || self.renaming
-            || self.session_info_pending
-            || self.tree_pending
-            || self.session_operation_pending
-            || self.checking_pi
-            || self.run_state.is_active()
+        self.chat_runtime.activity().is_active()
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
@@ -646,20 +531,17 @@ impl Chat {
                 "Send unavailable: this chat's saved working folder is missing. Its history stays read-only and inspectable; the IDE never recreates the folder or sends from another folder.",
             );
         }
-        if self.checking_pi {
-            Some(
+        match self.chat_runtime.activity() {
+            chat_runtime::Activity::Preparing => Some(
                 "Send unavailable while Pi is being checked. Keep editing; your draft stays in this chat. Nothing else is sent, steered, or queued.",
-            )
-        } else {
-            match self.run_state {
-                RunState::Idle => None,
-                RunState::Running => Some(
-                    "Send unavailable while Pi is running. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run finishes.",
-                ),
-                RunState::Stopping => Some(
-                    "Send unavailable while Pi is stopping. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run stops.",
-                ),
-            }
+            ),
+            chat_runtime::Activity::Running => Some(
+                "Send unavailable while Pi is running. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run finishes.",
+            ),
+            chat_runtime::Activity::Stopping => Some(
+                "Send unavailable while Pi is stopping. Keep editing; your draft stays in this chat. Nothing is sent, steered, or queued. Send it manually after the run stops.",
+            ),
+            _ => None,
         }
     }
 
@@ -751,7 +633,9 @@ impl Chat {
     fn replace_turn_entries(&mut self, start: usize, messages: Vec<TranscriptEntry>) {
         // Follow streamed updates only while the reader is already at the
         // tail; scrolling up to inspect history must not be interrupted.
-        if (self.transcript_scroll.offset().y + self.transcript_scroll.max_offset().y).abs() <= px(24.) {
+        if (self.transcript_scroll.offset().y + self.transcript_scroll.max_offset().y).abs()
+            <= px(24.)
+        {
             self.transcript_scroll.scroll_to_bottom();
         }
         self.files.dirty = true;
@@ -774,9 +658,22 @@ impl Chat {
 }
 
 impl RootView {
-    fn dismiss_picker_outside(&mut self, model: bool, point: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
-        let Some((path, id)) = &self.selected_chat else { return; };
-        let Some(chat) = self.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id)) else { return; };
+    fn dismiss_picker_outside(
+        &mut self,
+        model: bool,
+        point: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(chat) = self
+            .chats
+            .get(path)
+            .and_then(|chats| chats.iter().find(|c| c.id == *id))
+        else {
+            return;
+        };
         let (expanded, scroll) = if model {
             (chat.model_picker_expanded, &chat.model_scroll)
         } else {
@@ -791,7 +688,10 @@ impl RootView {
 
     fn dismiss_settings_pickers(&mut self, cx: &mut Context<Self>) {
         if let Some((path, id)) = &self.selected_chat
-            && let Some(chat) = self.chats.get_mut(path).and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|c| c.id == *id))
         {
             chat.model_picker_expanded = false;
             chat.thinking_picker_expanded = false;
@@ -858,11 +758,20 @@ impl RootView {
         label: &str,
     ) -> impl IntoElement {
         let expanded = chat.model_picker_expanded;
-        div().id("choose-next-model").role(gpui::Role::Button)
-            .aria_label("Choose next prompt model").aria_expanded(expanded)
+        div()
+            .id("choose-next-model")
+            .role(gpui::Role::Button)
+            .aria_label("Choose next prompt model")
+            .aria_expanded(expanded)
             .aria_description("Changes only this chat's future prompts, never its current response")
-            .tab_index(0).tab_stop(true).cursor_pointer()
-            .px_2().py_1().rounded_md().bg(rgb(0x2f3138)).text_color(rgb(TEXT_SECONDARY))
+            .tab_index(0)
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x2f3138))
+            .text_color(rgb(TEXT_SECONDARY))
             .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
@@ -871,7 +780,11 @@ impl RootView {
                 this.dismiss_picker_outside(true, event.position, cx);
             }))
             .on_click(cx.listener(move |this, _, _, cx| {
-                if expanded { this.dismiss_settings_pickers(cx); } else { this.toggle_model_picker(cx); }
+                if expanded {
+                    this.dismiss_settings_pickers(cx);
+                } else {
+                    this.toggle_model_picker(cx);
+                }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -886,44 +799,105 @@ impl RootView {
         let models = choices.map(|c| c.models.clone()).unwrap_or_default();
         let selected = chat.selected_model();
         // Block wheel hit-testing through the overlay, including at list edges.
-        div().id("model-picker").occlude().role(gpui::Role::Group)
+        div()
+            .id("model-picker")
+            .occlude()
+            .role(gpui::Role::Group)
             .aria_label("Available models for next prompt")
-            .aria_description("Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.")
-            .tab_index(0).tab_stop(true).track_focus(&chat.model_focus)
+            .aria_description(
+                "Up/Down, Home/End browse; Enter or Space selects. Current response is unchanged.",
+            )
+            .tab_index(0)
+            .tab_stop(true)
+            .track_focus(&chat.model_focus)
             .track_scroll(&chat.model_scroll)
-            .absolute().bottom_full().right_0()
+            .absolute()
+            .bottom_full()
+            .right_0()
             // Lift above the editor as well as the footer trigger.
             .mb(self.composer_scroll.bounds().size.height + px(24.))
-            .w(px(280.)).max_h(px(224.)).overflow_y_scroll()
-            .flex().flex_col().py_1()
-            .bg(rgb(0x1b1c20)).rounded_lg().border_1().border_color(rgb(0x3a3d44))
+            .w(px(280.))
+            .max_h(px(224.))
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .py_1()
+            .bg(rgb(0x1b1c20))
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(0x3a3d44))
             .shadow_lg()
             .debug_selector(|| "model-picker".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .on_click(cx.listener(|this, _, window, cx| {
                 if let Some((path, id)) = &this.selected_chat
-                    && let Some(chat) = this.chats.get(path).and_then(|chats| chats.iter().find(|c| c.id == *id))
-                { chat.model_focus.focus(window, cx); }
+                    && let Some(chat) = this
+                        .chats
+                        .get(path)
+                        .and_then(|chats| chats.iter().find(|c| c.id == *id))
+                {
+                    chat.model_focus.focus(window, cx);
+                }
             }))
             // Clicks inside the popup must not move the caret in the card.
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.stop_propagation()),
+            )
             .key_context("SettingsPicker")
-            .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| this.model_picker_key("enter", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerUp, window, cx| this.model_picker_key("up", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerDown, window, cx| this.model_picker_key("down", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerHome, window, cx| this.model_picker_key("home", window, cx)))
-            .on_action(cx.listener(|this, _: &PickerEnd, window, cx| this.model_picker_key("end", window, cx)))
-            .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| this.finish_settings_picker(false, window, cx)))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| this.model_picker_key(&event.keystroke.key, window, cx)))
-            .when(models.is_empty(), |view| view.child(text!("No models offered by Pi. Retry Send or open a new chat after configuring Pi.")))
-            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x8b8f98)).child(text!("Select model")))
+            .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| {
+                this.model_picker_key("enter", window, cx)
+            }))
+            .on_action(
+                cx.listener(|this, _: &PickerUp, window, cx| {
+                    this.model_picker_key("up", window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &PickerDown, window, cx| {
+                this.model_picker_key("down", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PickerHome, window, cx| {
+                this.model_picker_key("home", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &PickerEnd, window, cx| {
+                this.model_picker_key("end", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| {
+                this.finish_settings_picker(false, window, cx)
+            }))
+            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                this.model_picker_key(&event.keystroke.key, window, cx)
+            }))
+            .when(models.is_empty(), |view| {
+                view.child(text!(
+                    "No models offered by Pi. Retry Send or open a new chat after configuring Pi."
+                ))
+            })
+            .child(
+                div()
+                    .flex_none()
+                    .h(px(28.))
+                    .px_3()
+                    .py_1()
+                    .text_sm()
+                    .text_color(rgb(0x8b8f98))
+                    .child(text!("Select model")),
+            )
             .children(models.into_iter().enumerate().map(|(index, model)| {
                 let label = model.label();
                 let is_selected = selected.is_some_and(|selected| selected.label() == label);
-                div().id(format!("model-option-{index}")).role(gpui::Role::Button)
+                div()
+                    .id(format!("model-option-{index}"))
+                    .role(gpui::Role::Button)
                     .aria_label(format!("Use {label} for next prompt"))
-                    .cursor_pointer().h(px(28.)).flex_none().px_3()
-                    .flex().items_center().justify_between().gap_2()
+                    .cursor_pointer()
+                    .h(px(28.))
+                    .flex_none()
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
                     .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
                     .child(text!(label))
                     .when(is_selected, |s| s.child(text!("✓")))
@@ -1024,11 +998,20 @@ impl RootView {
         label: &str,
     ) -> impl IntoElement {
         let expanded = chat.thinking_picker_expanded;
-        div().id("choose-next-thinking").role(gpui::Role::Button)
-            .aria_label("Choose next prompt thinking").aria_expanded(expanded)
+        div()
+            .id("choose-next-thinking")
+            .role(gpui::Role::Button)
+            .aria_label("Choose next prompt thinking")
+            .aria_expanded(expanded)
             .aria_description("Changes only this chat's future prompts, never its current response")
-            .tab_index(0).tab_stop(true).cursor_pointer()
-            .px_2().py_1().rounded_md().bg(rgb(0x2f3138)).text_color(rgb(TEXT_SECONDARY))
+            .tab_index(0)
+            .tab_stop(true)
+            .cursor_pointer()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(rgb(0x2f3138))
+            .text_color(rgb(TEXT_SECONDARY))
             .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
@@ -1037,7 +1020,11 @@ impl RootView {
                 this.dismiss_picker_outside(false, event.position, cx);
             }))
             .on_click(cx.listener(move |this, _, window, cx| {
-                if expanded { this.dismiss_settings_pickers(cx); } else { this.toggle_thinking_picker(window, cx); }
+                if expanded {
+                    this.dismiss_settings_pickers(cx);
+                } else {
+                    this.toggle_thinking_picker(window, cx);
+                }
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
@@ -1047,7 +1034,11 @@ impl RootView {
             }))
     }
 
-    fn render_thinking_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_thinking_picker_popup(
+        &self,
+        chat: &Chat,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let levels = chat.thinking_levels().unwrap_or_default().to_vec();
         let selected = chat.selected_thinking();
         // Short lists and scroll boundaries must not pass wheel input to chat.
@@ -1273,19 +1264,51 @@ impl RootView {
         let thinking_label = chat.thinking_label();
         // Render before the input for keyboard traversal, but align visually
         // with the send/stop control at the bottom of the card.
-        div().absolute().inset_0().pb(px(12.)).pr(px(48.)).pl(px(12.))
-            .flex().justify_end().items_end().gap_1().text_sm()
-
-            .child(div().flex().flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(self.render_model_trigger(chat, cx, &model_label))
-                .when(chat.model_picker_expanded, |view| view.child(self.render_model_picker_popup(chat, cx))))
-            .child(div().flex().flex_col()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
-                .child(self.render_thinking_trigger(chat, cx, &thinking_label))
-                .when(chat.thinking_picker_expanded, |view| view.child(self.render_thinking_picker_popup(chat, cx))))
+        div()
+            .absolute()
+            .inset_0()
+            .pb(px(12.))
+            .pr(px(48.))
+            .pl(px(12.))
+            .flex()
+            .justify_end()
+            .items_end()
+            .gap_1()
+            .text_sm()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(self.render_model_trigger(chat, cx, &model_label))
+                    .when(chat.model_picker_expanded, |view| {
+                        view.child(self.render_model_picker_popup(chat, cx))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .on_mouse_up(
+                        gpui::MouseButton::Left,
+                        cx.listener(|_, _, _, cx| cx.stop_propagation()),
+                    )
+                    .child(self.render_thinking_trigger(chat, cx, &thinking_label))
+                    .when(chat.thinking_picker_expanded, |view| {
+                        view.child(self.render_thinking_picker_popup(chat, cx))
+                    }),
+            )
     }
 
     fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1382,14 +1405,17 @@ impl RootView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let projects = load_projects(&state_dir);
+        let (projects, project_restore_failed, project_load_warning) = load_projects(&state_dir);
         // Resolve only the app-state directory here. A missing Chat working
         // folder must not be recreated by merely reopening saved drafts.
         if let Err(error) = std::fs::create_dir_all(&state_dir) {
             eprintln!("Could not prepare app state: {error}");
         }
         let chat_group = Project {
-            path: state_dir.canonicalize().unwrap_or_else(|_| state_dir.clone()).join("chat-workspace"),
+            path: state_dir
+                .canonicalize()
+                .unwrap_or_else(|_| state_dir.clone())
+                .join("chat-workspace"),
             name: "Chat".into(),
         };
         let pi_checks = PiChecks::default();
@@ -1397,22 +1423,44 @@ impl RootView {
         let closing_checks = pi_checks.clone();
         let closed = cx.on_window_closed(move |_, closed_id| {
             if closed_id == window_id {
-                closing_checks.shutdown();
+                closing_checks.begin_shutdown();
             }
         });
-        let draft_bytes = Arc::new(persistence::DraftStore::default());
+        let draft_bytes = Arc::new(persistence::DraftStore::new(
+            &state_dir,
+            cx.background_executor().clone(),
+        ));
+        let project_writer = state_writer::ProjectWriter::new(
+            state_file_path(&state_dir),
+            cx.background_executor().clone(),
+            crate::local_state::save_projects,
+        );
+        project_writer.initialize(project_persistence::snapshot(&projects, &HashSet::new()));
+        let quitting_projects = project_writer.clone();
         let quitting_drafts = draft_bytes.clone();
-        let quitting_state = state_dir.clone();
         let quitting_checks = pi_checks.clone();
         let quit = cx.on_app_quit(move |_, cx| {
             // App-level hook also covers Quit while the window is still open.
-            quitting_checks.shutdown();
+            quitting_checks.begin_shutdown();
+            let checks = quitting_checks.clone();
             let drafts = quitting_drafts.clone();
-            let state = quitting_state.clone();
-            cx.background_spawn(async move { let _ = persistence::write_drafts(&state, &drafts); })
+            let revision = drafts.writer.revision();
+            let projects = quitting_projects.clone();
+            let project_revision = projects.revision();
+            cx.background_spawn(async move {
+                checks.shutdown();
+                let _ = persistence::write_drafts(&drafts, revision).await;
+                let _ = projects.flush(project_revision).await;
+            })
         });
         let mut view = Self {
             projects,
+            project_restore_failed,
+            project_load_warning,
+            project_writer,
+            project_save_status: project_persistence::ProjectSaveStatus::Unchanged,
+            project_save_generation: 0,
+            pending_project_removals: HashSet::new(),
             chat_group,
             collapsed_groups: HashSet::new(),
             pi_launch,
@@ -1450,7 +1498,8 @@ impl RootView {
             composer_goal_x: None,
         };
         view.restore_drafts(cx);
-        view.watch_drafts(cx);
+        // Launch/discovery alone must not rewrite healthy legacy files.
+        view.draft_bytes.writer.initialize(view.draft_snapshot());
         for project in view
             .sidebar_groups()
             .filter(|(_, p)| p.is_available())
@@ -1477,7 +1526,9 @@ impl RootView {
 
     fn sidebar_groups(&self) -> impl Iterator<Item = (SidebarGroup, &Project)> {
         std::iter::once((SidebarGroup::Chat, &self.chat_group)).chain(
-            self.projects.iter().enumerate()
+            self.projects
+                .iter()
+                .enumerate()
                 .map(|(ix, project)| (SidebarGroup::Project(ix), project)),
         )
     }
@@ -1490,12 +1541,18 @@ impl RootView {
     }
 
     fn selected_context(&self) -> Option<&Project> {
-        self.selected.and_then(|group| self.group_context(group))
+        self.selected
+            .and_then(|group| self.group_context(group))
+            .filter(|p| !self.pending_project_removals.contains(&p.path))
     }
 
     fn group_for_path(&self, path: &Path) -> Option<SidebarGroup> {
         self.sidebar_groups()
-            .find(|(group, p)| p.path == path && (*group == SidebarGroup::Chat || p.is_available()))
+            .find(|(group, p)| {
+                p.path == path
+                    && !self.pending_project_removals.contains(&p.path)
+                    && (*group == SidebarGroup::Chat || p.is_available())
+            })
             .map(|(group, _)| group)
     }
 
@@ -1526,12 +1583,18 @@ impl RootView {
             let context = prepare.await;
             let effective = context.as_ref().ok().map(|context| context.path.clone());
             let _ = this.update(cx, |this, cx| {
+                // Quit has committed its final snapshot. Do not adopt a late
+                // preparation result after closing durable-state admissions.
+                if this.pi_checks.is_closed() {
+                    return;
+                }
                 if let Some(chat) = this
                     .chats
                     .get_mut(&owner)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
                     chat.working_context = Some(context);
+                    this.cache_drafts();
                     cx.notify();
                 }
             });
@@ -1633,6 +1696,7 @@ impl RootView {
             return;
         }
         chat.working_context = None;
+        self.cache_drafts();
         self.prepare_working_context(path, id, cx);
         cx.notify();
     }
@@ -1656,6 +1720,7 @@ impl RootView {
             .entry(path.clone())
             .or_default()
             .push(Chat::empty(id, cx));
+        self.cache_drafts();
         self.prepare_working_context(path.clone(), id, cx);
         self.last_selected_chat.insert(path.clone(), id);
         self.selected_chat = Some((path, id));
@@ -1672,6 +1737,9 @@ impl RootView {
     ///   project instead of inserting an indistinguishable duplicate;
     /// - any other directory is inserted under its basename and selected.
     pub fn add_project(&mut self, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("addition", cx) {
+            return;
+        }
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
@@ -1696,14 +1764,20 @@ impl RootView {
     /// Removes the matching project from the sidebar and saved app state.
     /// This deliberately does not modify the project directory, git worktrees,
     /// Pi session history, or any association stored outside the project list.
+    /// Save acknowledgment/failure is presented asynchronously in the sidebar.
     /// Metadata-only compatibility hook. The sidebar action instead asks for
     /// confirmation and deletes the project's sessions before removing its entry.
     pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("removal", cx) {
+            return;
+        }
         self.forget_project_entry(path, cx);
-        save_projects(&self.state_dir, &self.projects);
+        self.pending_project_removals.remove(path);
+        let _ = self.save_project_metadata(cx);
     }
 
-    // In-memory metadata cleanup, after the cascade has durably saved both stores.
+    // Path-based in-memory cleanup. Cascades call only after both store barriers;
+    // the metadata-only public hook instead queues its asynchronous save after it.
     fn forget_project_entry(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.cancel_sidebar_resume();
         let Some(index) = self
@@ -1727,7 +1801,9 @@ impl RootView {
         }
         self.selected = match self.selected {
             Some(SidebarGroup::Project(selected)) if selected == index => None,
-            Some(SidebarGroup::Project(selected)) if selected > index => Some(SidebarGroup::Project(selected - 1)),
+            Some(SidebarGroup::Project(selected)) if selected > index => {
+                Some(SidebarGroup::Project(selected - 1))
+            }
             selected => selected,
         };
         cx.notify();
@@ -1736,6 +1812,9 @@ impl RootView {
     /// Adds the chosen directory as a project, or selects the existing
     /// project when the same directory is picked again.
     fn insert_or_select_project(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if self.reject_project_change_during_shutdown("addition", cx) {
+            return;
+        }
         // Canonicalize so equivalent paths (symlinks, trailing slashes)
         // resolve to the same project; keep the given path when
         // canonicalization fails.
@@ -1765,10 +1844,7 @@ impl RootView {
             });
             self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
             self.selected_chat = None;
-            // SPI-010: persist the updated list so the next launch restores
-            // it. The write is a small local file; the in-memory list stays
-            // the source of truth for this session either way.
-            save_projects(&self.state_dir, &self.projects);
+            let _ = self.save_project_metadata(cx);
         }
         self.reset_composer_selection();
         cx.notify();
@@ -1810,8 +1886,7 @@ impl RootView {
     /// the already active row does not destroy its selection or preedit.
     fn select_chat(&mut self, path: &Path, id: u64, cx: &mut Context<Self>) -> bool {
         self.cancel_sidebar_resume();
-        let Some(ix) = self.group_for_path(path)
-        else {
+        let Some(ix) = self.group_for_path(path) else {
             return false;
         };
         if !self
@@ -1828,9 +1903,13 @@ impl RootView {
         }
         self.selected = Some(ix);
         self.last_selected_chat.insert(path.to_path_buf(), id);
-        let preview = self.chats.get_mut(path)
+        let preview = self
+            .chats
+            .get_mut(path)
             .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
-            .filter(|chat| !chat.preview_pending && chat.pi_selections.is_none() && chat.history_key.is_none())
+            .filter(|chat| {
+                !chat.preview_pending && chat.pi_selections.is_none() && chat.history_key.is_none()
+            })
             .and_then(|chat| {
                 let cwd = chat.working_context.as_ref()?.as_ref().ok()?.path.clone();
                 chat.preview_pending = true;
@@ -1902,6 +1981,7 @@ impl RootView {
         message.replace_range(replace.clone(), replacement);
         self.composer_goal_x = None;
         self.slash_edited();
+        self.cache_drafts();
         Some(replace.start..replace.start + replacement.len())
     }
 
@@ -2132,7 +2212,8 @@ impl RootView {
         };
         let desired = desired.clamp(-(y - visible_height).max(px(0.)), px(0.));
         if desired != offset.y {
-            self.composer_scroll.set_offset(gpui::point(px(0.), desired));
+            self.composer_scroll
+                .set_offset(gpui::point(px(0.), desired));
             cx.notify();
         }
     }
@@ -2176,18 +2257,18 @@ impl RootView {
         else {
             return;
         };
-        if chat.connection_lost {
+        if chat.chat_runtime.is_closed() {
             return;
         }
-        match chat.run_state {
-            RunState::Running => {
-                chat.run_state = RunState::Stopping;
+        match chat.chat_runtime.activity() {
+            chat_runtime::Activity::Running => {
+                chat.chat_runtime.request_stop();
                 if let Some(stop) = &chat.stop {
                     stop.request();
                 }
                 cx.notify();
             }
-            RunState::Stopping => {
+            chat_runtime::Activity::Stopping => {
                 // Retry only a failed attempt; an in-flight confirmation is
                 // neither duplicated nor cancelled.
                 if let Some(stop) = &chat.stop
@@ -2197,7 +2278,7 @@ impl RootView {
                     cx.notify();
                 }
             }
-            RunState::Idle => {}
+            _ => {}
         }
     }
 
@@ -2219,7 +2300,7 @@ impl RootView {
             || chat.message.trim().is_empty(),
             |pending| pending.prompt.trim().is_empty(),
         ) || chat.is_busy()
-            || chat.connection_lost
+            || chat.chat_runtime.is_closed()
             || chat.pending_send.is_some()
         {
             return;
@@ -2244,7 +2325,9 @@ impl RootView {
             model: chat.next_model.clone(),
             thinking: chat.next_thinking.clone(),
         });
-        chat.checking_pi = true;
+        // The guards above guarantee an idle chat; preparation reserves the
+        // readiness/claim slot until the run dispatches or settlement returns.
+        chat.chat_runtime.begin_preparing();
         chat.readiness = None;
         chat.run_error = None;
         chat.session_notice = None;
@@ -2267,7 +2350,7 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                         {
-                            chat.checking_pi = false;
+                            chat.chat_runtime.settle_preparing();
                             match result {
                                 Ok(None) => {
                                     chat.pending_send = Some(PendingSend {
@@ -2336,8 +2419,8 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                         {
-                            chat.checking_pi = false;
-                            chat.connection_lost = had_session && failure.session.is_none();
+                            chat.chat_runtime
+                                .fail_preparing(had_session && failure.session.is_none());
                             chat.session = failure.session.map(|session| *session);
                             chat.readiness = Some(failure.error);
                             chat.pi_selection_error = Some(failure.error);
@@ -2360,11 +2443,12 @@ impl RootView {
                         .chats
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
-                    chat.checking_pi = false;
                     chat.history_key = session.history_key.clone();
                     if session.session_name.is_some() {
                         chat.title = session.session_name.clone();
                     }
+                    this.cache_drafts();
+                    let chat = this.chats.get_mut(&path)?.iter_mut().find(|c| c.id == id)?;
                     let selections = session.selections().clone();
                     let available = selections.available();
                     let model_available = selections.model_available();
@@ -2390,7 +2474,13 @@ impl RootView {
                     }
                     chat.response_model = session.selections().model.clone();
                     chat.response_thinking = session.selections().thinking.clone();
-                    chat.run_state = RunState::Running;
+                    // Nothing can change the activity while Preparing, so this
+                    // always succeeds; the generation identifies the run for
+                    // stale-completion checks at settlement.
+                    let Some(run_generation) = chat.chat_runtime.begin_run() else {
+                        cx.notify();
+                        return None;
+                    };
                     chat.stop = Some(dispatched_stop.clone());
                     chat.run_stopped = false;
                     chat.turn_serial += 1;
@@ -2411,14 +2501,16 @@ impl RootView {
                     if cleared && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
                         this.reset_composer_selection();
                     }
+                    this.cache_drafts();
                     cx.notify();
-                    Some((turn_serial, user_index))
+                    Some((turn_serial, user_index, run_generation))
                 })
                 .ok()
                 .flatten();
-            let Some((turn_serial, user_index)) = dispatched else {
+            let Some((turn_serial, user_index, run_generation)) = dispatched else {
                 // No prompt was dispatched. A valid idle conversation survives
                 // unavailable thinking/context checks so retry never loses history.
+                let mut discarded = Some(session);
                 let _ = this.update(cx, |this, _| {
                     if had_session
                         && !this.pi_checks.is_closed()
@@ -2427,7 +2519,28 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
                     {
-                        chat.session = Some(session);
+                        chat.session = discarded.take();
+                    }
+                });
+                // Drop only queues cleanup. Keep Preparing and the run claim
+                // until a discarded first connection has actually been reaped;
+                // otherwise an immediate retry conflicts with its own writer.
+                // Even a missing view/chat must close off the foreground.
+                cx.background_spawn(async move {
+                    if let Some(session) = discarded {
+                        session.close();
+                    }
+                    drop(active_run);
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(chat) = this
+                        .chats
+                        .get_mut(&path)
+                        .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                    {
+                        chat.chat_runtime.settle_preparing();
+                        cx.notify();
                     }
                 });
                 return;
@@ -2448,7 +2561,12 @@ impl RootView {
                         let _ = wake.try_send(());
                     },
                 );
-                let session = result.usable.then_some(session);
+                let session = if result.usable {
+                    Some(session)
+                } else {
+                    session.close();
+                    None
+                };
                 // An unusable child has been dropped/reaped before releasing
                 // its path. Settled usable children stay idle between turns.
                 drop(active_run);
@@ -2467,7 +2585,8 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                             .filter(|chat| {
-                                chat.run_state.is_active() && chat.turn_serial == turn_serial
+                                chat.chat_runtime.activity().is_run()
+                                    && chat.turn_serial == turn_serial
                             })
                         {
                             chat.replace_turn_entries(response_start, messages);
@@ -2486,16 +2605,15 @@ impl RootView {
                     .get_mut(&path)
                     .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))
                 {
-                    if !chat.run_state.is_active() || chat.turn_serial != turn_serial {
+                    if !chat.chat_runtime.activity().is_run() || chat.turn_serial != turn_serial {
                         return;
                     }
                     chat.stop = None;
-                    chat.run_state = RunState::Idle;
+                    chat.chat_runtime.settle_run(run_generation, !result.usable);
                     chat.run_stopped = result.stopped;
                     chat.completed_pi =
                         result.accepted && result.error.is_none() && !result.stopped;
                     chat.run_error = result.error;
-                    chat.connection_lost = !result.usable;
                     chat.session = session;
                     let restored = !result.accepted && chat.message.is_empty();
                     if !result.accepted {
@@ -2511,6 +2629,9 @@ impl RootView {
                     // Final result replaces only this turn's response rows,
                     // including any snapshot coalesced just before completion.
                     chat.replace_turn_entries(response_start, result.messages);
+                    if restored {
+                        this.cache_drafts();
+                    }
                     if restored && this.selected_chat.as_ref() == Some(&(path.clone(), id)) {
                         this.reset_composer_selection();
                     }
@@ -2580,13 +2701,21 @@ impl RootView {
     }
 
     fn open_working_folder(&self, cx: &mut Context<Self>) {
-        let Some((path, id)) = &self.selected_chat else { return; };
-        let Some(context) = self.chats.get(path)
+        let Some((path, id)) = &self.selected_chat else {
+            return;
+        };
+        let Some(context) = self
+            .chats
+            .get(path)
             .and_then(|chats| chats.iter().find(|chat| chat.id == *id))
             .and_then(|chat| chat.working_context.as_ref())
             .and_then(|context| context.as_ref().ok())
-            .filter(|context| !context.missing && context.path.is_absolute() && context.path.is_dir())
-        else { return; };
+            .filter(|context| {
+                !context.missing && context.path.is_absolute() && context.path.is_dir()
+            })
+        else {
+            return;
+        };
         // Open the directory itself, rather than selecting it in its parent.
         cx.open_with_system(&context.path);
     }
@@ -2655,16 +2784,12 @@ impl RootView {
                 .and_then(|context| context.as_ref().ok())
                 .and_then(|context| context.shared_reason);
             let context_failed = matches!(chat.working_context, Some(Err(_)));
-            let checking_pi = chat.checking_pi;
             let busy = chat.is_busy();
-            let send_label = if checking_pi {
-                "Checking Pi…"
-            } else {
-                match chat.run_state {
-                    RunState::Idle => "Send",
-                    RunState::Running => "Running…",
-                    RunState::Stopping => "Stopping…",
-                }
+            let send_label = match chat.chat_runtime.activity() {
+                chat_runtime::Activity::Preparing => "Checking Pi…",
+                chat_runtime::Activity::Running => "Running…",
+                chat_runtime::Activity::Stopping => "Stopping…",
+                _ => "Send",
             };
             let activity_reason = chat.send_activity_reason();
             let warning = chat
@@ -2680,12 +2805,12 @@ impl RootView {
             let stop = chat.stop.clone();
             let run_stopped = chat.run_stopped;
             let stop_outcome = stop.as_ref().map(StopControl::outcome);
-            let stoppable = chat.run_state.is_active() && !chat.connection_lost;
+            let stoppable = chat.chat_runtime.activity().is_run();
             let stop_enabled = stop.is_some()
-                && match chat.run_state {
-                    RunState::Running => true,
-                    RunState::Stopping => stop_outcome == Some(StopOutcome::Failed),
-                    RunState::Idle => false,
+                && match chat.chat_runtime.activity() {
+                    chat_runtime::Activity::Running => true,
+                    chat_runtime::Activity::Stopping => stop_outcome == Some(StopOutcome::Failed),
+                    _ => false,
                 };
             let stop_description = if !stoppable {
                 "Unavailable: there is no run to stop in this chat"
@@ -2699,7 +2824,7 @@ impl RootView {
                 && !slash::is_command_draft(&message)
                 && !busy
                 && warning.is_none()
-                && !chat.connection_lost
+                && !chat.chat_runtime.is_closed()
                 && project.is_available()
                 && context_ready
                 // SPI-032: a missing saved working folder disables sending.
@@ -3110,11 +3235,14 @@ impl RootView {
                         .debug_selector(|| "composer-activity-guidance".to_owned())
                         .child(div().flex_1().min_w_0().text_sm().text_color(rgb(TEXT_SECONDARY))
                             .id("send-guidance").role(gpui::Role::Status)
-                            .child(text!(if chat.connection_lost && chat.session_notice.is_some() {
+                            .child(text!(if chat.chat_runtime.is_closed() && chat.session_notice.is_some() {
                                 "Send unavailable: this connection was closed. See the session-operation outcome below for recovery."
                             } else { activity_reason.unwrap_or("Send runs Pi in this chat's working folder. Pi saves sent conversations; unsent chats and drafts are saved locally.") }))),
                 )
-                .when(chat.run_state == RunState::Stopping && stop.is_some(), |view| view.child(
+                .when(
+                    chat.chat_runtime.activity() == chat_runtime::Activity::Stopping
+                        && stop.is_some(),
+                    |view| view.child(
                     div().w_full().flex_none().text_sm().text_color(rgb(TEXT_PRIMARY))
                         .when(stop_outcome != Some(StopOutcome::Failed), |view| view.h(px(0.)).overflow_hidden())
                         .id("run-stop-status").role(gpui::Role::Status)
@@ -3175,7 +3303,9 @@ impl RootView {
                         .text_color(rgb(TEXT_QUIET))
                         .child(text!(if self.selected == Some(SidebarGroup::Chat) {
                             "Start a standalone chat".to_owned()
-                        } else { format!("Open a chat in {project_name}") })),
+                        } else {
+                            format!("Open a chat in {project_name}")
+                        })),
                 )
         }
     }
@@ -3205,7 +3335,8 @@ impl RootView {
                     .flex_none()
                     .items_start()
                     .gap_1();
-                let available = ix == SidebarGroup::Chat || project.is_available();
+                let removal_pending = self.pending_project_removals.contains(&path);
+                let available = ix == SidebarGroup::Chat || (project.is_available() && !removal_pending);
                 let saved_path = project.path.display().to_string();
                 entry
                     .child(
@@ -3332,7 +3463,7 @@ impl RootView {
                             })
                             .when(!available, |entry| {
                                 entry.child(
-                                    div().child(text!("Project unavailable")).debug_selector(
+                                    div().child(text!(if removal_pending { "Project removal not saved — Retry project changes." } else { "Project unavailable" })).debug_selector(
                                         move || format!("project-unavailable-{ix}"),
                                     ),
                                 )
@@ -3381,10 +3512,11 @@ impl RootView {
                                         // Read the owning chat even when another project/chat is
                                         // selected. Checking counts as activity, but a dismissed
                                         // shared-folder warning or a settled/failed turn does not.
-                                        let activity = if chat.checking_pi {
-                                            Some("Checking Pi")
-                                        } else {
-                                            chat.run_state.label()
+                                        let activity = match chat.chat_runtime.activity() {
+                                            chat_runtime::Activity::Preparing => {
+                                                Some("Checking Pi")
+                                            }
+                                            activity => activity.run_label(),
                                         };
                                         div()
                                             .flex_none()
@@ -3480,8 +3612,9 @@ impl RootView {
 
 impl Drop for RootView {
     fn drop(&mut self) {
-        // Fallback for entity/application teardown; shutdown is idempotent.
-        self.pi_checks.shutdown();
+        // Nonblocking fallback. The reaper retains ownership even if no UI
+        // callback survives. Normal Quit awaits the barrier before termination.
+        self.pi_checks.begin_shutdown();
     }
 }
 
@@ -3608,8 +3741,13 @@ impl Render for RootView {
                                                     )),
                                             ),
                                     )
+                                    .when_some(self.project_load_warning.as_ref(), |list, warning| list.child(
+                                        div().text_sm().text_color(rgb(TEXT_SECONDARY))
+                                            .child(text!(format!("Project storage warning: {warning}")))
+                                    ))
+                                    .child(self.render_project_save_status(cx))
                                     .children(self.sidebar_entries(false, cx))
-                                    .when(self.projects.is_empty(), |list| list.child(
+                                    .when(self.projects.is_empty() && !self.project_restore_failed, |list| list.child(
                                         div().text_sm().text_color(rgb(TEXT_QUIET)).child(text!("No projects yet"))
                                     ))
                             )
@@ -3810,12 +3948,7 @@ impl EntityInputHandler for RootView {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         let message = self.active_message()?;
-        composer_index_for_point(
-            message,
-            self.composer_layout.as_ref(),
-            point,
-            window,
-        )
+        composer_index_for_point(message, self.composer_layout.as_ref(), point, window)
     }
 
     fn set_selected_text_range(
@@ -3986,19 +4119,10 @@ pub fn open_main_window_with_pi(
             let weak = root.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |this, cx| {
-                    if this.quit_dialog.is_some()
-                        || this.project_deletion_pending()
-                        || this.chats.values().flatten().any(Chat::is_busy)
-                    {
-                        this.request_quit(cx);
-                        false
-                    } else {
-                        // Preserve the native close path when idle. LastWindowClosed
-                        // will terminate after the window's normal close/cleanup.
-                        #[cfg(target_os = "macos")]
-                        quit::native::allow_termination();
-                        true
-                    }
+                    // Even idle conversations may take time to exit. Veto
+                    // native close until the asynchronous child barrier settles.
+                    this.request_quit(cx);
+                    false
                 })
                 .unwrap_or(true)
             });

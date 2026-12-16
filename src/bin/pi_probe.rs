@@ -1,8 +1,9 @@
 //! SPI-003 dev probe binary — verify installed Pi discovery and basic
 //! streaming on real macOS (dev-only; see issue #4 / SPI-003).
 //!
-//! Launch this the way a user would launch the IDE (`cargo run --bin
-//! pi-probe`). It discovers the installed `pi` executable, launches it in
+//! Launch this the way a user would launch the IDE (`cargo run --features
+//! dev-probes --bin pi-probe`; SPI-064 gates the probe binaries behind the
+//! explicit dev-probes feature). It discovers the installed `pi` executable, launches it in
 //! RPC mode inside a disposable working directory, sends one harmless
 //! prompt, streams the events to completion, and compares the streamed
 //! response with the same prompt run through the Pi JSON CLI.

@@ -1,8 +1,10 @@
 //! SPI-007 dev probe binary — decide the CLI-to-IDE session handoff with
 //! the installed Pi on real macOS (dev-only; see issue #6 / SPI-007).
 //!
-//! Launch this the way a user would launch the IDE (`cargo run --bin
-//! session-handoff-probe`). It discovers the installed `pi` executable,
+//! Launch this the way a user would launch the IDE (`cargo run --features
+//! dev-probes --bin session-handoff-probe`; SPI-064 gates the probe binaries
+//! behind the explicit dev-probes feature). It discovers the installed `pi`
+//! executable,
 //! then runs two scenarios against disposable fixtures, each asserting
 //! externally observable results (RPC responses, the on-disk session
 //! store, process exit codes):

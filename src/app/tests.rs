@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[allow(dead_code)]
 #[path = "../../tests/support/mod.rs"]
-mod support;
+pub(super) mod support;
 use support::DisposableFixture;
 
 fn settle(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
@@ -40,7 +40,7 @@ fn contains_text(tree: &str, text: &str) -> bool {
 async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_send(
     cx: &mut TestAppContext,
 ) {
-    for phase in [RunState::Running, RunState::Stopping] {
+    for stopping in [false, true] {
         let fixture = DisposableFixture::create();
         let bin = fixture.root().join("bin");
         let state = fixture.root().join("state");
@@ -82,9 +82,17 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         settle(cx, &mut vctx);
         // This is the ONLY controlled production state: no draft, selection,
         // messages, pending prompt, or send helper is set/called by this test.
+        // The run lifecycle is arranged through the authoritative contract:
+        // prepare, dispatch, then optionally request Stop.
+        let mut generation = None;
         window
             .update(cx, |view, _, cx| {
-                view.chats.values_mut().next().unwrap()[0].run_state = phase;
+                let chat = &mut view.chats.values_mut().next().unwrap()[0];
+                chat.chat_runtime.begin_preparing();
+                generation = chat.chat_runtime.begin_run();
+                if stopping {
+                    chat.chat_runtime.request_stop();
+                }
                 cx.notify();
             })
             .unwrap();
@@ -92,14 +100,18 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         let send = vctx.debug_bounds("send-message").unwrap();
         let stop = vctx.debug_bounds("stop-run").unwrap();
         assert_eq!(send.center(), stop.center(), "stop replaces send in place");
-        assert!(vctx.debug_bounds("chat-composer").unwrap().contains(&stop.center()));
+        assert!(
+            vctx.debug_bounds("chat-composer")
+                .unwrap()
+                .contains(&stop.center())
+        );
         let draft = "  exact e\u{301}🙂 A draft  ";
         click(&mut vctx, "chat-composer");
         vctx.simulate_input(draft);
         settle(cx, &mut vctx);
         let rendered = tree(cx, *window);
         assert!(contains_text(&rendered, draft), "{rendered}");
-        let reason = if phase == RunState::Stopping {
+        let reason = if stopping {
             "Send unavailable while Pi is stopping."
         } else {
             "Send unavailable while Pi is running."
@@ -107,8 +119,14 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         assert!(rendered.contains(reason), "{rendered}");
         assert!(rendered.contains("Nothing is sent, steered, or queued."));
         let a11y: serde_json::Value = serde_json::from_str(&rendered).unwrap();
-        assert_eq!(vctx.debug_bounds("composer-activity-guidance").unwrap().size.height, px(0.),
-            "routine running/stopping guidance must not flash below the composer");
+        assert_eq!(
+            vctx.debug_bounds("composer-activity-guidance")
+                .unwrap()
+                .size
+                .height,
+            px(0.),
+            "routine running/stopping guidance must not flash below the composer"
+        );
         // Keep the reason in the Send control's accessible description without
         // painting a redundant footer below the composer.
         assert!(a11y["nodes"].as_object().unwrap().values().any(|node| {
@@ -156,7 +174,8 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         // an implementation or a claim of the SPI-024 cancellation protocol.
         window
             .update(cx, |view, _, cx| {
-                view.chats.values_mut().next().unwrap()[0].run_state = RunState::Idle;
+                let chat = &mut view.chats.values_mut().next().unwrap()[0];
+                chat.chat_runtime.settle_run(generation.unwrap(), false);
                 cx.notify();
             })
             .unwrap();
@@ -168,7 +187,10 @@ async fn spi023_running_and_stopping_keep_exact_per_chat_drafts_until_manual_sen
         assert!(contains_text(&rendered, draft), "{rendered}");
         assert!(!rendered.contains(reason));
         assert!(!fixture.root().join("inbox.json").exists(), "no auto-send");
-        assert!(vctx.debug_bounds("stop-run").is_none(), "idle restores send");
+        assert!(
+            vctx.debug_bounds("stop-run").is_none(),
+            "idle restores send"
+        );
         assert!(vctx.debug_bounds("send-message").is_some());
         // Newline editing works both while busy and idle. Enter sends now;
         // Shift-Enter inserts a newline without delivering the draft.
@@ -561,56 +583,92 @@ async fn transcript_follows_updates_but_keeps_scrolled_history_readable(cx: &mut
     let launch = PiLaunch::isolated(vec![
         ("PATH".into(), "/usr/bin:/bin".into()),
         ("HOME".into(), fixture.root().as_os_str().to_owned()),
-        ("PI_CODING_AGENT_DIR".into(), fixture.root().as_os_str().to_owned()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().as_os_str().to_owned(),
+        ),
     ]);
     let task = cx.update(|cx| open_main_window_with_pi(&fixture.root().join("state"), launch, cx));
     let window = task.await.unwrap();
     let mut vctx = VisualTestContext::from_window(*window, cx);
-    window.update(cx, |root, _, cx| root.add_project(cx)).unwrap();
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
     cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
     settle(cx, &mut vctx);
     click(&mut vctx, "new-chat-project-0");
     settle(cx, &mut vctx);
     for count in [40, 50] {
-        window.update(cx, |root, _, cx| {
-            let chat = &mut root.chats.values_mut().next().unwrap()[0];
-            chat.replace_turn_entries(0, (0..count).map(|i| TranscriptEntry::Text(format!("Streamed message {i}"))).collect());
-            cx.notify();
-        }).unwrap();
+        window
+            .update(cx, |root, _, cx| {
+                let chat = &mut root.chats.values_mut().next().unwrap()[0];
+                chat.replace_turn_entries(
+                    0,
+                    (0..count)
+                        .map(|i| TranscriptEntry::Text(format!("Streamed message {i}")))
+                        .collect(),
+                );
+                cx.notify();
+            })
+            .unwrap();
         settle(cx, &mut vctx);
         let viewport = vctx.debug_bounds("chat-transcript").unwrap();
-        let last = vctx.debug_bounds(if count == 40 { "transcript-message-39" } else { "transcript-message-49" }).unwrap();
-        assert!(viewport.contains(&last.center()), "latest update must be visible: {last:?}, {viewport:?}");
+        let last = vctx
+            .debug_bounds(if count == 40 {
+                "transcript-message-39"
+            } else {
+                "transcript-message-49"
+            })
+            .unwrap();
+        assert!(
+            viewport.contains(&last.center()),
+            "latest update must be visible: {last:?}, {viewport:?}"
+        );
     }
     let viewport = vctx.debug_bounds("chat-transcript").unwrap();
     vctx.simulate_event(gpui::ScrollEvent {
-        position: viewport.center(), delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(10000.))),
-        modifiers: gpui::Modifiers::none(), touch_phase: gpui::TouchPhase::Moved,
+        position: viewport.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(10000.))),
+        modifiers: gpui::Modifiers::none(),
+        touch_phase: gpui::TouchPhase::Moved,
         source: gpui::ScrollSource::Pointer,
     });
     settle(cx, &mut vctx);
     let first = vctx.debug_bounds("transcript-message-0").unwrap();
-    window.update(cx, |root, _, cx| {
-        let chat = &mut root.chats.values_mut().next().unwrap()[0];
-        chat.replace_turn_entries(0, (0..60).map(|i| TranscriptEntry::Text(format!("Streamed message {i}"))).collect());
-        chat.completed_pi = true;
-        cx.notify();
-    }).unwrap();
+    window
+        .update(cx, |root, _, cx| {
+            let chat = &mut root.chats.values_mut().next().unwrap()[0];
+            chat.replace_turn_entries(
+                0,
+                (0..60)
+                    .map(|i| TranscriptEntry::Text(format!("Streamed message {i}")))
+                    .collect(),
+            );
+            chat.completed_pi = true;
+            cx.notify();
+        })
+        .unwrap();
     settle(cx, &mut vctx);
-    assert_eq!(vctx.debug_bounds("transcript-message-0").unwrap().origin, first.origin,
-        "new tokens must not pull the reader away from history");
-    assert!(vctx.debug_bounds("inspect-pi-choices").is_none(), "no three-dot footer control");
-    assert_eq!(vctx.debug_bounds("pi-run-complete").unwrap().size.height, px(0.), "no visible completion footer");
+    assert_eq!(
+        vctx.debug_bounds("transcript-message-0").unwrap().origin,
+        first.origin,
+        "new tokens must not pull the reader away from history"
+    );
+    assert!(
+        vctx.debug_bounds("inspect-pi-choices").is_none(),
+        "no three-dot footer control"
+    );
+    assert_eq!(
+        vctx.debug_bounds("pi-run-complete").unwrap().size.height,
+        px(0.),
+        "no visible completion footer"
+    );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
 #[gpui::test]
 async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut TestAppContext) {
-    for (checking, phase) in [
-        (true, RunState::Idle),
-        (false, RunState::Running),
-        (false, RunState::Stopping),
-    ] {
+    for (checking, stopping) in [(true, false), (false, false), (false, true)] {
         let fixture = DisposableFixture::create();
         let state = fixture.root().join("state");
         let launch = PiLaunch::isolated(vec![
@@ -630,6 +688,7 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
         settle(cx, &mut vctx);
         click(&mut vctx, "new-chat-project-chat");
         settle(cx, &mut vctx);
+        let mut generation = None;
         window
             .update(cx, |root, _, cx| {
                 let (path, id) = root.selected_chat.clone().unwrap();
@@ -641,8 +700,14 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
                     .find(|c| c.id == id)
                     .unwrap();
                 assert!(chat.history_key.is_none());
-                chat.checking_pi = checking;
-                chat.run_state = phase;
+                // Arrange the readiness/run lifecycle through the contract.
+                chat.chat_runtime.begin_preparing();
+                if !checking {
+                    generation = chat.chat_runtime.begin_run();
+                    if stopping {
+                        chat.chat_runtime.request_stop();
+                    }
+                }
                 cx.notify();
             })
             .unwrap();
@@ -664,8 +729,11 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
                     .iter_mut()
                     .find(|c| c.id == id)
                     .unwrap();
-                chat.checking_pi = false;
-                chat.run_state = RunState::Idle;
+                if let Some(generation) = generation {
+                    chat.chat_runtime.settle_run(generation, false);
+                } else {
+                    chat.chat_runtime.settle_preparing();
+                }
                 cx.notify();
             })
             .unwrap();
@@ -682,11 +750,7 @@ async fn unsent_chat_delete_waits_for_readiness_and_run_settlement(cx: &mut Test
 
 #[gpui::test]
 async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &mut TestAppContext) {
-    for (checking, phase) in [
-        (true, RunState::Idle),
-        (false, RunState::Running),
-        (false, RunState::Stopping),
-    ] {
+    for (checking, stopping) in [(true, false), (false, false), (false, true)] {
         let fixture = DisposableFixture::create();
         let state = fixture.root().join("state");
         std::fs::create_dir_all(&state).unwrap();
@@ -715,6 +779,7 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
         settle(cx, &mut vctx);
         click(&mut vctx, "new-chat-project-0");
         settle(cx, &mut vctx);
+        let mut generation = None;
         window
             .update(cx, |root, _, cx| {
                 let (path, id) = root.selected_chat.clone().unwrap();
@@ -725,8 +790,13 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
                     .iter_mut()
                     .find(|c| c.id == id)
                     .unwrap();
-                chat.checking_pi = checking;
-                chat.run_state = phase;
+                chat.chat_runtime.begin_preparing();
+                if !checking {
+                    generation = chat.chat_runtime.begin_run();
+                    if stopping {
+                        chat.chat_runtime.request_stop();
+                    }
+                }
                 cx.notify();
             })
             .unwrap();
@@ -762,8 +832,11 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
                     .iter_mut()
                     .find(|c| c.id == id)
                     .unwrap();
-                chat.checking_pi = false;
-                chat.run_state = RunState::Idle;
+                if let Some(generation) = generation {
+                    chat.chat_runtime.settle_run(generation, false);
+                } else {
+                    chat.chat_runtime.settle_preparing();
+                }
                 cx.notify();
             })
             .unwrap();
@@ -809,8 +882,8 @@ async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAp
                 .iter_mut()
                 .find(|c| c.id == id)
                 .unwrap();
-            chat.checking_pi = false;
-            chat.run_state = RunState::Running;
+            chat.chat_runtime.begin_preparing();
+            chat.chat_runtime.begin_run();
             cx.notify();
         })
         .unwrap();
@@ -831,6 +904,678 @@ async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAp
         "activity indicator must be centered on the session name: {name:?} vs {activity:?}"
     );
     assert!(row.contains(&activity.center()));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+/// Exercise the real Quit/Stay Open callbacks and the waiting task's next tick.
+/// Only the run lifecycle is controlled, as in the deletion tests above; no Pi
+/// process or stop-confirmation protocol is simulated by this test.
+#[gpui::test]
+async fn canceled_quit_releases_the_loop_without_disturbing_the_run(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let generation = window
+        .update(cx, |root, _, cx| {
+            let chat = root.chats.values_mut().next().unwrap().first_mut().unwrap();
+            assert!(chat.chat_runtime.begin_preparing());
+            let generation = chat.chat_runtime.begin_run().unwrap();
+            cx.notify();
+            generation
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("tab tab enter");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Stopping runs — waiting for every chat to confirm."));
+    let waiting_generation = window
+        .update(cx, |root, _, _| {
+            assert_eq!(
+                root.chats.values().next().unwrap()[0]
+                    .chat_runtime
+                    .activity(),
+                chat_runtime::Activity::Stopping
+            );
+            root.quit_generation
+        })
+        .unwrap();
+    vctx.simulate_keystrokes("tab enter");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.quit_dialog.is_none());
+            assert_ne!(
+                root.quit_generation, waiting_generation,
+                "Stay Open invalidates the waiting quit task"
+            );
+            assert_eq!(
+                root.chats.values().next().unwrap()[0]
+                    .chat_runtime
+                    .activity(),
+                chat_runtime::Activity::Stopping
+            );
+        })
+        .unwrap();
+    // Wake the actual pending quit task after cancellation. It must exit before
+    // touching the dismissed dialog; the run must remain unsettled and editable.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    settle(cx, &mut vctx);
+    assert!(!tree(cx, *window).contains("Quit Simple Pi IDE?"));
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("draft after canceled quit");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *window),
+        "draft after canceled quit"
+    ));
+    window
+        .update(cx, |root, _, cx| {
+            let chat = root.chats.values_mut().next().unwrap().first_mut().unwrap();
+            assert_eq!(
+                chat.chat_runtime.activity(),
+                chat_runtime::Activity::Stopping
+            );
+            assert!(chat.chat_runtime.settle_run(generation, false));
+            cx.notify();
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    settle(cx, &mut vctx);
+    assert!(vctx.debug_bounds("send-message").is_some());
+    assert!(contains_text(
+        &tree(cx, *window),
+        "draft after canceled quit"
+    ));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi059_notifications_do_not_dirty_drafts_and_quit_waits_for_last_edit(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.draft_bytes.writer.clone())
+        .unwrap();
+    let before = writer.revision();
+    let original = std::fs::read(state.join("drafts.json")).unwrap();
+    for _ in 0..100 {
+        window.update(cx, |_, _, cx| cx.notify()).unwrap();
+    }
+    settle(cx, &mut vctx);
+    assert_eq!(writer.revision(), before);
+    assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
+    let release = state_writer::tests::gate(&writer);
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("last edited draft 漢🙂");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Saving chat drafts"));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
+    release.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    let rows = crate::local_state::load_drafts(&state.join("drafts.json")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message, "last edited draft 漢🙂");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi059_quit_failed_save_keeps_recovery_open_and_retry_saves_before_shutdown(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let file = state.join("drafts.json");
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("recover after storage failure");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save chat drafts"));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    vctx.simulate_keystrokes("tab enter");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *window),
+        "recover after storage failure"
+    ));
+    std::fs::remove_dir(&file).unwrap();
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    assert_eq!(
+        crate::local_state::load_drafts(&file).unwrap()[0].message,
+        "recover after storage failure"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi059_pending_deletion_and_other_draft_edit_survive_coalescing_and_restart(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch.clone(), cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("Keep this draft");
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.draft_bytes.writer.clone())
+        .unwrap();
+    let release = state_writer::tests::gate(&writer);
+    click(&mut vctx, "delete-session");
+    settle(cx, &mut vctx);
+    click(&mut vctx, "confirm-delete");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.delete_dialog.is_some());
+            assert!(
+                root.chats
+                    .values()
+                    .flatten()
+                    .find(|chat| chat.id == 1)
+                    .unwrap()
+                    .chat_runtime
+                    .is_deleting()
+            );
+            assert!(root.chats.values().flatten().any(|chat| chat.id == 1));
+            // Controlled interleaving at the production editor boundary. The UI
+            // modal prevents new gestures, but another producer can still complete.
+            root.selected_chat = Some((root.chat_group.path.clone(), 0));
+            root.reset_composer_selection();
+            root.replace_composer_text(None, " — concurrent edit")
+                .unwrap();
+        })
+        .unwrap();
+    release.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.delete_dialog.is_none());
+            assert!(!root.chats.values().flatten().any(|chat| chat.id == 1));
+        })
+        .unwrap();
+    let rows = crate::local_state::load_drafts(&state.join("drafts.json")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message, "Keep this draft — concurrent edit");
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let reopened = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "unsent-chat-0");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *reopened),
+        "Keep this draft — concurrent edit"
+    ));
+    assert!(vctx.debug_bounds("unsent-chat-1").is_none());
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+fn spi060_launch(fixture: &DisposableFixture) -> PiLaunch {
+    PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ])
+}
+
+#[gpui::test]
+async fn spi060_slow_project_saves_keep_foreground_navigation_live_and_quit_waits_for_latest(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let other = fixture.root().join("other-project");
+    let removed = fixture.root().join("removed-project");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::create_dir(&removed).unwrap();
+    let other = other.canonicalize().unwrap();
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let launch = spi060_launch(&fixture);
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, launch.clone(), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.project_writer.clone())
+        .unwrap();
+    let first = state_writer::tests::gate(&writer);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx); // first snapshot captured, publish held
+    assert!(tree(cx, *window).contains("Saving project changes"));
+    assert!(!state.join("projects.json").exists());
+    let removed = removed.canonicalize().unwrap();
+    let latest = state_writer::tests::gate(&writer);
+    window
+        .update(cx, |root, _, cx| root.remove_project(&owner, cx))
+        .unwrap();
+    for path in [&other, &owner, &removed] {
+        window
+            .update(cx, |root, _, cx| root.add_project(cx))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx, &mut vctx);
+    }
+    window
+        .update(cx, |root, _, cx| root.remove_project(&removed, cx))
+        .unwrap();
+    // Same foreground stays responsive while the first disk save is held.
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("independent standalone draft");
+    settle(cx, &mut vctx);
+    first.send(()).unwrap();
+    settle(cx, &mut vctx); // old revision saved; latest publish still held
+    assert!(tree(cx, *window).contains("Saving project changes"));
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.selected == Some(SidebarGroup::Chat));
+            assert_eq!(root.active_message(), Some("independent standalone draft"));
+        })
+        .unwrap();
+    let old = crate::local_state::load_projects(&state.join("projects.json"));
+    assert_eq!(old.records.len(), 1);
+    assert_eq!(old.records[0].path, owner.to_string_lossy());
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Saving chat drafts and project changes"));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    latest.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    let saved = crate::local_state::load_projects(&state.join("projects.json"));
+    assert!(saved.writable);
+    assert_eq!(
+        saved
+            .records
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![other.to_str().unwrap(), owner.to_str().unwrap()]
+    );
+    assert!(removed.is_dir() && owner.is_dir());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let reopened = cx
+        .update(|cx| open_main_window_with_pi(&state, launch, cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle(cx, &mut vctx);
+    reopened
+        .update(cx, |root, _, _| {
+            assert!(root.selected.is_none() && root.selected_chat.is_none());
+            assert_eq!(root.projects.len(), 2);
+        })
+        .unwrap();
+    click(&mut vctx, "unsent-chat-0");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *reopened),
+        "independent standalone draft"
+    ));
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_project_failure_blocks_quit_and_retry_preserves_latest_removal_and_add(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let other = fixture.root().join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx);
+    let file = state.join("projects.json");
+    let baseline = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap(); // deterministic publish/read failure, no OS permission assumptions
+    window
+        .update(cx, |root, _, cx| root.remove_project(&owner, cx))
+        .unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Project changes not saved."));
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save project changes."));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    // Recover the previous complete durable file; Retry Quit must replace it
+    // with the latest requested state, not the failed deletion alone.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, baseline).unwrap();
+    vctx.simulate_keystrokes("tab tab enter");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    let saved = crate::local_state::load_projects(&file);
+    assert_eq!(saved.records.len(), 1);
+    assert_eq!(saved.records[0].path, other.to_string_lossy());
+    assert!(owner.is_dir());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_protected_project_add_and_quit_never_acknowledge_an_unsubmitted_change(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let file = state.join("projects.json");
+    std::fs::write(&file, r#"{"version":999,"records":[]}"#).unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Project changes not saved."));
+    let repaired = r#"[{"path":"/disposable/preserved-after-repair","name":"Preserved"}]"#;
+    std::fs::write(&file, repaired).unwrap();
+    click(&mut vctx, "retry-project-save");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save project changes."));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), repaired);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_late_picker_and_public_mutations_are_rejected_after_quit_barrier(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let late = fixture.root().join("late-project");
+    std::fs::create_dir(&late).unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.project_writer.clone())
+        .unwrap();
+    let initial_save = state_writer::tests::gate(&writer);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx);
+    // Leave the actual native path-prompt callback pending across Quit's
+    // revision barrier, rather than calling an insertion helper ourselves.
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    let (cleanup_done, cleanup_pending) = futures::channel::oneshot::channel();
+    window
+        .update(cx, |root, _, _| {
+            assert!(!root.pi_checks.is_closed());
+            root.quit_dialog.as_mut().unwrap().cleanup_gate = Some(cleanup_pending);
+        })
+        .unwrap();
+    initial_save.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    assert!(tree(cx, *window).contains("Closing Pi conversations"));
+    let baseline = std::fs::read(state.join("projects.json")).unwrap();
+    let revision = writer.revision();
+    // Any incorrectly admitted late save would now be both held and destined
+    // to fail. Rejection must leave the acknowledged snapshot untouched.
+    let late_save = state_writer::tests::gate(&writer);
+    std::fs::remove_file(state.join("projects.json")).unwrap();
+    std::fs::create_dir(state.join("projects.json")).unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![late.clone()]));
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert_eq!(
+                root.projects.len(),
+                1,
+                "late picker must not accept an unsavable project"
+            );
+            assert_eq!(root.projects[0].path, owner);
+        })
+        .unwrap();
+    assert!(tree(cx, *window).contains("Project addition was not accepted"));
+    window
+        .update(cx, |root, _, cx| {
+            root.remove_project(&owner, cx);
+            root.show_project_delete(&owner, cx);
+            let _ = root.save_project_metadata(cx);
+            root.add_project(cx);
+            assert_eq!(root.projects.len(), 1);
+            assert!(root.delete_dialog.is_none());
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    assert_eq!(writer.revision(), revision);
+    std::fs::remove_dir(state.join("projects.json")).unwrap();
+    std::fs::write(state.join("projects.json"), &baseline).unwrap();
+    let _ = late_save.send(());
+    cleanup_done.send(()).unwrap();
+    settle(cx, &mut vctx);
+    assert_eq!(
+        std::fs::read(state.join("projects.json")).unwrap(),
+        baseline
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_failed_quit_keeps_picker_admissions_and_stay_open_recovery_usable(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let other = fixture.root().join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx);
+    let file = state.join("projects.json");
+    let baseline = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap();
+    window
+        .update(cx, |root, _, cx| {
+            root.remove_project(&owner, cx);
+            root.add_project(cx);
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save project changes."));
+    // An unsuccessful barrier must NOT close admissions or strand recovery.
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(!root.pi_checks.is_closed());
+            assert_eq!(root.projects.len(), 1);
+            assert_eq!(root.projects[0].path, other);
+        })
+        .unwrap();
+    vctx.simulate_keystrokes("tab enter"); // actual Stay Open action
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.quit_dialog.is_none()))
+        .unwrap();
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, baseline).unwrap();
+    click(&mut vctx, "retry-project-save");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Project changes saved."));
+    let saved = crate::local_state::load_projects(&file);
+    assert_eq!(saved.records.len(), 1);
+    assert_eq!(saved.records[0].path, other.to_string_lossy());
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }

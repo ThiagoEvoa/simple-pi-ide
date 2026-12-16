@@ -1,4 +1,5 @@
 //! SPI-033: rename the idle Pi-owned session; never rename history ourselves.
+use super::chat_runtime::{OperationKind, OperationToken};
 use super::*;
 use crate::pi::{RenameFailure, valid_session_name};
 
@@ -6,6 +7,8 @@ pub(super) struct RenameDialog {
     project: PathBuf,
     id: u64,
     input: gpui::Entity<NameInput>,
+    // UI pending/focus state only; the runtime owns exclusivity.
+    token: Option<OperationToken>,
     pending: bool,
     error: Option<&'static str>,
     focus: FocusHandle,
@@ -15,7 +18,7 @@ impl RootView {
     pub(super) fn rename_control(&self, chat: &Chat, cx: &mut Context<Self>) -> gpui::AnyElement {
         let enabled = !chat.is_busy()
             && chat.session.is_some()
-            && !chat.connection_lost
+            && !chat.chat_runtime.is_closed()
             && !chat.messages.is_empty();
         div().id("rename-chat").role(gpui::Role::Button).aria_label("Rename chat")
             .aria_description(if enabled { "Rename this saved Pi session" } else {
@@ -56,7 +59,7 @@ impl RootView {
         };
         if chat.is_busy()
             || chat.session.is_none()
-            || chat.connection_lost
+            || chat.chat_runtime.is_closed()
             || chat.messages.is_empty()
         {
             return;
@@ -71,6 +74,7 @@ impl RootView {
             project,
             id,
             input,
+            token: None,
             pending: false,
             error: None,
             focus: cx.focus_handle(),
@@ -117,10 +121,13 @@ impl RootView {
         if chat.is_busy() {
             return;
         }
-        let Some(mut session) = chat.session.take() else {
+        let Some((token, mut session)) =
+            chat.chat_runtime
+                .begin(&mut chat.session, id, OperationKind::Rename)
+        else {
             return;
         };
-        chat.renaming = true;
+        dialog.token = Some(token);
         dialog.pending = true;
         dialog.error = None;
         dialog.focus.focus(window, cx);
@@ -133,7 +140,7 @@ impl RootView {
             // Reaping can wait for Pi's EOF shutdown. Keep it off the UI
             // thread, and keep the save busy until cleanup is complete.
             let session = if matches!(result, Err(RenameFailure::Unconfirmed)) {
-                drop(session);
+                session.close();
                 None
             } else {
                 Some(session)
@@ -141,36 +148,44 @@ impl RootView {
             (session, result)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let (session, result) = rename.await;
+            let (mut session, result) = rename.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let Some(chat) = this.chats.get_mut(&project).and_then(|chats| chats.iter_mut().find(|c| c.id == id)) else { return; };
-                chat.renaming = false;
+                if !chat.chat_runtime.settle(&mut chat.session, token, &mut session) { return; }
                 // An uncertain write is never silently retried on this stream.
-                chat.session = session;
                 if matches!(result, Err(RenameFailure::Unconfirmed)) {
-                    chat.connection_lost = true;
                     chat.rename_unconfirmed = true;
                 }
+                // Update the owner even after selection changes, but never close
+                // or populate a replacement dialog or steal another chat's focus.
+                let same_dialog = this.rename_dialog.as_ref().is_some_and(|dialog| dialog.token == Some(token));
+                let selected = this.selected_chat.as_ref() == Some(&(project.clone(), id));
                 match result {
                     Ok(name) => {
                         chat.title = Some(name);
-                        this.rename_dialog = None;
-                        if this.quit_dialog.is_none() { this.composer_focus.focus(window, cx); }
+                        if same_dialog {
+                            this.rename_dialog = None;
+                            if selected && this.quit_dialog.is_none() { this.composer_focus.focus(window, cx); }
+                        }
                     }
                     Err(failure) => {
-                        if let Some(dialog) = &mut this.rename_dialog {
+                        if let Some(dialog) = &mut this.rename_dialog
+                            && dialog.token == Some(token) {
                             dialog.pending = false;
                             dialog.error = Some(match failure {
                                 RenameFailure::Rejected => "Pi could not save the name. The previous name is retained. Fix session storage and try again, or Cancel.",
                                 RenameFailure::Unconfirmed => "Could not confirm the rename. The displayed name was not changed; Pi may have saved it. Cancel, close the IDE and reopen the saved session to verify before retrying.",
                             });
                             dialog.input.update(cx, |input, cx| { input.enabled = true; cx.notify(); });
-                            if this.quit_dialog.is_none() { dialog.input.read(cx).focus.clone().focus(window, cx); }
+                            if selected && this.quit_dialog.is_none() { dialog.input.read(cx).focus.clone().focus(window, cx); }
                         }
                     }
                 }
+                this.cache_drafts();
                 cx.notify();
             });
+            // Removed chats/rejected completions must not reap Pi on the UI thread.
+            cx.background_executor().spawn(async move { drop(session) }).await;
         }).detach();
         cx.notify();
     }

@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -19,14 +19,25 @@ use serde_json::{Value, json};
 use crate::session_association::SessionIdentity;
 
 mod catalog;
+mod children;
+pub(crate) use children::PiChecks;
+use children::PiProcess;
 mod fork;
+mod request;
 mod resume;
+use request::RequestReply;
+#[cfg(test)]
+mod mutation_tests;
+#[cfg(test)]
+mod request_tests;
 mod tree;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
 pub(crate) use fork::{ForkFailure, ForkMessage, ForkResult};
-pub(crate) use resume::ResumeOutcome;
 #[cfg(test)]
 pub(crate) use resume::HistoryOnly;
+pub(crate) use resume::ResumeOutcome;
+#[cfg(test)]
+pub(crate) use resume::ResumedSession;
 pub(crate) use tree::{SessionTree, TreeFailure};
 
 /// SPI-044: the IDE's internal navigation extension, bundled with the app.
@@ -44,7 +55,14 @@ fn tree_extension_path() -> Option<PathBuf> {
     let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
     std::fs::create_dir_all(&directory).ok()?;
     let path = directory.join("ide-tree-navigate.js");
-    let temporary = directory.join(format!("ide-tree-navigate-{}.tmp", std::process::id()));
+    // Launches run concurrently within one process. A PID-only staging path
+    // lets one launch rename another's file and silently lose its extension.
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let temporary = directory.join(format!(
+        "ide-tree-navigate-{}-{}.tmp",
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
     std::fs::write(&temporary, TREE_EXTENSION).ok()?;
     std::fs::rename(&temporary, &path).ok()?;
     Some(path)
@@ -125,11 +143,13 @@ impl PiLaunch {
                 .open(&run.cwd, &run.checks, true)
                 .map_err(PreparationFailure::without_catalog)?,
         };
-        session.selections = Some(
-            session
-                .read_selections(deadline)
-                .map_err(PreparationFailure::without_catalog)?,
-        );
+        session.selections = Some(match session.read_selections(deadline) {
+            Ok(selections) => selections,
+            Err(error) => {
+                session.close();
+                return Err(PreparationFailure::without_catalog(error));
+            }
+        });
         let applied = (|| {
             if let Some(model) = model {
                 session.select_model(model, deadline)?;
@@ -143,12 +163,16 @@ impl PiLaunch {
             // Rejection preserves the validated alternatives and an existing
             // conversation, but never submits this prompt with a substitute.
             let selections = session.selections.clone();
-            let retained = (had_session
+            let retained = if had_session
                 && matches!(
                     error,
                     Readiness::ProviderUnavailable | Readiness::ThinkingUnavailable
-                ))
-            .then(|| Box::new(session));
+                ) {
+                Some(Box::new(session))
+            } else {
+                session.close();
+                None
+            };
             return Err(Box::new(PreparationFailure {
                 session: retained,
                 selections,
@@ -162,8 +186,10 @@ impl PiLaunch {
     /// reserves a writer slot. The temporary, window-owned child is reaped on
     /// return; Send opens and validates its own actual conversation again.
     pub(crate) fn inspect(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSelections, Readiness> {
-        self.open(cwd, checks, false)?
-            .read_selections(Instant::now() + Duration::from_secs(15))
+        let mut session = self.open(cwd, checks, false)?;
+        let result = session.read_selections(Instant::now() + Duration::from_secs(15));
+        session.close();
+        result
     }
 
     /// Discover thinking support for a future model in a disposable child,
@@ -176,9 +202,13 @@ impl PiLaunch {
     ) -> Result<PiSelections, Readiness> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut session = self.open(cwd, checks, false)?;
-        session.selections = Some(session.read_selections(deadline)?);
-        session.select_model(model, deadline)?;
-        Ok(session.selections().clone())
+        let result = (|| {
+            session.selections = Some(session.read_selections(deadline)?);
+            session.select_model(model, deadline)?;
+            Ok(session.selections().clone())
+        })();
+        session.close();
+        result
     }
 
     fn open(
@@ -236,20 +266,16 @@ impl PiLaunch {
             command.arg("--extension").arg(extension);
         }
         self.configure_command(&mut command);
-        // Spawn and register under the same lock as shutdown. Once closing
-        // begins, a queued background task cannot start another child.
-        let mut state = checks.state();
-        if state.closed {
-            return Err(Readiness::CheckFailed);
-        }
-        let Ok(mut child) = command.spawn() else {
-            return Err(Readiness::CannotLaunchPi);
-        };
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let id = child.id();
-        state.children.insert(id, child);
-        drop(state);
+        let (process, stdin, stdout) =
+            checks.spawn(&mut command, cwd, persistent).map_err(|_| {
+                if checks.is_closed() {
+                    Readiness::CheckFailed
+                } else {
+                    Readiness::CannotLaunchPi
+                }
+            })?;
+        let stdin = stdin.ok_or(Readiness::CheckFailed)?;
+        let stdout = stdout.ok_or(Readiness::CheckFailed)?;
         let session = PiSession {
             stdin,
             stdout,
@@ -262,12 +288,10 @@ impl PiLaunch {
             history_key: None,
             session_name: None,
             resumed: false,
-            process: PiProcess {
-                checks: checks.clone(),
-                id,
-            },
+            process,
         };
         if set_nonblocking(&session.stdout).is_err() || set_nonblocking(&session.stdin).is_err() {
+            session.close();
             return Err(Readiness::CheckFailed);
         }
         Ok(session)
@@ -397,6 +421,14 @@ const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_TURN: usize = 8 * 1024 * 1024;
 
 impl PiSession {
+    /// Explicit background-only close barrier for uncertain operations/deletion.
+    /// Drop alone schedules safe cleanup and never stalls the foreground.
+    pub(crate) fn close(self) {
+        let completion = self.process.completion_handle();
+        drop(self);
+        completion.wait();
+    }
+
     /// The idle conversation is exclusively owned by this background task.
     /// A successful RPC alone is insufficient: use Pi's confirmed state and
     /// identity, never an optimistic local title or a direct JSONL rewrite.
@@ -434,30 +466,17 @@ impl PiSession {
     fn name_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, RenameFailure> {
-        let id = format!("ide-name-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
-        self.write(payload, deadline)
-            .map_err(|_| RenameFailure::Unconfirmed)?;
-        loop {
-            let response = self
-                .read(deadline)
-                .map_err(|_| RenameFailure::Unconfirmed)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
+        match self.request("name", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            Ok(RequestReply::Rejected(_)) if command == "set_session_name" => {
+                Err(RenameFailure::Rejected)
             }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(RenameFailure::Unconfirmed);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                Some(false) if command == "set_session_name" => Err(RenameFailure::Rejected),
-                _ => Err(RenameFailure::Unconfirmed),
-            };
+            // Even a request not sent here cannot prove that an earlier rename
+            // in this operation had no effect (e.g. the confirming get_state).
+            _ => Err(RenameFailure::Unconfirmed),
         }
     }
 
@@ -529,29 +548,12 @@ impl PiSession {
     fn info_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, SessionInfoFailure> {
-        let id = format!("ide-info-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
-        self.write(payload, deadline)
-            .map_err(|_| SessionInfoFailure::Unavailable)?;
-        loop {
-            let response = self
-                .read(deadline)
-                .map_err(|_| SessionInfoFailure::Unavailable)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
-            }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(SessionInfoFailure::Unavailable);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                _ => Err(SessionInfoFailure::Unavailable),
-            };
+        match self.request("info", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            _ => Err(SessionInfoFailure::Unavailable),
         }
     }
 
@@ -608,27 +610,12 @@ impl PiSession {
     fn tree_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, TreeFailure> {
-        let id = format!("ide-tree-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
-        self.write(payload, deadline)
-            .map_err(|_| TreeFailure::Unavailable)?;
-        loop {
-            let response = self.read(deadline).map_err(|_| TreeFailure::Unavailable)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
-            }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(TreeFailure::Unavailable);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                _ => Err(TreeFailure::Unavailable),
-            };
+        match self.request("tree", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            _ => Err(TreeFailure::Unavailable),
         }
     }
 
@@ -637,6 +624,17 @@ impl PiSession {
     pub(crate) fn compact(
         &mut self,
         instructions: &str,
+    ) -> Result<(String, u64), (bool, &'static str)> {
+        self.compact_with_deadline(instructions, Instant::now() + Duration::from_secs(300))
+    }
+
+    /// The 300-second compaction window is a transport bound, not a
+    /// cancellation: an expired deadline settles as uncertain, never as proof
+    /// that Pi left the session unchanged.
+    fn compact_with_deadline(
+        &mut self,
+        instructions: &str,
+        deadline: Instant,
     ) -> Result<(String, u64), (bool, &'static str)> {
         let uncertain = (
             true,
@@ -648,61 +646,50 @@ impl PiSession {
                 "Pi could not compact: the working folder is unavailable.",
             ));
         }
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let id = format!("ide-compact-{}", self.next_request);
-        self.next_request += 1;
-        let mut payload = json!({"type":"compact", "id":id});
+        let mut payload = json!({});
         if !instructions.trim().is_empty() {
             payload["customInstructions"] = json!(instructions);
         }
-        self.write(payload, deadline).map_err(|_| uncertain)?;
-        loop {
-            let response = self.read(deadline).map_err(|_| uncertain)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
+        match self.request("compact", "compact", payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => {
+                let summary = data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(uncertain)?;
+                data.get("firstKeptEntryId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(uncertain)?;
+                let tokens = data
+                    .get("tokensBefore")
+                    .and_then(Value::as_u64)
+                    .ok_or(uncertain)?;
+                return Ok((summary.to_owned(), tokens));
             }
-            if response["type"] != "response" || response["command"] != "compact" {
-                return Err(uncertain);
+            Ok(RequestReply::Rejected(error)) => {
+                // Do not surface arbitrary provider/extension diagnostics. A
+                // post-save extension can throw too: never promise no change.
+                let message = match error.as_deref() {
+                    Some("Nothing to compact (session too small)") => {
+                        "Pi could not compact: nothing to compact (session too small)."
+                    }
+                    Some("Already compacted") => {
+                        "Pi could not compact: this session is already compacted."
+                    }
+                    Some("Compaction cancelled") => {
+                        "Pi could not compact: compaction was cancelled."
+                    }
+                    _ => {
+                        "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
+                    }
+                };
+                return Err((false, message));
             }
-            match response.get("success").and_then(Value::as_bool) {
-                Some(false) => {
-                    // Do not surface arbitrary provider/extension diagnostics. A
-                    // post-save extension can throw too: never promise no change.
-                    let message = match response.get("error").and_then(Value::as_str) {
-                        Some("Nothing to compact (session too small)") => {
-                            "Pi could not compact: nothing to compact (session too small)."
-                        }
-                        Some("Already compacted") => {
-                            "Pi could not compact: this session is already compacted."
-                        }
-                        Some("Compaction cancelled") => {
-                            "Pi could not compact: compaction was cancelled."
-                        }
-                        _ => {
-                            "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
-                        }
-                    };
-                    return Err((false, message));
-                }
-                Some(true) => {
-                    let data = &response["data"];
-                    let summary = data
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or(uncertain)?;
-                    data.get("firstKeptEntryId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or(uncertain)?;
-                    let tokens = data
-                        .get("tokensBefore")
-                        .and_then(Value::as_u64)
-                        .ok_or(uncertain)?;
-                    return Ok((summary.to_owned(), tokens));
-                }
-                _ => return Err(uncertain),
-            }
+            // A lost, malformed or partially delivered compaction exchange is
+            // uncertain; the transport deadline never looks like cancellation
+            // or rollback.
+            Err(_) => return Err(uncertain),
         }
     }
 
@@ -776,6 +763,11 @@ impl PiSession {
         let history = self
             .resume_messages(deadline)
             .map_err(|_| ForkFailure::Unconfirmed)?;
+        // Identity/history validation can outlive a folder move. Never bind a
+        // newly forked runtime to a replacement at the advertised effective cwd.
+        if !self.working_folder_is_current() {
+            return Err(ForkFailure::Unconfirmed);
+        }
         self.selections = Some(selections);
         self.session_name = state
             .get("sessionName")
@@ -788,13 +780,9 @@ impl PiSession {
     fn fork_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, ForkFailure> {
-        let id = format!("ide-fork-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
         // A partial write or a lost/malformed answer to a mutating fork is
         // ambiguous. Do not retain an apparently unchanged source.
         let uncertain = if matches!(command, "fork" | "clone") {
@@ -802,21 +790,13 @@ impl PiSession {
         } else {
             ForkFailure::Unavailable
         };
-        self.write(payload, deadline).map_err(|_| uncertain)?;
-        loop {
-            let response = self.read(deadline).map_err(|_| uncertain)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
-            }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(uncertain);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                // A failed post-fork extension/runtime replacement can
-                // report success:false after creating the new session.
-                Some(false) | None => Err(uncertain),
-            };
+        match self.request("fork", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            // A failed post-fork extension/runtime replacement can report
+            // success:false after creating the new session; a read-only fork
+            // query has no external effect to confirm. Neither is ever
+            // transparently retried.
+            Ok(RequestReply::Rejected(_)) | Err(_) => Err(uncertain),
         }
     }
 
@@ -854,73 +834,6 @@ impl PiSession {
         }
     }
 
-    fn write(&mut self, value: Value, deadline: Instant) -> Result<(), TurnError> {
-        let mut bytes = serde_json::to_vec(&value).map_err(|_| TurnError::Failed)?;
-        bytes.push(b'\n');
-        let mut written = 0;
-        while written < bytes.len() {
-            self.check_deadline(deadline)?;
-            match self.stdin.write(&bytes[written..]) {
-                Ok(0) => return Err(TurnError::Failed),
-                Ok(count) => written += count,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(TurnError::Failed),
-            }
-        }
-        Ok(())
-    }
-
-    fn check_deadline(&self, deadline: Instant) -> Result<(), TurnError> {
-        if self.process.checks.is_closed() {
-            return Err(TurnError::Failed);
-        }
-        if Instant::now() >= deadline {
-            return Err(TurnError::TimedOut);
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, deadline: Instant) -> Result<Value, TurnError> {
-        self.read_inner(deadline, |_| Ok(()))
-    }
-
-    /// Reads one record while a run is active. Between polls, drains pending
-    /// stop requests so an `abort` reaches Pi promptly even while the agent is
-    /// silent (SPI-024).
-    fn read_inner(
-        &mut self,
-        deadline: Instant,
-        mut poll: impl FnMut(&mut Self) -> Result<(), TurnError>,
-    ) -> Result<Value, TurnError> {
-        let mut buffer = [0; 8192];
-        loop {
-            self.check_deadline(deadline)?;
-            poll(self)?;
-            if let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-                if newline > MAX_RECORD {
-                    return Err(TurnError::TranscriptLimit);
-                }
-                let line: Vec<u8> = self.pending.drain(..=newline).collect();
-                return serde_json::from_slice(&line).map_err(|_| TurnError::Failed);
-            }
-            if self.pending.len() > MAX_RECORD {
-                return Err(TurnError::TranscriptLimit);
-            }
-            match self.stdout.read(&mut buffer) {
-                Ok(0) => return Err(TurnError::Failed),
-                Ok(count) => self.pending.extend_from_slice(&buffer[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(TurnError::Failed),
-            }
-        }
-    }
-
     /// Writes one `abort` per pending stop request (SPI-024). Idempotent per
     /// request: the attempt counter advances only after a successful write, so
     /// a retry writes a fresh command instead of reusing a stale one.
@@ -948,6 +861,12 @@ impl PiSession {
 
     /// Called only at the idle Send boundary, with that click's model snapshot.
     /// Never issue set_model while run() owns this session's stream.
+    ///
+    /// SPI-062: retained outside the request primitive. This readiness loop
+    /// maps a transport failure onto the Readiness state machine
+    /// (TimedOut vs CheckFailed) and re-validates selections as a
+    /// post-condition; the primitive's RequestFailure does not carry that
+    /// distinction.
     fn select_model(&mut self, model: &PiModel, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.models.contains(model) {
@@ -991,6 +910,8 @@ impl PiSession {
 
     /// Apply only the captured Send intent. Pi can report success while
     /// clamping a level, so support and effective state both must agree.
+    /// SPI-062: retained for the same readiness-mapping reason as
+    /// select_model; see there.
     fn select_thinking(&mut self, thinking: &str, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.levels.iter().any(|level| level == thinking) {
@@ -1031,6 +952,9 @@ impl PiSession {
         Ok(())
     }
 
+    /// SPI-062: retained. A batched three-request readiness probe with fixed
+    /// ids, interleaved response collection and identity validation; the
+    /// request primitive correlates one request at a time.
     fn read_selections(&mut self, deadline: Instant) -> Result<PiSelections, Readiness> {
         for (id, command) in [
             ("ide-state", "get_state"),
@@ -1167,7 +1091,7 @@ impl PiSession {
         };
         // Retained conversations must use the same guard as first launches.
         // Future resume/fork/clone callers cannot run without a cwd claim.
-        let guarded = self.cwd == run.cwd && Arc::ptr_eq(&self.process.checks.0, &run.checks.0);
+        let guarded = self.cwd == run.cwd && self.process.checks.same_window(&run.checks);
         if let Err(error) = if guarded {
             self.run_inner(prompt, &mut result, stop, &mut progress)
         } else {
@@ -1831,21 +1755,6 @@ pub(crate) fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
     ))
 }
 
-/// Window-owned Pi children. The lock protects spawn/registration and
-/// the complete terminate/wait operation, not RPC I/O. Shutdown thus also waits
-/// for any normal cleanup already in progress, without a PID-only kill race.
-#[derive(Clone, Default)]
-pub(crate) struct PiChecks(Arc<Mutex<CheckState>>);
-
-#[derive(Default)]
-struct CheckState {
-    closed: bool,
-    children: HashMap<u32, Child>,
-    // Pending readiness counts as active, before any child can be spawned.
-    runs: HashMap<u64, PathBuf>,
-    next_run: u64,
-}
-
 /// RAII ownership of one active IDE turn (readiness through agent_settled,
 /// or until a failed child's termination/reap). Idle RPC sessions own no claim.
 /// Runtime-only: no stale on-disk markers survive app termination.
@@ -1857,7 +1766,7 @@ pub(crate) struct PiRun {
 
 impl Drop for PiRun {
     fn drop(&mut self) {
-        self.checks.state().runs.remove(&self.id);
+        self.checks.release_run(self.id);
     }
 }
 
@@ -1959,93 +1868,164 @@ impl StopControl {
     }
 }
 
-impl PiChecks {
-    fn state(&self) -> MutexGuard<'_, CheckState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Check and reserve atomically, on the background executor. `None`
-    /// requires visible Continue/Cancel; only explicit Continue may override.
-    /// Use the effective directory, never a project/repository or isolation flag:
-    /// resumed/forked/cloned chats can share even an isolated source worktree.
-    pub(crate) fn claim_run(
-        &self,
-        cwd: &Path,
-        allow_concurrent: bool,
-    ) -> Result<Option<PiRun>, Readiness> {
-        if !cwd.is_absolute() {
-            return Err(Readiness::WorkingFolderUnavailable);
-        }
-        let cwd = cwd
-            .canonicalize()
-            .ok()
-            .filter(|path| path.is_dir())
-            .ok_or(Readiness::WorkingFolderUnavailable)?;
-        let mut state = self.state();
-        if state.closed {
-            return Err(Readiness::CheckFailed);
-        }
-        if !allow_concurrent && state.runs.values().any(|active| active == &cwd) {
-            return Ok(None);
-        }
-        let id = state.next_run;
-        state.next_run += 1;
-        state.runs.insert(id, cwd.clone());
-        Ok(Some(PiRun {
-            checks: self.clone(),
-            cwd,
-            id,
-        }))
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.state().closed
-    }
-
-    pub(crate) fn shutdown(&self) {
-        let mut state = self.state();
-        state.closed = true;
-        for (_, mut child) in state.children.drain() {
-            // Normal close must finish ownership before the platform exits.
-            // Kill only our Child handles; never signal a process name/group.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        state.runs.clear();
-    }
-}
-
-struct PiProcess {
-    checks: PiChecks,
-    id: u32,
-}
-
-impl Drop for PiProcess {
-    fn drop(&mut self) {
-        let mut state = self.checks.state();
-        let Some(mut child) = state.children.remove(&self.id) else {
-            return; // Window shutdown already killed and waited for this child.
-        };
-        // stdin is dropped by the caller before this guard. Allow Pi's normal
-        // EOF shutdown, then forcibly end a stalled startup/check. Keep the
-        // lock until wait completes so window shutdown cannot outrun cleanup.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 #[cfg(test)]
 mod run_guard_tests {
     use super::*;
+
+    #[test]
+    fn spi057_slow_eof_does_not_block_foreground_status() {
+        let folder = Folder::new();
+        let checks = PiChecks::default();
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi057_child.py"
+            ))
+            .arg(&folder.0)
+            .arg("slow")
+            .stdin(Stdio::piped());
+        let (process, stdin, _) = checks.spawn(&mut command, &folder.0, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !folder.0.join("started").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let cleanup = std::thread::spawn(move || {
+            drop(stdin);
+            drop(process);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !folder.0.join("eof").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        assert!(!checks.is_closed());
+        let elapsed = started.elapsed();
+        std::fs::write(folder.0.join("release"), "").unwrap();
+        cleanup.join().unwrap();
+        checks.shutdown();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "foreground status blocked for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn spi057_unrelated_chat_streams_while_slow_child_is_reaping() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new();
+        let slow = folder.0.join("slow");
+        std::fs::create_dir(&slow).unwrap();
+        let bin = folder.0.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let pi = bin.join("pi");
+        std::fs::write(&pi, include_str!("../tests/support/spi057_stream.py")).unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checks = PiChecks::default();
+        let launch = PiLaunch::isolated(vec![
+            ("PATH".into(), bin.into_os_string()),
+            ("HOME".into(), folder.0.clone().into_os_string()),
+        ]);
+        let cwd = folder.0.canonicalize().unwrap();
+        let run = checks.claim_run(&cwd, false).ok().unwrap().unwrap();
+        let mut session = launch
+            .open(&cwd, &checks, true)
+            .unwrap_or_else(|_| panic!("open fixture"));
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi057_child.py"
+            ))
+            .arg(&slow)
+            .arg("slow")
+            .stdin(Stdio::piped());
+        let (process, stdin, _) = checks.spawn(&mut command, &slow, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slow.join("started").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(stdin);
+        while !slow.join("eof").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(process);
+        let (updates, receiver) = std::sync::mpsc::channel();
+        let streaming = std::thread::spawn(move || {
+            let result = session.run("local fixture only", &run, None, |entries| {
+                updates.send(entries.to_vec()).unwrap();
+            });
+            session.close();
+            result
+        });
+        // Same status access used in foreground update closures, interleaved
+        // with actual production transport snapshots from the unrelated chat.
+        let mut observed = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(entries) => {
+                    let start = Instant::now();
+                    assert!(!checks.is_closed());
+                    assert!(start.elapsed() < Duration::from_millis(200));
+                    observed = entries;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    checks.shutdown();
+                    let _ = streaming.join();
+                    panic!("unrelated stream stalled during slow-child cleanup");
+                }
+            }
+        }
+        let result = streaming.join().unwrap();
+        assert!(result.accepted && result.usable && result.error.is_none());
+        assert!(observed.iter().any(|entry| matches!(entry,
+            TranscriptEntry::Text(text) if text == "unrelated chat streams")));
+        std::fs::write(slow.join("release"), "").unwrap();
+        checks.wait_for_cleanup();
+        checks.shutdown();
+    }
+
+    #[test]
+    fn concurrent_pi_launches_all_prepare_the_bundled_tree_extension() {
+        let barrier = std::sync::Barrier::new(16);
+        let failures = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..16)
+                .map(|_| {
+                    let barrier = &barrier;
+                    scope.spawn(move || {
+                        let mut failures = 0;
+                        for _ in 0..20 {
+                            barrier.wait();
+                            match tree_extension_path() {
+                                Some(path) => {
+                                    if std::fs::read_to_string(path).ok().as_deref()
+                                        != Some(TREE_EXTENSION)
+                                    {
+                                        failures += 1;
+                                    }
+                                }
+                                None => failures += 1,
+                            }
+                        }
+                        failures
+                    })
+                })
+                .collect();
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .sum::<usize>()
+        });
+        assert_eq!(
+            failures, 0,
+            "every concurrent launch needs the navigation extension"
+        );
+    }
 
     struct Folder(PathBuf);
 

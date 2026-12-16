@@ -38,6 +38,8 @@ for line in sys.stdin:
             data['sessionFile'] = str(file)
             if (root / 'resume-wrong-id').exists():
                 data['sessionId'] = 'another-session'
+            if (root / 'rename-malformed-state').exists():
+                data['sessionId'] = {'invalid': 'identity'}
             if (root / 'resume-clamp').exists():
                 data['thinkingLevel'] = 'off'
         emit(request, data)

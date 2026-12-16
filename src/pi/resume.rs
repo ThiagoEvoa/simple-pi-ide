@@ -81,28 +81,40 @@ impl PiLaunch {
         let mut session = self
             .open_inner(&saved.cwd, checks, true, Some(&saved))
             .map_err(|_| ())?;
-        let deadline = Instant::now() + Duration::from_secs(15);
-        session.resumed = true;
-        session.selections = Some(session.read_selections(deadline).map_err(|_| ())?);
-        let (id, file) = session.history_key.as_ref().ok_or(())?;
-        if id != &saved.id
-            || file.canonicalize().map_err(|_| ())? != saved.path
-            || saved
-                .saved_model
-                .as_ref()
-                .is_some_and(|model| session.selections().model.as_ref() != Some(model))
-            || saved
-                .saved_thinking
-                .as_ref()
-                .is_some_and(|level| session.selections().thinking.as_ref() != Some(level))
-        {
-            return Err(());
-        }
-        let messages = session.resume_messages(deadline)?;
-        if cancelled.load(Ordering::Acquire) || !session.working_folder_is_current() {
-            return Err(());
-        }
-        session.bind(state_dir, project).map_err(|_| ())?;
+        // This runs on the background executor. Every post-open rejection
+        // must finish disposal before the application releases its handoff slot.
+        let history = (|| {
+            let deadline = Instant::now() + Duration::from_secs(15);
+            session.resumed = true;
+            session.selections = Some(session.read_selections(deadline).map_err(|_| ())?);
+            let (id, file) = session.history_key.as_ref().ok_or(())?;
+            if id != &saved.id
+                || file.canonicalize().map_err(|_| ())? != saved.path
+                || saved
+                    .saved_model
+                    .as_ref()
+                    .is_some_and(|model| session.selections().model.as_ref() != Some(model))
+                || saved
+                    .saved_thinking
+                    .as_ref()
+                    .is_some_and(|level| session.selections().thinking.as_ref() != Some(level))
+            {
+                return Err(());
+            }
+            let messages = session.resume_messages(deadline)?;
+            if cancelled.load(Ordering::Acquire) || !session.working_folder_is_current() {
+                return Err(());
+            }
+            session.bind(state_dir, project).map_err(|_| ())?;
+            Ok(messages)
+        })();
+        let messages = match history {
+            Ok(messages) => messages,
+            Err(()) => {
+                session.close();
+                return Err(());
+            }
+        };
         Ok(ResumeOutcome::Session(Box::new(ResumedSession {
             session,
             history: messages,
@@ -192,6 +204,9 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
 }
 
 impl PiSession {
+    /// SPI-062: retained outside the request primitive. A fixed-id
+    /// `get_messages` used for resume/fork identity refresh; its `()` error
+    /// is the feature's own outcome, not the transport primitive's.
     pub(super) fn resume_messages(
         &mut self,
         deadline: Instant,

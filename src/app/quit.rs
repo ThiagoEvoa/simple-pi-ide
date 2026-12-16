@@ -1,5 +1,6 @@
 //! SPI-025: one quit guard for menu/keyboard, native termination and close.
 //! This runs before App::quit: GPUI's on_app_quit is cleanup, not a veto hook.
+use super::chat_runtime::{Activity, OperationKind};
 use super::*;
 use std::time::Duration;
 
@@ -7,7 +8,11 @@ gpui::actions!(app, [Quit]);
 
 #[derive(Default)]
 pub(super) struct QuitDialog {
+    #[cfg(test)]
+    pub(super) cleanup_gate: Option<futures::channel::oneshot::Receiver<()>>,
     stopping: bool,
+    saving_drafts: bool,
+    rejected_project_change: Option<String>,
     failures: Vec<String>,
     pending: Vec<String>,
     // Retain forks present when Quit was requested, including those that
@@ -16,10 +21,34 @@ pub(super) struct QuitDialog {
 }
 
 impl RootView {
+    /// begin_shutdown is the admission boundary shared with child producers.
+    /// Before it, Quit loops over all accepted project revisions and can still
+    /// fail back to Stay Open/Retry. After it, no new project intent is accepted.
+    pub(super) fn reject_project_change_during_shutdown(
+        &mut self,
+        operation: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.pi_checks.is_closed() {
+            return false;
+        }
+        let notice = format!(
+            "Project {operation} was not accepted because the app is closing. Reopen the app to try again. Previously saved projects are unchanged."
+        );
+        eprintln!("{notice}");
+        if let Some(dialog) = &mut self.quit_dialog {
+            dialog.rejected_project_change = Some(notice);
+        }
+        cx.notify();
+        true
+    }
+
     pub(super) fn request_quit(&mut self, cx: &mut Context<Self>) {
         // A project cascade can include unopened histories and no live chats.
         // Do not tear down the window between Trash and durable metadata saves.
-        if self.project_deletion_pending() { return; }
+        if self.pi_checks.is_closed() || self.project_deletion_pending() {
+            return;
+        }
         if self.quit_dialog.is_some() {
             return;
         }
@@ -30,7 +59,12 @@ impl RootView {
                 .flat_map(|(path, chats)| {
                     chats
                         .iter()
-                        .filter(|chat| chat.session_operation_pending)
+                        .filter(|chat| {
+                            matches!(
+                                chat.chat_runtime.activity(),
+                                Activity::ProjectClosing | Activity::Operation(_)
+                            )
+                        })
                         .map(|chat| (path.clone(), chat.id))
                 })
                 .collect();
@@ -45,11 +79,91 @@ impl RootView {
     }
 
     fn finish_quit(&mut self, cx: &mut Context<Self>) {
-        // Runs have settled. The existing lifecycle hook now reaps idle owned
-        // Pi conversations only; it is never used to fake stop confirmation.
-        #[cfg(target_os = "macos")]
-        native::allow_termination();
-        cx.quit();
+        if self.pi_checks.is_closed() {
+            return;
+        }
+        let dialog = self.quit_dialog.get_or_insert_with(QuitDialog::default);
+        if dialog.saving_drafts {
+            return;
+        }
+        dialog.saving_drafts = true;
+        dialog.failures.clear();
+        let generation = self.quit_generation;
+        self.cache_drafts();
+        let drafts = self.draft_bytes.clone();
+        let projects = self.project_writer.clone();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            // Working-context completions can still arrive while the save is
+            // pending. Drain through the latest required revision before closing
+            // admissions; the modal already prevents any new composer edits.
+            loop {
+                let revision = drafts.writer.revision();
+                let project_revision = projects.revision();
+                let result = persistence::write_drafts(&drafts, revision).await;
+                let project_result = projects.flush(project_revision).await;
+                let decision = this.update(cx, |this, cx| {
+                    if this.quit_generation != generation || this.quit_dialog.is_none() {
+                        return None;
+                    }
+                    if result.is_err() {
+                        let dialog = this.quit_dialog.as_mut().unwrap();
+                        dialog.saving_drafts = false;
+                        dialog.stopping = false;
+                        dialog.failures = vec!["Could not save chat drafts. Nothing was reported saved. Stay Open to recover drafts/check app-state storage, or retry Quit.".into()];
+                        cx.notify();
+                        return None;
+                    }
+                    if project_result.is_err() || (this.project_restore_failed && this.project_save_generation != 0) {
+                        let dialog = this.quit_dialog.as_mut().unwrap();
+                        dialog.saving_drafts = false;
+                        dialog.stopping = false;
+                        dialog.failures = vec!["Could not save project changes. Changes may not survive restart. Stay Open to check app-state storage, or retry Quit.".into()];
+                        this.project_save_status = project_persistence::ProjectSaveStatus::Failed;
+                        cx.notify();
+                        return None;
+                    }
+                    if this.project_writer.revision() > project_revision {
+                        return Some(false);
+                    }
+                    if this.draft_bytes.writer.revision() > revision {
+                        return Some(false);
+                    }
+                    this.finish_saved_project_removals(cx);
+                    // No foreground producer may mutate project intent after
+                    // this final revision check, including a pending picker.
+                    this.pi_checks.begin_shutdown();
+                    cx.notify();
+                    Some(true)
+                }).ok().flatten();
+                match decision {
+                    Some(false) => continue,
+                    Some(true) => break,
+                    None => return,
+                }
+            }
+            let checks = this.update(cx, |this, _| this.pi_checks.clone()).ok();
+            if let Some(checks) = checks {
+                #[cfg(test)]
+                let cleanup_gate = this.update(cx, |this, _| {
+                    this.quit_dialog.as_mut().and_then(|dialog| dialog.cleanup_gate.take())
+                }).ok().flatten();
+                cx.background_executor().spawn(async move {
+                    checks.shutdown();
+                    // Control the cleanup-completion boundary, not a timer or
+                    // a replacement for the production shutdown/save path.
+                    #[cfg(test)]
+                    if let Some(gate) = cleanup_gate {
+                        let _ = gate.await;
+                    }
+                }).await;
+                cx.update(|cx| {
+                    #[cfg(target_os = "macos")]
+                    native::allow_termination();
+                    cx.quit();
+                });
+            }
+        }).detach();
     }
 
     fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -70,7 +184,7 @@ impl RootView {
         let Some(dialog) = &mut self.quit_dialog else {
             return;
         };
-        if dialog.stopping && dialog.failures.is_empty() {
+        if dialog.saving_drafts || (dialog.stopping && dialog.failures.is_empty()) {
             return;
         }
         dialog.stopping = true;
@@ -103,7 +217,7 @@ impl RootView {
                 self.chats
                     .get(path)
                     .and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    .is_some_and(|chat| chat.renaming || chat.deleting)
+                    .is_some_and(|chat| chat.chat_runtime.activity() == Activity::Deleting)
             })
             .cloned()
             .collect();
@@ -140,30 +254,34 @@ impl RootView {
                                 failures.push(format!("Chat {} ({})", id + 1, path.display()));
                                 continue;
                             };
-                            if chat.checking_pi
-                                || chat.renaming
-                                || chat.deleting
-                                || chat.session_operation_pending
+                            // Two-tier quit check. Non-run exclusive activity
+                            // (preparation, session operation, deletion, project
+                            // cascade) is pending-only. Run activity must fall
+                            // through to the run-state checks below so a failed
+                            // stop is detected and the stop is re-sent.
+                            if chat.chat_runtime.activity().is_active()
+                                && !chat.chat_runtime.activity().is_run()
                             {
                                 pending.push(label.clone());
                                 continue;
                             }
                             if fork_targets.contains(&(path.clone(), *id)) {
-                                // session_operation_pending clears only after identity/history
+                                // Runtime busy/legacy pending clears only after the result,
+                                // including identity/history
                                 // refresh and binding (or an honest failure) have
                                 // returned to the UI. Uncertain forks close their
                                 // connection; keep the recovery notice reachable.
-                                if chat.connection_lost {
+                                if chat.chat_runtime.is_closed() {
                                     failures.push(format!(
-                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.session_operation
+                                        "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.chat_runtime.last_operation_kind().map_or("session operation", OperationKind::label)
                                     ));
                                 }
                                 continue;
                             }
-                            if chat.run_state == RunState::Running {
+                            if chat.chat_runtime.activity() == Activity::Running {
                                 request_stop(chat);
                             }
-                            if chat.run_state.is_active() {
+                            if chat.chat_runtime.activity().is_run() {
                                 pending.push(label.clone());
                                 if chat
                                     .stop
@@ -220,25 +338,69 @@ impl RootView {
     }
 
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.pi_checks.is_closed() {
+            return div()
+                .id("quit-dialog")
+                .role(gpui::Role::Dialog)
+                .aria_label("Closing Simple Pi IDE")
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .bg(rgb(0x1e1f22))
+                .text_color(rgb(TEXT_PRIMARY))
+                .child(
+                    div()
+                        .id("quit-status")
+                        .role(gpui::Role::Status)
+                        .child(text!(format!(
+                            "Closing Pi conversations — waiting for owned children to exit…{}",
+                            self.quit_dialog
+                                .as_ref()
+                                .and_then(|dialog| dialog.rejected_project_change.as_deref())
+                                .map(|notice| format!("\n{notice}"))
+                                .unwrap_or_default()
+                        ))),
+                )
+                .into_any_element();
+        }
         let dialog = self.quit_dialog.as_ref().unwrap();
-        let can_retry = !dialog.stopping || !dialog.failures.is_empty();
-        let renaming = self.chats.values().flatten().any(|chat| chat.renaming);
-        let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
-        let forking = self
+        let can_retry = !dialog.saving_drafts && (!dialog.stopping || !dialog.failures.is_empty());
+        let renaming = self
             .chats
             .values()
             .flatten()
-            .any(|chat| chat.session_operation_pending);
+            .any(|chat| chat.chat_runtime.operation_kind() == Some(OperationKind::Rename));
+        let deleting = self
+            .chats
+            .values()
+            .flatten()
+            .any(|chat| chat.chat_runtime.activity() == Activity::Deleting);
+        let forking = self.chats.values().flatten().any(|chat| {
+            matches!(
+                chat.chat_runtime.activity(),
+                Activity::ProjectClosing | Activity::Operation(_)
+            )
+        });
         let operation = self
             .chats
             .values()
             .flatten()
             .find(|chat| {
-                chat.session_operation_pending
-                    || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
+                matches!(
+                    chat.chat_runtime.activity(),
+                    Activity::ProjectClosing | Activity::Operation(_)
+                ) || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
             })
-            .map_or("session operation", |chat| chat.session_operation);
-        let status = if deleting && dialog.failures.is_empty() {
+            .map_or("session operation", |chat| {
+                chat.chat_runtime
+                    .last_operation_kind()
+                    .map_or("session operation", OperationKind::label)
+            });
+        let status = if dialog.saving_drafts {
+            "Saving chat drafts and project changes — waiting for durable storage before closing…"
+                .to_string()
+        } else if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {
             "Pi is saving a session name. Stay Open, or Stop Runs and Quit to wait for the save to finish before closing. A name already being saved cannot be cancelled.".to_string()
@@ -368,12 +530,11 @@ impl RootView {
 }
 
 fn request_stop(chat: &mut Chat) {
-    if chat.run_state == RunState::Running {
-        chat.run_state = RunState::Stopping;
+    if chat.chat_runtime.request_stop() {
         if let Some(stop) = &chat.stop {
             stop.request();
         }
-    } else if chat.run_state == RunState::Stopping
+    } else if chat.chat_runtime.activity() == Activity::Stopping
         && let Some(stop) = &chat.stop
         && stop.outcome() == StopOutcome::Failed
     {

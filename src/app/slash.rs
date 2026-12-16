@@ -167,18 +167,20 @@ impl RootView {
             // command text. Shares the keyboard session-discovery operation.
             chat.message.clear();
             chat.slash = Chooser::default();
+            self.cache_drafts();
             window.dispatch_action(Box::new(BrowseSavedSessions), cx);
             return;
         }
         if command == "/name" || command == "/session" {
             let available = command == "/session" || (!chat.messages.is_empty());
-            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            let session_ready = chat.session.is_some() && !chat.chat_runtime.is_closed();
             if session_ready && available {
                 // Same draft consumption as /resume: the graphical session
                 // control owns the flow, and activating never sends the
                 // command text.
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 if command == "/name" {
                     // Exactly the sidebar Rename chat operation, with its own
                     // availability rules; nothing is renamed before confirmation.
@@ -206,7 +208,7 @@ impl RootView {
             return;
         }
         if command == "/tree" {
-            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            let session_ready = chat.session.is_some() && !chat.chat_runtime.is_closed();
             if session_ready {
                 // Same draft consumption as /resume: the graphical history-tree
                 // selector owns the flow, and activating never sends the
@@ -214,6 +216,7 @@ impl RootView {
                 // operation; canceling never changes the history position.
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 self.show_tree(cx);
             } else {
                 // The unavailable explanation follows the existing
@@ -234,9 +237,10 @@ impl RootView {
             return;
         }
         if command == "/compact" {
-            if chat.session.is_some() && !chat.connection_lost {
+            if chat.session.is_some() && !chat.chat_runtime.is_closed() {
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 self.show_compact(window, cx);
             } else {
                 chat.slash.notice = Some("/compact is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent.".to_owned());
@@ -249,13 +253,14 @@ impl RootView {
             // owns the flow, and activating never sends the command text.
             chat.message.clear();
             chat.slash = Chooser::default();
+            self.cache_drafts();
             // Exactly the same quit action as the application menu, including
             // its active-run safeguards; an idle-only quit is the menu path too.
             self.request_quit(cx);
             return;
         }
         if command == "/fork" || command == "/clone" {
-            let session_ready = chat.session.is_some() && !chat.connection_lost;
+            let session_ready = chat.session.is_some() && !chat.chat_runtime.is_closed();
             let populated = command != "/clone" || !chat.messages.is_empty();
             if session_ready && populated {
                 // Same draft consumption as /resume: the graphical copy
@@ -264,6 +269,7 @@ impl RootView {
                 // canceling never creates a session or changes the source.
                 chat.message.clear();
                 chat.slash = Chooser::default();
+                self.cache_drafts();
                 if command == "/clone" {
                     self.show_clone(cx);
                 } else {
@@ -294,6 +300,7 @@ impl RootView {
         }
         chat.message.clear();
         chat.slash = Chooser::default();
+        self.cache_drafts();
         // Exactly the same operation as the sidebar New Chat control, not a second implementation.
         self.new_chat(cx);
         window.focus(&self.composer_focus, cx);
@@ -326,6 +333,7 @@ impl RootView {
         {
             chat.message.clear();
             chat.slash = Chooser::default();
+            self.cache_drafts();
             self.reset_composer_selection();
             window.notify_text_input_changed(&self.composer_focus);
         }
