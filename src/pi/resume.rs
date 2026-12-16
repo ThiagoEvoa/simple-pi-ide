@@ -204,6 +204,9 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
 }
 
 impl PiSession {
+    /// SPI-062: retained outside the request primitive. A fixed-id
+    /// `get_messages` used for resume/fork identity refresh; its `()` error
+    /// is the feature's own outcome, not the transport primitive's.
     pub(super) fn resume_messages(
         &mut self,
         deadline: Instant,

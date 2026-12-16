@@ -27,6 +27,8 @@ mod request;
 mod resume;
 use request::RequestReply;
 #[cfg(test)]
+mod mutation_tests;
+#[cfg(test)]
 mod request_tests;
 mod tree;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
@@ -469,7 +471,7 @@ impl PiSession {
     ) -> Result<Value, RenameFailure> {
         match self.request("name", command, payload, deadline) {
             Ok(RequestReply::Accepted(data)) => Ok(data),
-            Ok(RequestReply::Rejected) if command == "set_session_name" => {
+            Ok(RequestReply::Rejected(_)) if command == "set_session_name" => {
                 Err(RenameFailure::Rejected)
             }
             // Even a request not sent here cannot prove that an earlier rename
@@ -623,6 +625,17 @@ impl PiSession {
         &mut self,
         instructions: &str,
     ) -> Result<(String, u64), (bool, &'static str)> {
+        self.compact_with_deadline(instructions, Instant::now() + Duration::from_secs(300))
+    }
+
+    /// The 300-second compaction window is a transport bound, not a
+    /// cancellation: an expired deadline settles as uncertain, never as proof
+    /// that Pi left the session unchanged.
+    fn compact_with_deadline(
+        &mut self,
+        instructions: &str,
+        deadline: Instant,
+    ) -> Result<(String, u64), (bool, &'static str)> {
         let uncertain = (
             true,
             "The IDE could not confirm compaction. Pi may have saved a result. Close the IDE and reopen this session in Pi to verify before retrying.",
@@ -633,61 +646,50 @@ impl PiSession {
                 "Pi could not compact: the working folder is unavailable.",
             ));
         }
-        let deadline = Instant::now() + Duration::from_secs(300);
-        let id = format!("ide-compact-{}", self.next_request);
-        self.next_request += 1;
-        let mut payload = json!({"type":"compact", "id":id});
+        let mut payload = json!({});
         if !instructions.trim().is_empty() {
             payload["customInstructions"] = json!(instructions);
         }
-        self.write(payload, deadline).map_err(|_| uncertain)?;
-        loop {
-            let response = self.read(deadline).map_err(|_| uncertain)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
+        match self.request("compact", "compact", payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => {
+                let summary = data
+                    .get("summary")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or(uncertain)?;
+                data.get("firstKeptEntryId")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .ok_or(uncertain)?;
+                let tokens = data
+                    .get("tokensBefore")
+                    .and_then(Value::as_u64)
+                    .ok_or(uncertain)?;
+                return Ok((summary.to_owned(), tokens));
             }
-            if response["type"] != "response" || response["command"] != "compact" {
-                return Err(uncertain);
+            Ok(RequestReply::Rejected(error)) => {
+                // Do not surface arbitrary provider/extension diagnostics. A
+                // post-save extension can throw too: never promise no change.
+                let message = match error.as_deref() {
+                    Some("Nothing to compact (session too small)") => {
+                        "Pi could not compact: nothing to compact (session too small)."
+                    }
+                    Some("Already compacted") => {
+                        "Pi could not compact: this session is already compacted."
+                    }
+                    Some("Compaction cancelled") => {
+                        "Pi could not compact: compaction was cancelled."
+                    }
+                    _ => {
+                        "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
+                    }
+                };
+                return Err((false, message));
             }
-            match response.get("success").and_then(Value::as_bool) {
-                Some(false) => {
-                    // Do not surface arbitrary provider/extension diagnostics. A
-                    // post-save extension can throw too: never promise no change.
-                    let message = match response.get("error").and_then(Value::as_str) {
-                        Some("Nothing to compact (session too small)") => {
-                            "Pi could not compact: nothing to compact (session too small)."
-                        }
-                        Some("Already compacted") => {
-                            "Pi could not compact: this session is already compacted."
-                        }
-                        Some("Compaction cancelled") => {
-                            "Pi could not compact: compaction was cancelled."
-                        }
-                        _ => {
-                            "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
-                        }
-                    };
-                    return Err((false, message));
-                }
-                Some(true) => {
-                    let data = &response["data"];
-                    let summary = data
-                        .get("summary")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.trim().is_empty())
-                        .ok_or(uncertain)?;
-                    data.get("firstKeptEntryId")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .ok_or(uncertain)?;
-                    let tokens = data
-                        .get("tokensBefore")
-                        .and_then(Value::as_u64)
-                        .ok_or(uncertain)?;
-                    return Ok((summary.to_owned(), tokens));
-                }
-                _ => return Err(uncertain),
-            }
+            // A lost, malformed or partially delivered compaction exchange is
+            // uncertain; the transport deadline never looks like cancellation
+            // or rollback.
+            Err(_) => return Err(uncertain),
         }
     }
 
@@ -778,13 +780,9 @@ impl PiSession {
     fn fork_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, ForkFailure> {
-        let id = format!("ide-fork-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
         // A partial write or a lost/malformed answer to a mutating fork is
         // ambiguous. Do not retain an apparently unchanged source.
         let uncertain = if matches!(command, "fork" | "clone") {
@@ -792,21 +790,13 @@ impl PiSession {
         } else {
             ForkFailure::Unavailable
         };
-        self.write(payload, deadline).map_err(|_| uncertain)?;
-        loop {
-            let response = self.read(deadline).map_err(|_| uncertain)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
-            }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(uncertain);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                // A failed post-fork extension/runtime replacement can
-                // report success:false after creating the new session.
-                Some(false) | None => Err(uncertain),
-            };
+        match self.request("fork", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            // A failed post-fork extension/runtime replacement can report
+            // success:false after creating the new session; a read-only fork
+            // query has no external effect to confirm. Neither is ever
+            // transparently retried.
+            Ok(RequestReply::Rejected(_)) | Err(_) => Err(uncertain),
         }
     }
 
@@ -871,6 +861,12 @@ impl PiSession {
 
     /// Called only at the idle Send boundary, with that click's model snapshot.
     /// Never issue set_model while run() owns this session's stream.
+    ///
+    /// SPI-062: retained outside the request primitive. This readiness loop
+    /// maps a transport failure onto the Readiness state machine
+    /// (TimedOut vs CheckFailed) and re-validates selections as a
+    /// post-condition; the primitive's RequestFailure does not carry that
+    /// distinction.
     fn select_model(&mut self, model: &PiModel, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.models.contains(model) {
@@ -914,6 +910,8 @@ impl PiSession {
 
     /// Apply only the captured Send intent. Pi can report success while
     /// clamping a level, so support and effective state both must agree.
+    /// SPI-062: retained for the same readiness-mapping reason as
+    /// select_model; see there.
     fn select_thinking(&mut self, thinking: &str, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.levels.iter().any(|level| level == thinking) {
@@ -954,6 +952,9 @@ impl PiSession {
         Ok(())
     }
 
+    /// SPI-062: retained. A batched three-request readiness probe with fixed
+    /// ids, interleaved response collection and identity validation; the
+    /// request primitive correlates one request at a time.
     fn read_selections(&mut self, deadline: Instant) -> Result<PiSelections, Readiness> {
         for (id, command) in [
             ("ide-state", "get_state"),
