@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 
 #[allow(dead_code)]
 #[path = "../../tests/support/mod.rs"]
-mod support;
+pub(super) mod support;
 use support::DisposableFixture;
 
 fn settle(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {

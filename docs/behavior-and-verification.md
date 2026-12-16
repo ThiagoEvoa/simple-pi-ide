@@ -1541,6 +1541,12 @@ not one worker per stream token or cleanup request.
   background and its run token is released. Send stays gated during cleanup;
   an immediate retry must not conflict with its own previous writer. Existing
   idle conversations are retained where appropriate rather than discarded.
+  Resume uses the same completion rule: every post-open rejection explicitly
+  closes/reaps in its background worker. The application handoff slot remains
+  owned through disposal of cancelled, stale or duplicate successful results,
+  including loss of the original window. Reopening a chooser or navigating
+  the sidebar cannot open another same-history writer before that barrier.
+  No wait is performed inside a GPUI update and no real cwd claim is removed.
   Single-session, unsent-draft
   and project deletion wait for cleanup even when a failed session's slot is
   already empty. That conservative deletion barrier may wait for unrelated
@@ -1582,6 +1588,17 @@ cleanup/shutdown callers share the same reaped result, never double-waiting.
   Send gated (including an attempted retry); a child acknowledgement proves
   it remained alive through those assertions. Releasing exit then allows the
   retained draft to send without a false self-concurrency warning.
+- `cargo test --locked --test behavior spi057_resume_retry`: chooser and
+  sidebar readiness, missing/mismatched identity, history canonicalization,
+  saved model/thinking, history, working-folder, binding and cancellation
+  failures hold an external writer at EOF. Retry remains unavailable until
+  release/reap, then opens the unchanged history. A child socket acknowledgement
+  proves it stayed alive during the gate assertions, without PID polling.
+- `cargo test --locked --lib spi057_stale_resume`: an already-successful
+  result at the application completion seam is cancelled, superseded or made
+  duplicate before import; an existing history is retained. Its real child is
+  held at EOF; the handoff slot stays occupied through disposal and becomes available after reap. This explicitly covers the race
+  after the background worker's last cancellation check.
 - The initial slow-EOF regression measured a **953.6 ms** foreground status
   block on the old implementation. The fixed regression bounds that status
   access below 200 ms while exit is held. This is controlled-subprocess

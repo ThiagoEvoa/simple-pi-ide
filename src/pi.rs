@@ -30,6 +30,8 @@ pub(crate) use fork::{ForkFailure, ForkMessage, ForkResult};
 #[cfg(test)]
 pub(crate) use resume::HistoryOnly;
 pub(crate) use resume::ResumeOutcome;
+#[cfg(test)]
+pub(crate) use resume::ResumedSession;
 pub(crate) use tree::{SessionTree, TreeFailure};
 
 /// SPI-044: the IDE's internal navigation extension, bundled with the app.

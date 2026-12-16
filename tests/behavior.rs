@@ -6974,6 +6974,241 @@ fn install_spi031_history(fixture: &DisposableFixture) -> std::path::PathBuf {
 }
 
 #[gpui::test]
+async fn spi057_resume_retry_waits_for_discarded_writer(cx: &mut TestAppContext) {
+    use std::io::{Read, Write};
+    for (entry, blocker) in ["chooser", "sidebar"].into_iter().flat_map(|entry| {
+        [
+            "identity",
+            "missing-key",
+            "canonical",
+            "model",
+            "context",
+            "settings",
+            "readiness",
+            "history",
+            "binding",
+            "cancel",
+        ]
+        .map(|blocker| (entry, blocker))
+    }) {
+        let fixture = DisposableFixture::create();
+        let history = install_spi031_history(&fixture);
+        let original = std::fs::read(&history).unwrap();
+        let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+        let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let mut script = include_str!("support/spi031_rpc.py").to_owned();
+        script.push_str(&format!(
+            r#"
+if file:
+    import socket
+    with socket.socket() as barrier:
+        barrier.settimeout(5)
+        barrier.connect(('127.0.0.1', {port}))
+        barrier.sendall(b'E')
+        assert barrier.recv(1) == b'G'
+        barrier.sendall(b'X')
+"#,
+            port = listener.local_addr().unwrap().port()
+        ));
+        match blocker {
+            "identity" => {
+                std::fs::write(fixture.root().join("resume-wrong-id"), "").unwrap();
+            }
+            "missing-key" => {
+                script = script.replace("data['sessionFile'] = str(file)", "pass");
+            }
+            "canonical" => {
+                script = script.replace(
+                    "data['sessionFile'] = str(file)",
+                    "data['sessionFile'] = str(file)\n            file.unlink()",
+                );
+            }
+            "model" => {
+                script = script.replace("data['sessionFile'] = str(file)", "data['sessionFile'] = str(file)\n            data['model'] = {'provider': 'fixture', 'id': 'other-reasoner'}");
+            }
+            "context" => {
+                script = script.replace(
+                    "    elif kind == 'get_messages':",
+                    &format!(
+                        "    elif kind == 'get_messages':\n        os.rename({:?}, {:?})",
+                        fixture.project_dir(),
+                        fixture.root().join("held-project")
+                    ),
+                );
+            }
+            "settings" => {
+                std::fs::write(fixture.root().join("resume-clamp"), "").unwrap();
+            }
+            "readiness" => {
+                script = script.replace("'levels': ['off', 'high']", "'levels': None");
+            }
+            "history" => {
+                script = script.replace("emit(request, {'messages': [e['message'] for e in entries if e.get('type') == 'message']})", "emit(request, {'messages': [{}]})");
+            }
+            "binding" => {
+                script = script.replace("    elif kind == 'get_messages':", "    elif kind == 'get_messages':\n        (root / 'state/session-associations').write_text('blocked')");
+            }
+            "cancel" => {
+                script = script.replace(
+                    "    if kind == 'get_state':",
+                    &format!(
+                        r#"    if kind == 'get_state':
+        if file:
+            import socket
+            with socket.socket() as barrier:
+                barrier.settimeout(5)
+                barrier.connect(('127.0.0.1', {}))
+                barrier.sendall(b'S')
+                assert barrier.recv(1) == b'G'
+"#,
+                        listener.local_addr().unwrap().port()
+                    ),
+                );
+            }
+            _ => unreachable!(),
+        }
+        std::fs::write(fixture.root().join("bin/pi"), script).unwrap();
+        let selector = if entry == "chooser" {
+            open_session_chooser(cx, &mut vctx);
+            spi030_click(cx, &mut vctx, "open-resume-0");
+            "confirm-resume"
+        } else {
+            "saved-session-0-0"
+        };
+        let target = vctx.debug_bounds(selector).unwrap();
+        vctx.update(|window, cx| {
+            window.dispatch_event(
+                gpui::PlatformInput::MouseDown(gpui::MouseDownEvent {
+                    position: target.center(),
+                    button: gpui::MouseButton::Left,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                    first_mouse: false,
+                }),
+                cx,
+            );
+            window.dispatch_event(
+                gpui::PlatformInput::MouseUp(gpui::MouseUpEvent {
+                    position: target.center(),
+                    button: gpui::MouseButton::Left,
+                    modifiers: gpui::Modifiers::none(),
+                    click_count: 1,
+                }),
+                cx,
+            );
+        });
+        // Blocking RPC/close runs on a real background worker, never GPUI.
+        cx.dispatcher.allow_parking();
+        let dispatcher = cx.dispatcher.clone();
+        let worker = std::thread::spawn(move || while dispatcher.tick(true) {});
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let accept = |expected: u8| {
+            let mut stream = loop {
+                match listener.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "{entry}/{blocker}: no barrier"
+                        );
+                        std::thread::yield_now();
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            };
+            stream.set_nonblocking(false).unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                .unwrap();
+            let mut signal = [0];
+            stream.read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [expected]);
+            stream
+        };
+        let selector = if blocker == "cancel" {
+            let mut state = accept(b'S');
+            if entry == "chooser" {
+                vctx.simulate_keystrokes("escape");
+            } else {
+                spi030_click(cx, &mut vctx, "new-chat-project-0");
+            }
+            // Reopening a chooser does not inherit the cancelled token.
+            open_session_chooser(cx, &mut vctx);
+            spi030_click(cx, &mut vctx, "open-resume-0");
+            state.write_all(b"G").unwrap();
+            "confirm-resume"
+        } else {
+            selector
+        };
+        let mut stream = accept(b'E');
+        let mut signal = [0];
+        settle_for_a11y(cx, &mut vctx);
+        let held = read_a11y_texts(cx, *window);
+        // Repair the external cause and try the same history before reap.
+        if blocker == "canonical" {
+            std::fs::write(&history, &original).unwrap();
+        }
+        if blocker == "context" {
+            std::fs::rename(fixture.root().join("held-project"), fixture.project_dir()).unwrap();
+        }
+        // Reinstalling affects only future launches, never the held child.
+        std::fs::write(
+            fixture.root().join("bin/pi"),
+            include_str!("support/spi031_rpc.py"),
+        )
+        .unwrap();
+        for flag in ["resume-wrong-id", "resume-clamp"] {
+            let _ = std::fs::remove_file(fixture.root().join(flag));
+        }
+        if blocker == "binding" {
+            std::fs::remove_file(fixture.root().join("state/session-associations")).unwrap();
+        }
+        if let Some(target) = vctx.debug_bounds(selector) {
+            vctx.simulate_click(target.center(), gpui::Modifiers::none());
+        }
+        settle_for_a11y(cx, &mut vctx);
+        let retried = read_a11y_texts(cx, *window);
+        stream.write_all(b"G").unwrap();
+        stream.read_exact(&mut signal).unwrap();
+        worker.join().unwrap();
+        assert_eq!(
+            signal,
+            [b'X'],
+            "writer must be alive through the gate assertions"
+        );
+        for texts in [&held, &retried] {
+            assert!(
+                texts.iter().any(|t| t
+                    == if blocker == "cancel" {
+                        "A prior handoff is still finishing. Wait for it to close, then retry. No second writer will be opened."
+                    } else if entry == "chooser" {
+                        "Opening Pi session…"
+                    } else {
+                        "Opening session…"
+                    }),
+                "{entry}/{blocker}: retry exposed before reap: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t == "SPI031 saved answer"),
+                "{entry}/{blocker}: overlapping history writer: {texts:?}"
+            );
+        }
+        settle_for_a11y(cx, &mut vctx);
+        spi030_click(cx, &mut vctx, selector);
+        assert!(
+            read_a11y_texts(cx, *window)
+                .iter()
+                .any(|t| t == "SPI031 saved answer")
+        );
+        assert_eq!(std::fs::read(&history).unwrap(), original);
+        window.update(cx, |_, w, _| w.remove_window()).unwrap();
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
 async fn spi031_keyboard_restores_history_settings_and_duplicate_open_has_one_append(
     cx: &mut TestAppContext,
 ) {
