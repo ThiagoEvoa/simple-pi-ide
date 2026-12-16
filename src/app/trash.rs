@@ -187,10 +187,12 @@ impl RootView {
         let dialog = self.delete_dialog.as_mut().unwrap();
         dialog.pending = true;
         dialog.focus.focus(window, cx);
+        let cleanup_checks = self.pi_checks.clone();
         let deleting = cx.background_spawn(async move {
             // Closing stdin and reaping the owned idle Pi child must precede
             // Trash: a surviving writer could otherwise recreate the history.
             drop(sessions);
+            cleanup_checks.wait_for_cleanup();
             move_history_to_trash(&key.1, &key.0)
         });
         cx.spawn_in(window, async move |this, cx| {
@@ -273,8 +275,10 @@ impl RootView {
         let dialog = self.delete_dialog.as_mut().unwrap();
         dialog.pending = true;
         dialog.focus.focus(window, cx);
+        let cleanup_checks = self.pi_checks.clone();
         let saving = cx.background_spawn(async move {
             drop(session);
+            cleanup_checks.wait_for_cleanup();
             persistence::write_drafts(&state, &drafts)
         });
         cx.spawn_in(window, async move |this, cx| {

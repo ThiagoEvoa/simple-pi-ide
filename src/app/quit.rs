@@ -20,7 +20,7 @@ impl RootView {
     pub(super) fn request_quit(&mut self, cx: &mut Context<Self>) {
         // A project cascade can include unopened histories and no live chats.
         // Do not tear down the window between Trash and durable metadata saves.
-        if self.project_deletion_pending() {
+        if self.pi_checks.is_closed() || self.project_deletion_pending() {
             return;
         }
         if self.quit_dialog.is_some() {
@@ -53,11 +53,30 @@ impl RootView {
     }
 
     fn finish_quit(&mut self, cx: &mut Context<Self>) {
-        // Runs have settled. The existing lifecycle hook now reaps idle owned
-        // Pi conversations only; it is never used to fake stop confirmation.
-        #[cfg(target_os = "macos")]
-        native::allow_termination();
-        cx.quit();
+        // Stop confirmation has already settled. Close idle conversations and
+        // include all cleanup already in flight before allowing AppKit to exit.
+        // GPUI's will-quit hook has a timeout, so it is only a fallback barrier.
+        if self.pi_checks.is_closed() {
+            return;
+        }
+        self.quit_dialog.get_or_insert_with(QuitDialog::default);
+        self.pi_checks.begin_shutdown();
+        cx.notify();
+        let checks = self.pi_checks.clone();
+        let cleanup = cx.background_spawn(async move {
+            checks.shutdown();
+        });
+        cx.spawn(async move |_this, cx| {
+            cleanup.await;
+            // Does not depend on RootView still existing: the cleanup task owns
+            // its barrier, and native termination is allowed only after it.
+            let _ = cx.update(|cx| {
+                #[cfg(target_os = "macos")]
+                native::allow_termination();
+                cx.quit();
+            });
+        })
+        .detach();
     }
 
     fn stay_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -232,6 +251,27 @@ impl RootView {
     }
 
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        if self.pi_checks.is_closed() {
+            return div()
+                .id("quit-dialog")
+                .role(gpui::Role::Dialog)
+                .aria_label("Closing Simple Pi IDE")
+                .size_full()
+                .flex()
+                .justify_center()
+                .items_center()
+                .bg(rgb(0x1e1f22))
+                .text_color(rgb(TEXT_PRIMARY))
+                .child(
+                    div()
+                        .id("quit-status")
+                        .role(gpui::Role::Status)
+                        .child(text!(
+                            "Closing Pi conversations — waiting for owned children to exit…"
+                        )),
+                )
+                .into_any_element();
+        }
         let dialog = self.quit_dialog.as_ref().unwrap();
         let can_retry = !dialog.stopping || !dialog.failures.is_empty();
         let renaming = self

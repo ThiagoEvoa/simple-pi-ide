@@ -1501,7 +1501,7 @@ impl RootView {
         let closing_checks = pi_checks.clone();
         let closed = cx.on_window_closed(move |_, closed_id| {
             if closed_id == window_id {
-                closing_checks.shutdown();
+                closing_checks.begin_shutdown();
             }
         });
         let draft_bytes = Arc::new(persistence::DraftStore::default());
@@ -1510,10 +1510,12 @@ impl RootView {
         let quitting_checks = pi_checks.clone();
         let quit = cx.on_app_quit(move |_, cx| {
             // App-level hook also covers Quit while the window is still open.
-            quitting_checks.shutdown();
+            quitting_checks.begin_shutdown();
+            let checks = quitting_checks.clone();
             let drafts = quitting_drafts.clone();
             let state = quitting_state.clone();
             cx.background_spawn(async move {
+                checks.shutdown();
                 let _ = persistence::write_drafts(&state, &drafts);
             })
         });
@@ -2491,7 +2493,6 @@ impl RootView {
                         } else {
                             Readiness::ProviderUnavailable
                         });
-                        chat.chat_runtime.settle_preparing();
                         cx.notify();
                         return None;
                     }
@@ -2501,7 +2502,6 @@ impl RootView {
                         })
                     {
                         chat.readiness = Some(Readiness::WorkingFolderUnavailable);
-                        chat.chat_runtime.settle_preparing();
                         cx.notify();
                         return None;
                     }
@@ -2542,6 +2542,7 @@ impl RootView {
             let Some((turn_serial, user_index, run_generation)) = dispatched else {
                 // No prompt was dispatched. A valid idle conversation survives
                 // unavailable thinking/context checks so retry never loses history.
+                let mut discarded = Some(session);
                 let _ = this.update(cx, |this, _| {
                     if had_session
                         && !this.pi_checks.is_closed()
@@ -2550,7 +2551,28 @@ impl RootView {
                             .get_mut(&path)
                             .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
                     {
-                        chat.session = Some(session);
+                        chat.session = discarded.take();
+                    }
+                });
+                // Drop only queues cleanup. Keep Preparing and the run claim
+                // until a discarded first connection has actually been reaped;
+                // otherwise an immediate retry conflicts with its own writer.
+                // Even a missing view/chat must close off the foreground.
+                cx.background_spawn(async move {
+                    if let Some(session) = discarded {
+                        session.close();
+                    }
+                    drop(active_run);
+                })
+                .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let Some(chat) = this
+                        .chats
+                        .get_mut(&path)
+                        .and_then(|chats| chats.iter_mut().find(|c| c.id == id))
+                    {
+                        chat.chat_runtime.settle_preparing();
+                        cx.notify();
                     }
                 });
                 return;
@@ -2571,7 +2593,12 @@ impl RootView {
                         let _ = wake.try_send(());
                     },
                 );
-                let session = result.usable.then_some(session);
+                let session = if result.usable {
+                    Some(session)
+                } else {
+                    session.close();
+                    None
+                };
                 // An unusable child has been dropped/reaped before releasing
                 // its path. Settled usable children stay idle between turns.
                 drop(active_run);
@@ -3613,8 +3640,9 @@ impl RootView {
 
 impl Drop for RootView {
     fn drop(&mut self) {
-        // Fallback for entity/application teardown; shutdown is idempotent.
-        self.pi_checks.shutdown();
+        // Nonblocking fallback. The reaper retains ownership even if no UI
+        // callback survives. Normal Quit awaits the barrier before termination.
+        self.pi_checks.begin_shutdown();
     }
 }
 
@@ -4114,19 +4142,10 @@ pub fn open_main_window_with_pi(
             let weak = root.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
                 weak.update(cx, |this, cx| {
-                    if this.quit_dialog.is_some()
-                        || this.project_deletion_pending()
-                        || this.chats.values().flatten().any(Chat::is_busy)
-                    {
-                        this.request_quit(cx);
-                        false
-                    } else {
-                        // Preserve the native close path when idle. LastWindowClosed
-                        // will terminate after the window's normal close/cleanup.
-                        #[cfg(target_os = "macos")]
-                        quit::native::allow_termination();
-                        true
-                    }
+                    // Even idle conversations may take time to exit. Veto
+                    // native close until the asynchronous child barrier settles.
+                    this.request_quit(cx);
+                    false
                 })
                 .unwrap_or(true)
             });

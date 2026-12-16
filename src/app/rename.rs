@@ -140,7 +140,7 @@ impl RootView {
             // Reaping can wait for Pi's EOF shutdown. Keep it off the UI
             // thread, and keep the save busy until cleanup is complete.
             let session = if matches!(result, Err(RenameFailure::Unconfirmed)) {
-                drop(session);
+                session.close();
                 None
             } else {
                 Some(session)

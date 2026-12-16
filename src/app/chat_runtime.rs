@@ -92,7 +92,7 @@ pub(super) fn fork_session(
         Err(error) => ForkOutcome::Failed(error),
     };
     let session = if matches!(outcome, ForkOutcome::Failed(ForkFailure::Unconfirmed)) {
-        drop(session);
+        session.close();
         None
     } else {
         Some(session)
@@ -134,7 +134,7 @@ pub(super) fn compact_session(
         outcome,
         CompactOutcome::Failed(CompactFailure::Unconfirmed(_))
     ) {
-        drop(session);
+        session.close();
         None
     } else {
         Some(session)
