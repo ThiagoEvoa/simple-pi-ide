@@ -1,22 +1,41 @@
 //! One bounded mailbox and one owned drain job. Snapshots are coherent UI
 //! captures; encoding and atomic replacement happen only on the background executor.
-use crate::local_state::{self, StoredDraft};
+use crate::local_state::{self, StoredDraft, StoredProject};
 use futures::channel::oneshot;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
-#[derive(Default)]
-struct State {
-    latest: Arc<Vec<StoredDraft>>,
+struct State<T> {
+    latest: Arc<Vec<T>>,
     revision: u64,
     persisted: u64,
     running: bool,
     waiters: Vec<(u64, oneshot::Sender<Result<u64, ()>>)>,
 }
 
-pub(super) struct DraftWriter {
+impl<T> Default for State<T> {
+    fn default() -> Self {
+        Self {
+            latest: Arc::new(Vec::new()),
+            revision: 0,
+            persisted: 0,
+            running: false,
+            waiters: Vec::new(),
+        }
+    }
+}
+
+pub(super) type DraftWriter = StateWriter<StoredDraft>;
+pub(super) type ProjectWriter = StateWriter<StoredProject>;
+
+pub(super) fn save_drafts(path: &std::path::Path, rows: &[StoredDraft]) -> std::io::Result<()> {
+    local_state::encode(rows).and_then(|bytes| local_state::atomic_replace(path, &bytes))
+}
+
+pub(super) struct StateWriter<T> {
     path: PathBuf,
-    state: Mutex<State>,
+    state: Mutex<State<T>>,
+    save: fn(&std::path::Path, &[T]) -> std::io::Result<()>,
     executor: gpui::BackgroundExecutor,
     #[cfg(test)]
     gate: Mutex<Option<oneshot::Receiver<()>>>,
@@ -24,10 +43,15 @@ pub(super) struct DraftWriter {
     written: Mutex<Vec<u64>>,
 }
 
-impl DraftWriter {
-    pub(super) fn new(path: PathBuf, executor: gpui::BackgroundExecutor) -> Arc<Self> {
+impl<T: PartialEq + Send + Sync + 'static> StateWriter<T> {
+    pub(super) fn new(
+        path: PathBuf,
+        executor: gpui::BackgroundExecutor,
+        save: fn(&std::path::Path, &[T]) -> std::io::Result<()>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             path,
+            save,
             state: Mutex::new(State::default()),
             executor,
             #[cfg(test)]
@@ -38,7 +62,7 @@ impl DraftWriter {
     }
 
     /// Establish the restored baseline without migrating/replacing it on launch.
-    pub(super) fn initialize(&self, rows: Vec<StoredDraft>) {
+    pub(super) fn initialize(&self, rows: Vec<T>) {
         self.state.lock().unwrap().latest = Arc::new(rows);
     }
 
@@ -46,7 +70,7 @@ impl DraftWriter {
         self.state.lock().unwrap().revision
     }
 
-    pub(super) fn submit(self: &Arc<Self>, rows: Vec<StoredDraft>) -> u64 {
+    pub(super) fn submit(self: &Arc<Self>, rows: Vec<T>) -> u64 {
         let mut state = self.state.lock().unwrap();
         if *state.latest != rows {
             state.revision += 1;
@@ -58,7 +82,7 @@ impl DraftWriter {
 
     // Called with the mailbox locked: no racing submit/flush can start a second
     // writer. The job owns the Arc until drained, even if the UI is destroyed.
-    fn start(self: &Arc<Self>, state: &mut State) {
+    fn start(self: &Arc<Self>, state: &mut State<T>) {
         if state.running || state.persisted == state.revision {
             return;
         }
@@ -82,8 +106,7 @@ impl DraftWriter {
                     gate.await.unwrap();
                 }
             }
-            let result = local_state::encode(rows.as_ref())
-                .and_then(|bytes| local_state::atomic_replace(&self.path, &bytes));
+            let result = (self.save)(&self.path, rows.as_ref());
             let mut state = self.state.lock().unwrap();
             match result {
                 Ok(()) => {
@@ -92,7 +115,7 @@ impl DraftWriter {
                     self.written.lock().unwrap().push(revision);
                 }
                 Err(error) => {
-                    eprintln!("Could not save chat drafts: {error}");
+                    eprintln!("Could not save app state {:?}: {error}", self.path);
                     // Retain latest dirty snapshot. No automatic retry spin:
                     // another durable mutation or explicit flush retries it.
                     state.running = false;
@@ -160,7 +183,11 @@ pub(super) mod tests {
             Self(path)
         }
         fn writer(&self, cx: &TestAppContext) -> Arc<DraftWriter> {
-            DraftWriter::new(self.0.join("drafts.json"), cx.background_executor.clone())
+            DraftWriter::new(
+                self.0.join("drafts.json"),
+                cx.background_executor.clone(),
+                save_drafts,
+            )
         }
         fn read(&self) -> Vec<StoredDraft> {
             local_state::load_drafts(&self.0.join("drafts.json")).unwrap()
@@ -180,7 +207,7 @@ pub(super) mod tests {
             order: None,
         }
     }
-    pub(in crate::app) fn gate(writer: &DraftWriter) -> oneshot::Sender<()> {
+    pub(in crate::app) fn gate<T>(writer: &StateWriter<T>) -> oneshot::Sender<()> {
         let (send, receive) = oneshot::channel();
         *writer.gate.lock().unwrap() = Some(receive);
         send
@@ -285,5 +312,66 @@ pub(super) mod tests {
         release.send(()).unwrap();
         assert_eq!(quitting_writer.flush(target).await, Ok(target));
         assert_eq!(f.read(), vec![row("a", "last edit before close")]);
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use crate::app::tests::support::DisposableFixture;
+    use gpui::TestAppContext;
+
+    // Controlled ENOSPC at the filesystem boundary, without filling a volume
+    // or relying on chmod/root behavior. Healthy writes use the real schema,
+    // protection check and atomic replacement against disposable disk state.
+    fn save_with_disk_full_fixture(
+        path: &std::path::Path,
+        rows: &[StoredProject],
+    ) -> std::io::Result<()> {
+        if path.parent().unwrap().join("disk-full").exists() {
+            return Err(std::io::Error::from_raw_os_error(libc::ENOSPC));
+        }
+        local_state::save_projects(path, rows)
+    }
+
+    #[gpui::test]
+    async fn spi060_failed_project_publish_preserves_acknowledged_baseline_and_retries_latest(
+        cx: &mut TestAppContext,
+    ) {
+        let fixture = DisposableFixture::create();
+        let path = fixture.root().join("projects.json");
+        let writer = ProjectWriter::new(
+            path.clone(),
+            cx.background_executor.clone(),
+            save_with_disk_full_fixture,
+        );
+        let row = |name: &str| StoredProject {
+            path: format!("/disposable/{name}"),
+            name: name.into(),
+        };
+        let initial = writer.submit(vec![row("old")]);
+        assert_eq!(writer.flush(initial).await, Ok(initial));
+        let baseline = std::fs::read(&path).unwrap();
+        std::fs::write(fixture.root().join("disk-full"), "").unwrap();
+        let release = tests::gate(&writer);
+        let failed = writer.submit(vec![]);
+        cx.run_until_parked();
+        let latest = writer.submit(vec![row("new"), row("order")]);
+        let old_flush = writer.flush(failed);
+        let latest_flush = writer.flush(latest);
+        futures::pin_mut!(old_flush, latest_flush);
+        assert!(futures::poll!(old_flush.as_mut()).is_pending());
+        assert!(futures::poll!(latest_flush.as_mut()).is_pending());
+        release.send(()).unwrap();
+        assert_eq!(futures::join!(old_flush, latest_flush), (Err(()), Err(())));
+        assert_eq!(std::fs::read(&path).unwrap(), baseline);
+        assert_eq!(writer.flush(initial).await, Ok(initial));
+        std::fs::remove_file(fixture.root().join("disk-full")).unwrap();
+        let (one, two) = futures::join!(writer.flush(latest), writer.flush(latest));
+        assert_eq!((one, two), (Ok(latest), Ok(latest)));
+        assert_eq!(
+            local_state::load_projects(&path).records,
+            vec![row("new"), row("order")]
+        );
     }
 }

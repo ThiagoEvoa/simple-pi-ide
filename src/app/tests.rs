@@ -1045,7 +1045,7 @@ async fn spi059_notifications_do_not_dirty_drafts_and_quit_waits_for_last_edit(
     settle(cx, &mut vctx);
     assert_eq!(writer.revision(), before);
     assert_eq!(std::fs::read(state.join("drafts.json")).unwrap(), original);
-    let release = draft_writer::tests::gate(&writer);
+    let release = state_writer::tests::gate(&writer);
     click(&mut vctx, "chat-composer");
     vctx.simulate_input("last edited draft 漢🙂");
     settle(cx, &mut vctx);
@@ -1153,7 +1153,7 @@ async fn spi059_pending_deletion_and_other_draft_edit_survive_coalescing_and_res
     let writer = window
         .update(cx, |root, _, _| root.draft_bytes.writer.clone())
         .unwrap();
-    let release = draft_writer::tests::gate(&writer);
+    let release = state_writer::tests::gate(&writer);
     click(&mut vctx, "delete-session");
     settle(cx, &mut vctx);
     click(&mut vctx, "confirm-delete");
@@ -1204,5 +1204,222 @@ async fn spi059_pending_deletion_and_other_draft_edit_survive_coalescing_and_res
     ));
     assert!(vctx.debug_bounds("unsent-chat-1").is_none());
     reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+fn spi060_launch(fixture: &DisposableFixture) -> PiLaunch {
+    PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ])
+}
+
+#[gpui::test]
+async fn spi060_slow_project_saves_keep_foreground_navigation_live_and_quit_waits_for_latest(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let other = fixture.root().join("other-project");
+    let removed = fixture.root().join("removed-project");
+    std::fs::create_dir(&other).unwrap();
+    std::fs::create_dir(&removed).unwrap();
+    let other = other.canonicalize().unwrap();
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let launch = spi060_launch(&fixture);
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, launch.clone(), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    let writer = window
+        .update(cx, |root, _, _| root.project_writer.clone())
+        .unwrap();
+    let first = state_writer::tests::gate(&writer);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx); // first snapshot captured, publish held
+    assert!(tree(cx, *window).contains("Saving project changes"));
+    assert!(!state.join("projects.json").exists());
+    let removed = removed.canonicalize().unwrap();
+    let latest = state_writer::tests::gate(&writer);
+    window
+        .update(cx, |root, _, cx| root.remove_project(&owner, cx))
+        .unwrap();
+    for path in [&other, &owner, &removed] {
+        window
+            .update(cx, |root, _, cx| root.add_project(cx))
+            .unwrap();
+        cx.simulate_path_prompt_response(|_| Some(vec![path.clone()]));
+        settle(cx, &mut vctx);
+    }
+    window
+        .update(cx, |root, _, cx| root.remove_project(&removed, cx))
+        .unwrap();
+    // Same foreground stays responsive while the first disk save is held.
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("independent standalone draft");
+    settle(cx, &mut vctx);
+    first.send(()).unwrap();
+    settle(cx, &mut vctx); // old revision saved; latest publish still held
+    assert!(tree(cx, *window).contains("Saving project changes"));
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.selected == Some(SidebarGroup::Chat));
+            assert_eq!(root.active_message(), Some("independent standalone draft"));
+        })
+        .unwrap();
+    let old = crate::local_state::load_projects(&state.join("projects.json"));
+    assert_eq!(old.records.len(), 1);
+    assert_eq!(old.records[0].path, owner.to_string_lossy());
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Saving chat drafts and project changes"));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    latest.send(()).unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    let saved = crate::local_state::load_projects(&state.join("projects.json"));
+    assert!(saved.writable);
+    assert_eq!(
+        saved
+            .records
+            .iter()
+            .map(|p| p.path.as_str())
+            .collect::<Vec<_>>(),
+        vec![other.to_str().unwrap(), owner.to_str().unwrap()]
+    );
+    assert!(removed.is_dir() && owner.is_dir());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+    let reopened = cx
+        .update(|cx| open_main_window_with_pi(&state, launch, cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*reopened, cx);
+    settle(cx, &mut vctx);
+    reopened
+        .update(cx, |root, _, _| {
+            assert!(root.selected.is_none() && root.selected_chat.is_none());
+            assert_eq!(root.projects.len(), 2);
+        })
+        .unwrap();
+    click(&mut vctx, "unsent-chat-0");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *reopened),
+        "independent standalone draft"
+    ));
+    reopened.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_project_failure_blocks_quit_and_retry_preserves_latest_removal_and_add(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let other = fixture.root().join("other-project");
+    std::fs::create_dir(&other).unwrap();
+    let other = other.canonicalize().unwrap();
+    let owner = fixture.project_dir().canonicalize().unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![owner.clone()]));
+    settle(cx, &mut vctx);
+    let file = state.join("projects.json");
+    let baseline = std::fs::read(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    std::fs::create_dir(&file).unwrap(); // deterministic publish/read failure, no OS permission assumptions
+    window
+        .update(cx, |root, _, cx| root.remove_project(&owner, cx))
+        .unwrap();
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![other.clone()]));
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Project changes not saved."));
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save project changes."));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    // Recover the previous complete durable file; Retry Quit must replace it
+    // with the latest requested state, not the failed deletion alone.
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, baseline).unwrap();
+    vctx.simulate_keystrokes("tab tab enter");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| assert!(root.pi_checks.is_closed()))
+        .unwrap();
+    let saved = crate::local_state::load_projects(&file);
+    assert_eq!(saved.records.len(), 1);
+    assert_eq!(saved.records[0].path, other.to_string_lossy());
+    assert!(owner.is_dir());
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+async fn spi060_protected_project_add_and_quit_never_acknowledge_an_unsubmitted_change(
+    cx: &mut TestAppContext,
+) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let file = state.join("projects.json");
+    std::fs::write(&file, r#"{"version":999,"records":[]}"#).unwrap();
+    let window = cx
+        .update(|cx| open_main_window_with_pi(&state, spi060_launch(&fixture), cx))
+        .await
+        .unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, cx| root.add_project(cx))
+        .unwrap();
+    cx.simulate_path_prompt_response(|_| Some(vec![fixture.project_dir()]));
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Project changes not saved."));
+    let repaired = r#"[{"path":"/disposable/preserved-after-repair","name":"Preserved"}]"#;
+    std::fs::write(&file, repaired).unwrap();
+    click(&mut vctx, "retry-project-save");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Could not save project changes."));
+    window
+        .update(cx, |root, _, _| assert!(!root.pi_checks.is_closed()))
+        .unwrap();
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), repaired);
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }

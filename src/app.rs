@@ -25,18 +25,18 @@
 //! - The app-local state directory follows the macOS convention
 //!   `~/Library/Application Support/simple-pi-ide/` (the app has no bundle
 //!   identifier yet, so the product name is the directory name). The project
-//!   list is stored as `projects.json`, a JSON array of
-//!   `{ "path", "name" }` objects in sidebar order.
-//! - The list is rewritten to that file whenever a project is added or removed,
-//!   so quitting never loses entries and no save-on-quit step is needed.
-//!   The rewrite is atomic (a temporary file in the same directory is
-//!   renamed over the state file), so an interrupted write cannot leave a
-//!   truncated state file behind.
+//!   list is stored as `projects.json`, a versioned envelope containing
+//!   `{ "path", "name" }` records in sidebar order (legacy arrays still load).
+//! - Mutations submit coherent snapshots to one background revision-aware
+//!   owner. Pending/failed changes are not promised durable; Retry retains the
+//!   latest intent. Quit waits for acknowledgment or keeps recovery open.
+//!   A synced temporary file is atomically renamed over the state file, so a
+//!   failed publish preserves the previous complete state.
 //! - On launch the restored list is shown with **nothing selected**: the
 //!   selection is runtime state, and launching must never reopen a selected
 //!   chat (spec P1.3). A missing state file starts an empty list; a
-//!   malformed state file, or an entry whose `path` or `name` is missing or
-//!   not a string, is ignored, and every such failure is reported on stderr.
+//!   malformed entry is skipped with a warning; unreadable/unsupported files
+//!   and unknown fields protect the original from writes until repair/restart.
 //! - [`open_main_window_with_state_dir`] exposes the state directory as a
 //!   parameter so the behavior tests inject a disposable directory and
 //!   never read or write the real app state.
@@ -120,15 +120,16 @@ gpui::actions!(
 mod chat_runtime;
 mod compact;
 mod copy;
-mod draft_writer;
 mod files;
 mod fork;
 mod persistence;
+mod project_persistence;
 mod quit;
 mod rename;
 mod resume;
 mod session_info;
 mod slash;
+mod state_writer;
 mod trash;
 mod tree;
 use quit::{Quit, QuitDialog};
@@ -234,54 +235,6 @@ fn load_projects(state_dir: &Path) -> (Vec<Project>, bool, Option<String>) {
     (records, restore_failed, warning)
 }
 
-/// Rewrites the persisted project list in `state_dir` (SPI-010).
-///
-/// Called after every insert so the on-disk list always matches the sidebar
-/// and quitting cannot lose entries. The state directory is created when
-/// missing. The state file is replaced **atomically** (review finding
-/// R1-F1): the new content is written to a uniquely named temporary file in
-/// the same directory and then renamed over the state file, so an
-/// interrupted write can never leave a truncated state file behind — either
-/// the previous file or the complete new file survives. Failures are
-/// reported on stderr; the in-memory list stays the source of truth for the
-/// running session.
-///
-/// Paths are stored as UTF-8 strings (the folder picker returns UTF-8
-/// paths); a path that is not valid UTF-8 would round-trip lossily.
-///
-/// Concurrency is deliberately not guarded here (review finding R1-F2):
-/// two simultaneously running app instances each hold their own in-memory
-/// list and rewrite the whole file on insert, so the last write wins and
-/// the other instance's additions are dropped from the persisted list.
-/// Whether the product should run as a single instance, lock the state
-/// file, or merge additions is behavior this card does not specify, so the
-/// decision is deferred to a later card rather than guessed here.
-fn save_projects(state_dir: &Path, projects: &[Project], restore_failed: bool) {
-    if let Err(error) = try_save_projects(state_dir, projects, restore_failed) {
-        eprintln!("simple-pi-ide: could not save the project list: {error}");
-    }
-}
-
-fn try_save_projects(
-    state_dir: &Path,
-    projects: &[Project],
-    restore_failed: bool,
-) -> std::io::Result<()> {
-    if restore_failed {
-        return Err(std::io::Error::other(
-            "project storage unavailable after restore; repair the original and restart before saving",
-        ));
-    }
-    let records: Vec<_> = projects
-        .iter()
-        .map(|project| crate::local_state::StoredProject {
-            path: project.path.to_string_lossy().into_owned(),
-            name: project.name.to_string(),
-        })
-        .collect();
-    crate::local_state::save_projects(&state_file_path(state_dir), &records)
-}
-
 /// A project added through the system folder picker (SPI-009).
 ///
 /// The list is persisted in app-local state and restored on launch
@@ -342,6 +295,10 @@ pub struct RootView {
     // must not be overwritten from this session's incomplete project list.
     project_restore_failed: bool,
     project_load_warning: Option<String>,
+    project_writer: Arc<state_writer::ProjectWriter>,
+    project_save_status: project_persistence::ProjectSaveStatus,
+    project_save_generation: u64,
+    pending_project_removals: HashSet<PathBuf>,
     // A permanent sidebar group, not an entry in the user's project list.
     chat_group: Project,
     // Runtime-only, keyed by path so removing another project cannot shift it.
@@ -1473,6 +1430,13 @@ impl RootView {
             &state_dir,
             cx.background_executor().clone(),
         ));
+        let project_writer = state_writer::ProjectWriter::new(
+            state_file_path(&state_dir),
+            cx.background_executor().clone(),
+            crate::local_state::save_projects,
+        );
+        project_writer.initialize(project_persistence::snapshot(&projects, &HashSet::new()));
+        let quitting_projects = project_writer.clone();
         let quitting_drafts = draft_bytes.clone();
         let quitting_checks = pi_checks.clone();
         let quit = cx.on_app_quit(move |_, cx| {
@@ -1481,15 +1445,22 @@ impl RootView {
             let checks = quitting_checks.clone();
             let drafts = quitting_drafts.clone();
             let revision = drafts.writer.revision();
+            let projects = quitting_projects.clone();
+            let project_revision = projects.revision();
             cx.background_spawn(async move {
                 checks.shutdown();
                 let _ = persistence::write_drafts(&drafts, revision).await;
+                let _ = projects.flush(project_revision).await;
             })
         });
         let mut view = Self {
             projects,
             project_restore_failed,
             project_load_warning,
+            project_writer,
+            project_save_status: project_persistence::ProjectSaveStatus::Unchanged,
+            project_save_generation: 0,
+            pending_project_removals: HashSet::new(),
             chat_group,
             collapsed_groups: HashSet::new(),
             pi_launch,
@@ -1570,12 +1541,18 @@ impl RootView {
     }
 
     fn selected_context(&self) -> Option<&Project> {
-        self.selected.and_then(|group| self.group_context(group))
+        self.selected
+            .and_then(|group| self.group_context(group))
+            .filter(|p| !self.pending_project_removals.contains(&p.path))
     }
 
     fn group_for_path(&self, path: &Path) -> Option<SidebarGroup> {
         self.sidebar_groups()
-            .find(|(group, p)| p.path == path && (*group == SidebarGroup::Chat || p.is_available()))
+            .find(|(group, p)| {
+                p.path == path
+                    && !self.pending_project_removals.contains(&p.path)
+                    && (*group == SidebarGroup::Chat || p.is_available())
+            })
             .map(|(group, _)| group)
     }
 
@@ -1784,14 +1761,17 @@ impl RootView {
     /// Removes the matching project from the sidebar and saved app state.
     /// This deliberately does not modify the project directory, git worktrees,
     /// Pi session history, or any association stored outside the project list.
+    /// Save acknowledgment/failure is presented asynchronously in the sidebar.
     /// Metadata-only compatibility hook. The sidebar action instead asks for
     /// confirmation and deletes the project's sessions before removing its entry.
     pub fn remove_project(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.forget_project_entry(path, cx);
-        save_projects(&self.state_dir, &self.projects, self.project_restore_failed);
+        self.pending_project_removals.remove(path);
+        let _ = self.save_project_metadata(cx);
     }
 
-    // In-memory metadata cleanup, after the cascade has durably saved both stores.
+    // Path-based in-memory cleanup. Cascades call only after both store barriers;
+    // the metadata-only public hook instead queues its asynchronous save after it.
     fn forget_project_entry(&mut self, path: &Path, cx: &mut Context<Self>) {
         self.cancel_sidebar_resume();
         let Some(index) = self
@@ -1855,10 +1835,7 @@ impl RootView {
             });
             self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
             self.selected_chat = None;
-            // SPI-010: persist the updated list so the next launch restores
-            // it. The write is a small local file; the in-memory list stays
-            // the source of truth for this session either way.
-            save_projects(&self.state_dir, &self.projects, self.project_restore_failed);
+            let _ = self.save_project_metadata(cx);
         }
         self.reset_composer_selection();
         cx.notify();
@@ -3349,7 +3326,8 @@ impl RootView {
                     .flex_none()
                     .items_start()
                     .gap_1();
-                let available = ix == SidebarGroup::Chat || project.is_available();
+                let removal_pending = self.pending_project_removals.contains(&path);
+                let available = ix == SidebarGroup::Chat || (project.is_available() && !removal_pending);
                 let saved_path = project.path.display().to_string();
                 entry
                     .child(
@@ -3476,7 +3454,7 @@ impl RootView {
                             })
                             .when(!available, |entry| {
                                 entry.child(
-                                    div().child(text!("Project unavailable")).debug_selector(
+                                    div().child(text!(if removal_pending { "Project removal not saved — Retry project changes." } else { "Project unavailable" })).debug_selector(
                                         move || format!("project-unavailable-{ix}"),
                                     ),
                                 )
@@ -3758,6 +3736,7 @@ impl Render for RootView {
                                         div().text_sm().text_color(rgb(TEXT_SECONDARY))
                                             .child(text!(format!("Project storage warning: {warning}")))
                                     ))
+                                    .child(self.render_project_save_status(cx))
                                     .children(self.sidebar_entries(false, cx))
                                     .when(self.projects.is_empty() && !self.project_restore_failed, |list| list.child(
                                         div().text_sm().text_color(rgb(TEXT_QUIET)).child(text!("No projects yet"))

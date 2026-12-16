@@ -106,6 +106,7 @@ impl RootView {
 
     fn can_confirm_delete(&self, dialog: &DeleteDialog) -> bool {
         !dialog.pending
+            && (!dialog.project_wide || !self.project_restore_failed)
             && !self.deletion_busy(dialog)
             && (dialog.key.is_some() || !self.drafts_unavailable())
     }

@@ -66,6 +66,7 @@ impl RootView {
         let generation = self.quit_generation;
         self.cache_drafts();
         let drafts = self.draft_bytes.clone();
+        let projects = self.project_writer.clone();
         cx.notify();
         cx.spawn(async move |this, cx| {
             // Working-context completions can still arrive while the save is
@@ -73,7 +74,9 @@ impl RootView {
             // admissions; the modal already prevents any new composer edits.
             loop {
                 let revision = drafts.writer.revision();
+                let project_revision = projects.revision();
                 let result = persistence::write_drafts(&drafts, revision).await;
+                let project_result = projects.flush(project_revision).await;
                 let decision = this.update(cx, |this, cx| {
                     if this.quit_generation != generation || this.quit_dialog.is_none() {
                         return None;
@@ -86,9 +89,22 @@ impl RootView {
                         cx.notify();
                         return None;
                     }
+                    if project_result.is_err() || (this.project_restore_failed && this.project_save_generation != 0) {
+                        let dialog = this.quit_dialog.as_mut().unwrap();
+                        dialog.saving_drafts = false;
+                        dialog.stopping = false;
+                        dialog.failures = vec!["Could not save project changes. Changes may not survive restart. Stay Open to check app-state storage, or retry Quit.".into()];
+                        this.project_save_status = project_persistence::ProjectSaveStatus::Failed;
+                        cx.notify();
+                        return None;
+                    }
+                    if this.project_writer.revision() > project_revision {
+                        return Some(false);
+                    }
                     if this.draft_bytes.writer.revision() > revision {
                         return Some(false);
                     }
+                    this.finish_saved_project_removals(cx);
                     this.pi_checks.begin_shutdown();
                     cx.notify();
                     Some(true)
@@ -338,7 +354,8 @@ impl RootView {
                     .map_or("session operation", OperationKind::label)
             });
         let status = if dialog.saving_drafts {
-            "Saving chat drafts — waiting for durable storage before closing…".to_string()
+            "Saving chat drafts and project changes — waiting for durable storage before closing…"
+                .to_string()
         } else if deleting && dialog.failures.is_empty() {
             "Moving a session to macOS Trash. Stay Open, or Stop Runs and Quit to wait for the result. A confirmed Trash operation cannot be cancelled.".to_string()
         } else if renaming && dialog.failures.is_empty() {
