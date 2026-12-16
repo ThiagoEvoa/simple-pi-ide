@@ -9,8 +9,10 @@ use super::*;
 pub(super) enum RequestReply {
     Accepted(Value),
     /// A validated success:false envelope, not proof of mutation rollback.
-    /// Raw extension/provider diagnostics deliberately do not leave this layer.
-    Rejected,
+    /// `error` is the raw diagnostic the peer sent; command boundaries may
+    /// only match it against their own allowlist and must never surface it
+    /// verbatim as user text.
+    Rejected(Option<String>),
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -73,7 +75,12 @@ impl PiSession {
                 Some(true) => Ok(RequestReply::Accepted(
                     response.get("data").cloned().unwrap_or(Value::Null),
                 )),
-                Some(false) => Ok(RequestReply::Rejected),
+                Some(false) => Ok(RequestReply::Rejected(
+                    response
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                )),
                 None => Err(RequestFailure::PossiblySent),
             };
         }

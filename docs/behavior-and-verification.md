@@ -1851,3 +1851,79 @@ histories, and unchanged project/worktree files. Full library/behavior suites an
 `bash scripts/fast-checks.sh` are the scripted gate. These are GPUI test-context
 and disposable-storage checks, not native AppKit, VoiceOver, actual-provider Pi
 or packaged-runtime verification. CLI/packaging interfaces are unchanged.
+
+## SPI-062: consolidated mutating RPC envelope
+
+SPI-061 extracted the private request primitive (`src/pi/request.rs`) for the
+read/rename/tree helpers; SPI-062 completes the bounded extraction for the
+mutating fork/clone/compact loops and records the final transport-versus-
+feature boundary.
+
+### Transport layer (the primitive)
+
+`PiSession::request` owns request-ID allocation (`ide-<namespace>-<n>`,
+monotonic and checked), envelope construction (`id`/`type` fields), the
+`MAX_RECORD` request bound before any pipe side effect, deadline/IO bounds for
+write and read, response correlation by ID, envelope validation (`type` is
+`response`, `command` matches, `success` is a JSON boolean) and the outcome
+split: `RequestReply::Accepted(Value)` / `Rejected(Option<String>)` against
+`RequestFailure::NotSent` / `PossiblySent`. The raw `error` diagnostic is
+carried only inside the crate so a command boundary can match it against its
+own allowlist; it is never surfaced verbatim as user text.
+
+### Feature layer (command boundaries)
+
+Each command keeps payload construction, per-command deadline selection,
+post-answer validation and the error/retry policy:
+
+- Migrated in SPI-062: `fork_command` (backs `fork_messages`, `fork`,
+  `clone_session` and the `get_state` step of `refresh_forked_identity`) and
+  `compact` (via `compact_with_deadline`, keeping the 300-second window and
+  the validated summary / first-kept-entry / token-count checks and the
+  allowlisted notices). `NotSent` and `PossiblySent` both stay uncertain for
+  mutations: fork/clone map to `ForkFailure::Unconfirmed`, read-only fork
+  queries to `Unavailable`, compact to its uncertain tuple. A valid
+  `success:false` keeps its command-specific meaning (compact's allowlist,
+  rename's rejection); negatives are never globally mapped to safe rejection
+  and nothing is transparently retried.
+- Already on the primitive (SPI-061): `rename`, `session_info`,
+  `last_assistant_text`, `tree`, `navigate_tree`.
+
+### Deliberately retained special protocols
+
+- `run_inner` + `drain_stop_request` (SPI-015/024/025): the streaming event
+  loop and abort writer. They own interleaved `message_*`, `tool_execution_*`
+  and `agent_settled` records, stop-attempt bookkeeping and prompt
+  acceptance; they are not request/response and were not reduced to one.
+- `read_selections` (SPI-026–028): a batched three-request readiness probe
+  with fixed IDs, interleaved response collection and identity validation;
+  the primitive correlates one request at a time.
+- `select_model` / `select_thinking` (SPI-026–028): readiness state-machine
+  loops that map a transport failure onto `Readiness::TimedOut` vs
+  `CheckFailed` and re-validate selections as a post-condition; the
+  primitive's `RequestFailure` does not carry that distinction.
+- `resume_messages` (SPI-031/045): fixed-id `get_messages` whose `()` error
+  is the feature's own outcome.
+
+### Version assumptions and interleaved events
+
+The wire contract modeled is Pi 1.9/1.10: responses are
+`{id, type:"response", command, success, data|error}`; Pi owns history,
+configuration and the fork/clone runtime switch, and the IDE never edits
+session JSONL. Idle feature requests ignore unrelated IDs/events under one
+deadline; streaming keeps its own event loop and polls stop requests between
+records, so interleaved replies/events cannot be mistaken for a correlated
+answer. Long operations keep holding their runtime/cwd reservations until
+real settlement or completed uncertain-child cleanup; a transport deadline is
+never cancellation or rollback.
+
+### Verification
+
+`src/pi/mutation_tests.rs` with `tests/support/spi062_rpc.py` characterizes
+the migrated loops at the PiSession seam: mutation negative reply after a
+committed side effect, lost acknowledgement, malformed success payload,
+wrong-command reply, stale correlation and interleaved noise, read-only
+rejection staying `Unavailable`, and scaled operation/partial-write deadline
+bounds. The existing `spi045`/`spi046`/`spi047` behavior suites pin the same
+contracts through the UI with the `spi045_rpc.py` boundary. No real provider
+requests, credentials or personal histories are touched.
