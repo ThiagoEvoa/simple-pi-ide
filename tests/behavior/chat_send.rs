@@ -1442,6 +1442,7 @@ os.execv('/usr/bin/git', ['/usr/bin/git'] + sys.argv[1:])
     }
 }
 
+#[cfg(feature = "dev-probes")]
 const SPI018_INSPECT: &str = r#"
 import json, os
 from pathlib import Path
