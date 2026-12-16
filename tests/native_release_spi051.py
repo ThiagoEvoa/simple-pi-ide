@@ -129,7 +129,7 @@ def main():
     revision = subprocess.check_output(['git', 'rev-parse', args.revision + '^{commit}'], cwd=repo, text=True).strip()
     # Check every shipped input and preexisting fixture against the pinned tree.
     # A new evidence runner/report does not alter the app being verified.
-    paths = ['src', 'extensions', 'Cargo.toml', 'Cargo.lock', 'tests/behavior.rs', 'tests/support']
+    paths = ['src', 'extensions', 'Cargo.toml', 'Cargo.lock', 'tests/behavior.rs', 'tests/behavior', 'tests/support']
     pinned_tests = subprocess.check_output(['git', 'ls-tree', '-r', '--name-only', revision, '--', 'tests'], cwd=repo, text=True)
     paths += [path for path in pinned_tests.splitlines() if path.startswith('tests/native_spi') and path.endswith('.py')]
     with (output / 'pin.log').open('wb') as stream:

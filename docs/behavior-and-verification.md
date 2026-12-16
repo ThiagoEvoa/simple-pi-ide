@@ -4,6 +4,9 @@
 
 These notes preserve the implementation details, acceptance checks, and known
 limitations previously documented in the README. Run commands from the repository root.
+For the implementation invariants behind these behaviors (ownership, process
+lifecycle, persistence, transport, cwd identity, storage), see the
+[Architecture guide](architecture.md).
 
 # simple-pi-ide
 

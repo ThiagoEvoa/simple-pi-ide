@@ -152,3 +152,5 @@ instances before reopening it here; external writers cannot be detected.
 
 For detailed behavior, development checks, compatibility notes, and known
 limitations, see [Behavior and verification](docs/behavior-and-verification.md).
+For view/runtime ownership, persistence, transport, and storage invariants,
+see the [Architecture guide](docs/architecture.md).
