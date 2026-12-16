@@ -21,9 +21,9 @@
 # cargo invocations, SPI-064) so feature unification cannot hide a missing
 # default dependency or a probe visibility problem.
 #
-# Formatting is intentionally excluded: `cargo fmt --all -- --check` reports
-# pre-existing diffs at the SPI-052 baseline (issue #103 measured 89 diffs);
-# cleanup is out of scope for this gate.
+# Formatting is not re-run here: `cargo fmt --all -- --check` is clean and is
+# already enforced by CI on dev pushes and pull requests
+# (.github/workflows/ci.yml).
 #
 # This script never publishes, releases, or writes anything remotely.
 set -uo pipefail
