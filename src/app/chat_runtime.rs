@@ -189,28 +189,94 @@ pub(super) struct OperationToken {
     pub(super) kind: OperationKind,
 }
 
-/// The state of the chat runtime.
+/// SPI-056: the authoritative per-chat activity contract.
+///
+/// One runtime activity source governs Send/Stop/session-operation and
+/// lifecycle-safety decisions. Lifecycle consumers (quit, native/menu/window
+/// close, delete, project cascade, resume adoption) query this contract
+/// instead of reading scattered flags; the retired `RunState`/`checking_pi`
+/// flags no longer exist independently.
+///
+/// Final transition table:
+///
+/// | From | Action | To | Notes |
+/// |---|---|---|---|
+/// | Idle | `begin_preparing` | Preparing | Send readiness/claim reserved |
+/// | Preparing | `fail_preparing` | Idle | claim/prep failed; retryable |
+/// | Preparing | `begin_run` | Running | prompt dispatched, turn owns run |
+/// | Preparing | `settle_preparing` | Idle | no run dispatched |
+/// | Running | `request_stop` | Stopping | stop requested, run stays visible |
+/// | Running/Stopping | `settle_run` | Idle or Closed | settlement; Closed if connection reaped |
+/// | Idle | `begin`(operation) | Operation(kind) | exclusive session operation |
+/// | Operation | `settle`(operation) | Idle or Closed | token-checked settlement |
+/// | Idle/Deleting/Closed | `begin_deleting` | Deleting | deletion waits for settlement; Deleting re-entry is idempotent |
+/// | Deleting | `end_deleting` | Idle | deletion settled |
+/// | Idle/Closed | `begin_project_closing` | ProjectClosing | cascade closing idle writers |
+/// | ProjectClosing | `end_project_closing` | Idle | cascade settled |
+/// | any | `mark_closed` | Closed | connection reaped; recovery required |
+///
+/// A `Closed` chat has no live writer, so deletion/cascade ownership may still
+/// take it; only *active* states (Preparing/Running/Stopping/Operation) must
+/// settle before a lifecycle transition.
+///
+/// Independent preview/model discovery (`preview_pending`, thinking picker,
+/// model picker) stays separate UI state and is deliberately **not** runtime
+/// activity; it never makes the chat artificially exclusive. Activity itself
+/// is cheap to copy and compare.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RuntimeState {
-    /// No operation is active; the connection is available.
+pub(super) enum Activity {
+    /// No activity; the connection is available for Send or session operations.
     Idle,
-    /// An operation is active; the connection is owned by the runtime.
-    Busy,
-    /// The connection has been closed (e.g., after a failed copy).
+    /// Send preparation: readiness claim/launch reserved off the UI thread.
+    Preparing,
+    /// An active turn is running; the run owns the connection.
+    Running,
+    /// A stop was requested; the run stays visible until Pi confirms (SPI-024).
+    Stopping,
+    /// An exclusive session operation owns the connection.
+    Operation(OperationKind),
+    /// A deletion is in progress and must settle before the target is removed.
+    Deleting,
+    /// A project cascade is closing idle writers before moving histories.
+    ProjectClosing,
+    /// The connection was closed/reaped; Send and session operations require
+    /// recovery (reopen the saved history or restart). Not "busy".
     Closed,
+}
+
+impl Activity {
+    /// True when this activity makes the chat busy for Send/Stop/session
+    /// operations and lifecycle safety. `Idle` and `Closed` are not busy.
+    pub(super) fn is_active(self) -> bool {
+        !matches!(self, Self::Idle | Self::Closed)
+    }
+
+    /// True while a run is active (Running or the Stopping interval).
+    pub(super) fn is_run(self) -> bool {
+        matches!(self, Self::Running | Self::Stopping)
+    }
+
+    /// The run label rendered by the sidebar/composer, if this is run activity.
+    pub(super) fn run_label(self) -> Option<&'static str> {
+        match self {
+            Self::Running => Some("Running"),
+            Self::Stopping => Some("Stopping"),
+            _ => None,
+        }
+    }
 }
 
 /// The chat runtime state machine.
 ///
-/// This module owns the connection take/return lifecycle for migrated
-/// operations. It ensures that:
+/// This module owns the connection take/return lifecycle and the authoritative
+/// activity contract. It ensures that:
 /// - Connection acquisition and busy-marking are atomic
 /// - Completion tokens identify the owning chat and generation
 /// - Stale/duplicate tokens are rejected
-/// - The same operation never has two competing authoritative flags
+/// - The same decision never has two competing authoritative flags
 pub(super) struct ChatRuntime {
-    /// Current state of the runtime.
-    state: RuntimeState,
+    /// Current authoritative activity.
+    activity: Activity,
     /// The current operation token, if any.
     current_token: Option<OperationToken>,
     /// Monotonically increasing generation counter.
@@ -222,11 +288,17 @@ impl ChatRuntime {
     /// Create a new idle runtime.
     pub(super) fn new() -> Self {
         Self {
-            state: RuntimeState::Idle,
+            activity: Activity::Idle,
             current_token: None,
             generation: 0,
             last_kind: None,
         }
+    }
+
+    /// The authoritative activity for this chat. Every Send/Stop/session and
+    /// lifecycle-safety decision reads this, never a retired flag.
+    pub(super) fn activity(&self) -> Activity {
+        self.activity
     }
 
     /// Acquire the slot before marking busy. An unavailable connection leaves
@@ -238,7 +310,7 @@ impl ChatRuntime {
         chat_id: u64,
         kind: OperationKind,
     ) -> Option<(OperationToken, PiSession)> {
-        if self.state != RuntimeState::Idle {
+        if self.activity != Activity::Idle {
             return None;
         }
         let session = slot.take()?;
@@ -248,13 +320,13 @@ impl ChatRuntime {
             generation: self.generation,
             kind,
         };
-        self.state = RuntimeState::Busy;
+        self.activity = Activity::Operation(kind);
         self.current_token = Some(token);
         self.last_kind = Some(kind);
         Some((token, session))
     }
 
-    /// Only the owning token may return the connection and release busy state.
+    /// Only the owning token may return the connection and release the lease.
     /// A failed operation that reaped its connection settles Closed; a read
     /// error that preserves its connection (statistics) settles Idle. A rejected
     /// return stays with the caller so it can reap the child off the UI thread.
@@ -267,20 +339,129 @@ impl ChatRuntime {
         if self.current_token != Some(token) {
             return false;
         }
-        self.state = if session.is_some() {
-            RuntimeState::Idle
+        self.activity = if session.is_some() {
+            Activity::Idle
         } else {
-            RuntimeState::Closed
+            Activity::Closed
         };
         *slot = session.take();
         self.current_token = None;
         true
     }
 
-    /// Get the current state of the runtime.
+    /// Reserve Send preparation. Only an idle chat may prepare; a busy or
+    /// closed chat cannot start a new readiness check.
+    pub(super) fn begin_preparing(&mut self) -> bool {
+        if self.activity != Activity::Idle {
+            return false;
+        }
+        self.activity = Activity::Preparing;
+        true
+    }
+
+    /// A preparation that dispatched no run returns the chat to idle.
+    pub(super) fn settle_preparing(&mut self) {
+        if self.activity == Activity::Preparing {
+            self.activity = Activity::Idle;
+        }
+    }
+
+    /// A failed preparation (claim/prep error) returns to idle so the draft
+    /// stays retryable; a reaped connection marks Closed.
+    pub(super) fn fail_preparing(&mut self, connection_lost: bool) {
+        if self.activity == Activity::Preparing {
+            self.activity = if connection_lost {
+                Activity::Closed
+            } else {
+                Activity::Idle
+            };
+        }
+    }
+
+    /// Mark the dispatched run as active. Preparation must precede this; the
+    /// returned generation identifies the run for stale-completion checks.
+    pub(super) fn begin_run(&mut self) -> Option<u64> {
+        if self.activity != Activity::Preparing {
+            return None;
+        }
+        self.generation += 1;
+        self.activity = Activity::Running;
+        Some(self.generation)
+    }
+
+    /// Request cancellation of the active run (SPI-024). Running moves to
+    /// Stopping; a Stopping chat stays Stopping until settlement.
+    pub(super) fn request_stop(&mut self) -> bool {
+        if self.activity == Activity::Running {
+            self.activity = Activity::Stopping;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Settle the active run. The chat returns to idle, or Closed when the
+    /// connection was reaped. Returns false for a stale/foreign settlement.
+    pub(super) fn settle_run(&mut self, generation: u64, connection_lost: bool) -> bool {
+        if !self.activity.is_run() || self.generation != generation {
+            return false;
+        }
+        self.activity = if connection_lost {
+            Activity::Closed
+        } else {
+            Activity::Idle
+        };
+        true
+    }
+
+    /// Begin a deletion. An idle or already-deleting chat may proceed, and a
+    /// Closed chat (writer already reaped) may still be trashed; a run or
+    /// session operation must settle first. Deletion is busy.
+    pub(super) fn begin_deleting(&mut self) -> bool {
+        if !matches!(
+            self.activity,
+            Activity::Idle | Activity::Deleting | Activity::Closed
+        ) {
+            return false;
+        }
+        self.activity = Activity::Deleting;
+        true
+    }
+
+    /// End a deletion, returning the chat to idle.
+    pub(super) fn end_deleting(&mut self) {
+        if self.activity == Activity::Deleting {
+            self.activity = Activity::Idle;
+        }
+    }
+
+    /// Begin a project cascade close. An idle chat may start, and a Closed
+    /// chat (writer already reaped) may still join the cascade; the cascade
+    /// closes idle writers. ProjectClosing is busy.
+    pub(super) fn begin_project_closing(&mut self) -> bool {
+        if !matches!(self.activity, Activity::Idle | Activity::Closed) {
+            return false;
+        }
+        self.activity = Activity::ProjectClosing;
+        true
+    }
+
+    /// End a project cascade close, returning the chat to idle.
+    pub(super) fn end_project_closing(&mut self) {
+        if self.activity == Activity::ProjectClosing {
+            self.activity = Activity::Idle;
+        }
+    }
+
+    /// Mark the connection closed/reaped (recovery required). This is not busy.
+    pub(super) fn mark_closed(&mut self) {
+        self.activity = Activity::Closed;
+    }
+
+    /// Get the current activity (test accessor alias).
     #[cfg(test)]
-    pub(super) fn state(&self) -> RuntimeState {
-        self.state
+    pub(super) fn state(&self) -> Activity {
+        self.activity
     }
 
     /// Get the current operation token, if any.
@@ -299,15 +480,17 @@ impl ChatRuntime {
         self.last_kind
     }
 
-    /// Check if the runtime is busy (an operation is active).
-    pub(super) fn is_busy(&self) -> bool {
-        self.state == RuntimeState::Busy
+    /// True when the connection was closed/reaped and recovery is required.
+    /// This is not busy: Send and session operations are unavailable until the
+    /// saved history is reopened or the IDE restarts.
+    pub(super) fn is_closed(&self) -> bool {
+        self.activity == Activity::Closed
     }
 
-    /// Check if the runtime is closed (connection must be reaped).
-    #[cfg(test)]
-    pub(super) fn is_closed(&self) -> bool {
-        self.state == RuntimeState::Closed
+    /// True while this chat is being deleted; durable draft snapshots exclude
+    /// it until the deletion settles or the chat is removed.
+    pub(super) fn is_deleting(&self) -> bool {
+        matches!(self.activity, Activity::Deleting)
     }
 }
 
@@ -368,9 +551,9 @@ mod tests {
     #[test]
     fn test_new_runtime_is_idle() {
         let runtime = ChatRuntime::new();
-        assert_eq!(runtime.state(), RuntimeState::Idle);
+        assert_eq!(runtime.state(), Activity::Idle);
         assert!(runtime.current_token().is_none());
-        assert!(!runtime.is_busy());
+        assert!(!matches!(runtime.activity(), Activity::Operation(_)));
         assert!(!runtime.is_closed());
     }
 
@@ -390,7 +573,7 @@ mod tests {
             OperationKind::Compact,
         ] {
             assert!(runtime.begin(&mut slot, 1, kind).is_none());
-            assert_eq!(runtime.state(), RuntimeState::Idle);
+            assert_eq!(runtime.state(), Activity::Idle);
             assert_eq!(runtime.generation, 0);
             assert!(runtime.current_token().is_none());
         }
@@ -405,8 +588,8 @@ mod tests {
         assert!(slot.is_none());
         assert_eq!(token.chat_id, 1);
         assert_eq!(token.generation, 1);
-        assert_eq!(runtime.state(), RuntimeState::Busy);
-        assert!(runtime.is_busy());
+        assert_eq!(runtime.state(), Activity::Operation(OperationKind::Copy));
+        assert!(matches!(runtime.activity(), Activity::Operation(_)));
     }
 
     #[test]
@@ -466,7 +649,7 @@ mod tests {
             assert!(!runtime.settle(&mut slot, wrong_kind, &mut returned));
             assert!(returned.is_some());
             assert!(slot.is_none());
-            assert!(runtime.is_busy());
+            assert!(matches!(runtime.activity(), Activity::Operation(_)));
             assert!(runtime.settle(&mut slot, token, &mut returned));
             assert_eq!(runtime.last_operation_kind(), Some(kind));
             assert!(slot.as_mut().unwrap().session_info().is_ok());
@@ -481,7 +664,7 @@ mod tests {
         let (token, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
         assert!(runtime.settle(&mut slot, token, &mut Some(session)));
         assert!(slot.is_some());
-        assert_eq!(runtime.state(), RuntimeState::Idle);
+        assert_eq!(runtime.state(), Activity::Idle);
         assert!(runtime.current_token().is_none());
         // The returned connection remains usable, not just present.
         assert!(slot.as_mut().unwrap().session_info().is_ok());
@@ -498,7 +681,7 @@ mod tests {
             .begin(&mut slot, 1, OperationKind::Statistics)
             .unwrap();
         assert!(!runtime.settle(&mut slot, token1, &mut None));
-        assert!(runtime.is_busy());
+        assert!(matches!(runtime.activity(), Activity::Operation(_)));
         assert_eq!(runtime.current_token(), Some(token2));
         assert!(slot.is_none());
         assert!(runtime.settle(&mut slot, token2, &mut Some(session)));
@@ -513,7 +696,7 @@ mod tests {
         assert!(runtime.settle(&mut slot, token, &mut Some(session)));
         assert!(!runtime.settle(&mut slot, token, &mut None));
         assert!(slot.as_mut().unwrap().session_info().is_ok());
-        assert_eq!(runtime.state(), RuntimeState::Idle);
+        assert_eq!(runtime.state(), Activity::Idle);
     }
 
     #[test]
@@ -525,7 +708,7 @@ mod tests {
         drop(session);
         assert!(runtime.settle(&mut slot, token, &mut None));
         assert!(runtime.is_closed());
-        assert!(!runtime.is_busy());
+        assert!(!matches!(runtime.activity(), Activity::Operation(_)));
         // Closed is enforced even if someone supplies another connection.
         slot = fixture.session();
         assert!(runtime.begin(&mut slot, 1, OperationKind::Copy).is_none());
@@ -553,8 +736,8 @@ mod tests {
         let (token2, session2) = runtime2.begin(&mut slot2, 2, OperationKind::Copy).unwrap();
         assert!(!runtime2.settle(&mut slot2, token1, &mut None));
         assert!(runtime1.settle(&mut slot1, token1, &mut Some(session1)));
-        assert!(!runtime1.is_busy());
-        assert!(runtime2.is_busy());
+        assert!(!matches!(runtime1.activity(), Activity::Operation(_)));
+        assert!(matches!(runtime2.activity(), Activity::Operation(_)));
         assert!(slot1.is_some());
         assert!(slot2.is_none());
         assert!(runtime2.settle(&mut slot2, token2, &mut Some(session2)));
@@ -569,10 +752,10 @@ mod tests {
             .begin(&mut slot, 1, OperationKind::Statistics)
             .unwrap();
         // Dismissal is UI-only; it cannot return the leased connection.
-        assert!(runtime.is_busy());
+        assert!(matches!(runtime.activity(), Activity::Operation(_)));
         assert!(slot.is_none());
         assert!(runtime.settle(&mut slot, token, &mut Some(session)));
-        assert!(!runtime.is_busy());
+        assert!(!matches!(runtime.activity(), Activity::Operation(_)));
         assert!(slot.is_some());
     }
 
@@ -590,10 +773,150 @@ mod tests {
         let mut obsolete_session = fixture.session();
         assert!(!runtime.settle(&mut slot, copy, &mut obsolete_session));
         assert!(obsolete_session.is_some());
-        assert!(runtime.is_busy());
+        assert!(matches!(runtime.activity(), Activity::Operation(_)));
         assert!(slot.is_none());
         assert_eq!(runtime.current_token(), Some(stats));
         assert!(runtime.settle(&mut slot, stats, &mut Some(session)));
         assert!(slot.as_mut().unwrap().session_info().is_ok());
+    }
+    /// SPI-056: Quit waits on the authoritative activity view. A readiness
+    /// check that completes while Quit is waiting returns the chat to idle so
+    /// the quit may proceed; the completion signal is the settle itself, not
+    /// a separate boolean.
+    #[test]
+    fn readiness_completing_while_quit_waits_settles_to_idle() {
+        let mut runtime = ChatRuntime::new();
+        assert!(runtime.begin_preparing());
+        assert!(
+            runtime.activity().is_active(),
+            "quit must wait while preparing"
+        );
+        runtime.settle_preparing();
+        assert!(
+            !runtime.activity().is_active(),
+            "readiness completion releases quit"
+        );
+        assert_eq!(runtime.activity(), Activity::Idle);
+        // A repeated/late settle cannot resurrect a completed preparation.
+        runtime.settle_preparing();
+        assert_eq!(runtime.activity(), Activity::Idle);
+    }
+
+    /// SPI-056: a stale streaming completion (an older run generation) is
+    /// rejected and cannot disturb the newer run; the newer run settles
+    /// normally.
+    #[test]
+    fn stale_streaming_completion_is_rejected() {
+        let mut runtime = ChatRuntime::new();
+        runtime.begin_preparing();
+        let first = runtime.begin_run().unwrap();
+        assert!(runtime.settle_run(first, false));
+        runtime.begin_preparing();
+        let second = runtime.begin_run().unwrap();
+        assert_ne!(first, second);
+        // The old completion arrives after the new run started: stale.
+        assert!(!runtime.settle_run(first, false));
+        assert!(runtime.activity().is_run());
+        assert!(runtime.settle_run(second, false));
+        assert_eq!(runtime.activity(), Activity::Idle);
+    }
+
+    /// SPI-056: a canceled/retried Stop request is idempotent: Stopping holds
+    /// until settlement, and a repeated or late request cannot corrupt the
+    /// activity state.
+    #[test]
+    fn stop_request_is_idempotent_until_settlement() {
+        let mut runtime = ChatRuntime::new();
+        runtime.begin_preparing();
+        let generation = runtime.begin_run().unwrap();
+        assert!(runtime.request_stop());
+        assert_eq!(runtime.activity(), Activity::Stopping);
+        // A repeated Stop while Stopping is a no-op, not a new transition.
+        assert!(!runtime.request_stop());
+        assert_eq!(runtime.activity(), Activity::Stopping);
+        assert!(runtime.settle_run(generation, false));
+        assert_eq!(runtime.activity(), Activity::Idle);
+        // A late Stop after settlement cannot re-enter Stopping.
+        assert!(!runtime.request_stop());
+        assert_eq!(runtime.activity(), Activity::Idle);
+    }
+
+    /// SPI-056: after a failed Stop settles the run, the chat is idle and a
+    /// fresh attempt (prepare + run + settle) works end to end.
+    #[test]
+    fn failed_stop_settles_and_a_new_attempt_can_run() {
+        let mut runtime = ChatRuntime::new();
+        runtime.begin_preparing();
+        let generation = runtime.begin_run().unwrap();
+        assert!(runtime.request_stop());
+        // Settlement with a usable connection returns to idle; the Stop
+        // outcome itself is UI state and the contract only owns activity.
+        assert!(runtime.settle_run(generation, false));
+        assert_eq!(runtime.activity(), Activity::Idle);
+        // Retry: a new preparation and run are accepted after the failure.
+        assert!(runtime.begin_preparing());
+        let retry = runtime.begin_run().unwrap();
+        assert!(runtime.settle_run(retry, false));
+        assert_eq!(runtime.activity(), Activity::Idle);
+    }
+
+    /// SPI-056: independent chats own independent runtimes; one chat's run
+    /// lifecycle never leaks into another chat's activity view.
+    #[test]
+    fn concurrent_independent_chats_keep_separate_activity() {
+        let mut runtime1 = ChatRuntime::new();
+        let mut runtime2 = ChatRuntime::new();
+        runtime1.begin_preparing();
+        let generation = runtime1.begin_run().unwrap();
+        assert!(runtime1.activity().is_run());
+        assert!(!runtime2.activity().is_active());
+        // Chat 2 prepares and runs while chat 1 is still running.
+        runtime2.begin_preparing();
+        let other = runtime2.begin_run().unwrap();
+        assert!(runtime1.activity().is_run());
+        assert!(runtime2.activity().is_run());
+        // Settling chat 1 leaves chat 2 untouched.
+        assert!(runtime1.settle_run(generation, false));
+        assert!(!runtime1.activity().is_run());
+        assert!(runtime2.activity().is_run());
+        assert!(runtime2.settle_run(other, false));
+        assert!(!runtime2.activity().is_run());
+    }
+
+    /// SPI-056: deletion and the project cascade never interrupt a live run
+    /// or session operation; they are accepted from idle/closed only.
+    #[test]
+    fn delete_and_project_closing_wait_for_live_activity() {
+        let fixture = Fixture::new();
+        let mut slot = fixture.session();
+        let mut runtime = ChatRuntime::new();
+        // A live run blocks both deletion and the project cascade.
+        runtime.begin_preparing();
+        let generation = runtime.begin_run().unwrap();
+        assert!(!runtime.begin_deleting());
+        assert!(!runtime.begin_project_closing());
+        assert!(runtime.settle_run(generation, false));
+        // A live session operation blocks both as well.
+        let (token, session) = runtime.begin(&mut slot, 1, OperationKind::Copy).unwrap();
+        assert!(!runtime.begin_deleting());
+        assert!(!runtime.begin_project_closing());
+        assert!(runtime.settle(&mut slot, token, &mut Some(session)));
+        // Idle accepts deletion; ending it restores idle.
+        assert!(runtime.begin_deleting());
+        assert!(runtime.is_deleting());
+        runtime.end_deleting();
+        assert_eq!(runtime.activity(), Activity::Idle);
+        // Idle accepts the project cascade; ending it restores idle.
+        assert!(runtime.begin_project_closing());
+        runtime.end_project_closing();
+        assert_eq!(runtime.activity(), Activity::Idle);
+        // A closed chat (writer already reaped) may still be trashed/cascaded.
+        runtime.mark_closed();
+        assert!(runtime.begin_deleting());
+        runtime.end_deleting();
+        runtime.mark_closed();
+        assert!(runtime.begin_project_closing());
+        runtime.end_project_closing();
+        assert_eq!(runtime.activity(), Activity::Idle);
     }
 }

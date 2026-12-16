@@ -171,7 +171,11 @@ impl RootView {
         if chat.history_key.as_ref() != Some(&key) {
             return;
         }
-        chat.deleting = true;
+        // The busy recheck above guarantees an idle/closed chat; deletion now
+        // owns the runtime until it settles or the chat is removed.
+        if !chat.chat_runtime.begin_deleting() {
+            return;
+        }
         chat.session_notice = None;
         let sessions: Vec<_> = self
             .chats
@@ -220,8 +224,9 @@ impl RootView {
                         .flatten()
                         .filter(|c| c.history_key.as_ref() == Some(&key))
                     {
-                        chat.deleting = false;
-                        chat.connection_lost = true;
+                        // The idle writer was reaped for the failed attempt;
+                        // the chat stays in the IDE but requires recovery.
+                        chat.chat_runtime.mark_closed();
                         chat.delete_failed = true;
                         chat.session_notice = Some("Could not move the session to macOS Trash. The chat has not been removed from the IDE; no deletion success was reported. Check history/storage permissions and retry, or cancel. Its idle Pi writer was closed for a failed Trash attempt; restart the IDE to resume sending.".into());
                     }
@@ -256,7 +261,8 @@ impl RootView {
         if chat.history_key.is_some() || chat.is_busy() {
             return;
         }
-        chat.deleting = true;
+        // Not busy per the recheck above; deletion owns the draft-removal slot.
+        chat.chat_runtime.begin_deleting();
         chat.session_notice = None;
         let session = chat.session.take();
         // Exclude the pending deletion from all snapshots. Persist it before
@@ -292,7 +298,7 @@ impl RootView {
                 } else {
                     if let Some(chat) = this.chats.get_mut(&project)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id)) {
-                        chat.deleting = false;
+                        chat.chat_runtime.end_deleting();
                         chat.session_notice = Some("Could not save draft deletion. The draft has not been removed. Check app-state storage permissions and free space, then retry or cancel.".into());
                     }
                     dialog.pending = false;

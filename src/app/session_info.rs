@@ -32,7 +32,7 @@ impl RootView {
         else {
             return;
         };
-        if chat.is_busy() || chat.session.is_none() || chat.connection_lost {
+        if chat.is_busy() || chat.session.is_none() || chat.chat_runtime.is_closed() {
             return;
         }
         let name = chat.title.clone();

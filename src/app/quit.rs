@@ -1,6 +1,6 @@
 //! SPI-025: one quit guard for menu/keyboard, native termination and close.
 //! This runs before App::quit: GPUI's on_app_quit is cleanup, not a veto hook.
-use super::chat_runtime::OperationKind;
+use super::chat_runtime::{Activity, OperationKind};
 use super::*;
 use std::time::Duration;
 
@@ -34,7 +34,10 @@ impl RootView {
                     chats
                         .iter()
                         .filter(|chat| {
-                            chat.closing_for_project_delete || chat.chat_runtime.is_busy()
+                            matches!(
+                                chat.chat_runtime.activity(),
+                                Activity::ProjectClosing | Activity::Operation(_)
+                            )
                         })
                         .map(|chat| (path.clone(), chat.id))
                 })
@@ -108,7 +111,7 @@ impl RootView {
                 self.chats
                     .get(path)
                     .and_then(|chats| chats.iter().find(|c| c.id == *id))
-                    .is_some_and(|chat| chat.deleting)
+                    .is_some_and(|chat| chat.chat_runtime.activity() == Activity::Deleting)
             })
             .cloned()
             .collect();
@@ -145,10 +148,13 @@ impl RootView {
                                 failures.push(format!("Chat {} ({})", id + 1, path.display()));
                                 continue;
                             };
-                            if chat.checking_pi
-                                || chat.deleting
-                                || chat.closing_for_project_delete
-                                || chat.chat_runtime.is_busy()
+                            // Two-tier quit check. Non-run exclusive activity
+                            // (preparation, session operation, deletion, project
+                            // cascade) is pending-only. Run activity must fall
+                            // through to the run-state checks below so a failed
+                            // stop is detected and the stop is re-sent.
+                            if chat.chat_runtime.activity().is_active()
+                                && !chat.chat_runtime.activity().is_run()
                             {
                                 pending.push(label.clone());
                                 continue;
@@ -159,17 +165,17 @@ impl RootView {
                                 // refresh and binding (or an honest failure) have
                                 // returned to the UI. Uncertain forks close their
                                 // connection; keep the recovery notice reachable.
-                                if chat.connection_lost {
+                                if chat.chat_runtime.is_closed() {
                                     failures.push(format!(
                                         "{label} — Could not confirm the {}. Stay Open to see recovery details.", chat.chat_runtime.last_operation_kind().map_or("session operation", OperationKind::label)
                                     ));
                                 }
                                 continue;
                             }
-                            if chat.run_state == RunState::Running {
+                            if chat.chat_runtime.activity() == Activity::Running {
                                 request_stop(chat);
                             }
-                            if chat.run_state.is_active() {
+                            if chat.chat_runtime.activity().is_run() {
                                 pending.push(label.clone());
                                 if chat
                                     .stop
@@ -233,20 +239,26 @@ impl RootView {
             .values()
             .flatten()
             .any(|chat| chat.chat_runtime.operation_kind() == Some(OperationKind::Rename));
-        let deleting = self.chats.values().flatten().any(|chat| chat.deleting);
-        let forking = self
+        let deleting = self
             .chats
             .values()
             .flatten()
-            .any(|chat| chat.closing_for_project_delete || chat.chat_runtime.is_busy());
+            .any(|chat| chat.chat_runtime.activity() == Activity::Deleting);
+        let forking = self.chats.values().flatten().any(|chat| {
+            matches!(
+                chat.chat_runtime.activity(),
+                Activity::ProjectClosing | Activity::Operation(_)
+            )
+        });
         let operation = self
             .chats
             .values()
             .flatten()
             .find(|chat| {
-                chat.closing_for_project_delete
-                    || chat.chat_runtime.is_busy()
-                    || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
+                matches!(
+                    chat.chat_runtime.activity(),
+                    Activity::ProjectClosing | Activity::Operation(_)
+                ) || dialog.fork_targets.iter().any(|(_, id)| *id == chat.id)
             })
             .map_or("session operation", |chat| {
                 chat.chat_runtime
@@ -383,12 +395,11 @@ impl RootView {
 }
 
 fn request_stop(chat: &mut Chat) {
-    if chat.run_state == RunState::Running {
-        chat.run_state = RunState::Stopping;
+    if chat.chat_runtime.request_stop() {
         if let Some(stop) = &chat.stop {
             stop.request();
         }
-    } else if chat.run_state == RunState::Stopping
+    } else if chat.chat_runtime.activity() == Activity::Stopping
         && let Some(stop) = &chat.stop
         && stop.outcome() == StopOutcome::Failed
     {

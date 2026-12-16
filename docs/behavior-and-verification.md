@@ -1431,3 +1431,64 @@ packaged-runtime success. The 10 ignored behavior checks require a real locally
 installed Pi and are never run by the gate; they remain explicit gaps. Real-Pi
 and native/VoiceOver evidence is recorded separately (see the SPI-051 release
 report above) and is never substituted by a scripted CI pass.
+
+## SPI-056: authoritative chat activity contract
+
+`Chat.chat_runtime` (in `src/app/chat_runtime.rs`) is the single authoritative
+source of a chat's activity. Every consumer reads and transitions activity
+through this contract; no parallel booleans (`checking_pi`, `deleting`,
+`closing_for_project_delete`, `connection_lost`) or enums (`RunState`) remain.
+
+```
+                 ┌────────────────────────────────────────────────┐
+                 │              Chat.chat_runtime                │
+                 │                                                │
+  Send press ───▶│ begin_preparing ──▶ Preparing                  │
+                 │   │ settle_preparing      │ begin_run          │
+                 │   │                       ▼                    │
+                 │   │                    Running ◀── request_stop│
+                 │   │                       │        │          │
+                 │   │                       ▼        ▼          │
+                 │   │                    (settle_run) Stopping  │
+                 │   │                       │                   │
+                 │   ▼                       ▼                   │
+                 │  Idle ◀──────────────── Idle/Stopping         │
+                 │   │                                           │
+                 │   │ begin / settle (token-checked)            │
+                 │   ▼                                           │
+                 │  Operation(kind) ── settle ──▶ Idle | Closed  │
+                 │                                                │
+                 │  begin_deleting / end_deleting   (Idle|Closed) │
+                 │  begin_project_closing / end_project_closing   │
+                 │                                  (Idle|Closed) │
+                 │  mark_closed (writer reaped) ──▶ Closed       │
+                 └────────────────────────────────────────────────┘
+```
+
+**Invariants**
+
+1. **One source of truth.** `Chat::is_busy()` delegates to
+   `chat_runtime.activity().is_active()`; send/stop guidance, the sidebar
+   activity label, quit gating, and deletion gating all derive from the same
+   `Activity` view. `Idle` and `Closed` are not busy.
+2. **Token/generation-checked transitions.** Session operations settle with an
+   `OperationToken` (chat id + generation + kind); runs settle with a run
+   `generation`. A stale or foreign settlement is rejected and cannot disturb
+   a newer attempt (stale streaming completion, delayed completion after chat
+   switch, rejected stale tokens).
+3. **Snapshots are immutable per attempt.** Prompt/model/thinking/cwd captured
+   at Send press are held by the attempt, not by mutable chat fields; a later
+   selection change cannot alter an in-flight run.
+4. **Deletion never interrupts live activity.** `begin_deleting` /
+   `begin_project_closing` are accepted from `Idle` or `Closed` only; a live
+   run or session operation must settle first. `Closed` (writer already reaped)
+   may still be trashed or cascaded.
+5. **Bounded mailbox / per-chat updates.** The runtime keeps the bounded
+   latest-snapshot mailbox and per-chat/turn-serial update checks; runtime
+   settlement applies to the chat identified by the token, never to whichever
+   chat is currently selected.
+6. **Recovery-notice fields are not activity sources.** `delete_failed` and
+   `rename_unconfirmed` record that recovery is required; they never duplicate
+   activity. A reaped connection is represented solely by `Activity::Closed`.
+7. **UI editing/navigation state stays separate.** Drafts, focus, selection,
+   and dialogs are owned by the view and are never written by the runtime.
