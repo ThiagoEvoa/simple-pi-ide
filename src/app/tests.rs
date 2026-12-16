@@ -907,3 +907,106 @@ async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAp
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
+
+/// Exercise the real Quit/Stay Open callbacks and the waiting task's next tick.
+/// Only the run lifecycle is controlled, as in the deletion tests above; no Pi
+/// process or stop-confirmation protocol is simulated by this test.
+#[gpui::test]
+async fn canceled_quit_releases_the_loop_without_disturbing_the_run(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    let state = fixture.root().join("state");
+    let launch = PiLaunch::isolated(vec![
+        (
+            "PATH".into(),
+            fixture.root().join("no-tools").into_os_string(),
+        ),
+        ("HOME".into(), fixture.root().join("home").into_os_string()),
+        (
+            "PI_CODING_AGENT_DIR".into(),
+            fixture.root().join("agent").into_os_string(),
+        ),
+    ]);
+    let task = cx.update(|cx| open_main_window_with_pi(&state, launch, cx));
+    let window = task.await.unwrap();
+    let mut vctx = VisualTestContext::from_window(*window, cx);
+    settle(cx, &mut vctx);
+    click(&mut vctx, "new-chat-project-chat");
+    settle(cx, &mut vctx);
+    let generation = window
+        .update(cx, |root, _, cx| {
+            let chat = root.chats.values_mut().next().unwrap().first_mut().unwrap();
+            assert!(chat.chat_runtime.begin_preparing());
+            let generation = chat.chat_runtime.begin_run().unwrap();
+            cx.notify();
+            generation
+        })
+        .unwrap();
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-q");
+    settle(cx, &mut vctx);
+    vctx.simulate_keystrokes("tab tab enter");
+    settle(cx, &mut vctx);
+    assert!(tree(cx, *window).contains("Stopping runs — waiting for every chat to confirm."));
+    let waiting_generation = window
+        .update(cx, |root, _, _| {
+            assert_eq!(
+                root.chats.values().next().unwrap()[0]
+                    .chat_runtime
+                    .activity(),
+                chat_runtime::Activity::Stopping
+            );
+            root.quit_generation
+        })
+        .unwrap();
+    vctx.simulate_keystrokes("tab enter");
+    settle(cx, &mut vctx);
+    window
+        .update(cx, |root, _, _| {
+            assert!(root.quit_dialog.is_none());
+            assert_ne!(
+                root.quit_generation, waiting_generation,
+                "Stay Open invalidates the waiting quit task"
+            );
+            assert_eq!(
+                root.chats.values().next().unwrap()[0]
+                    .chat_runtime
+                    .activity(),
+                chat_runtime::Activity::Stopping
+            );
+        })
+        .unwrap();
+    // Wake the actual pending quit task after cancellation. It must exit before
+    // touching the dismissed dialog; the run must remain unsettled and editable.
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    settle(cx, &mut vctx);
+    assert!(!tree(cx, *window).contains("Quit Simple Pi IDE?"));
+    click(&mut vctx, "chat-composer");
+    vctx.simulate_input("draft after canceled quit");
+    settle(cx, &mut vctx);
+    assert!(contains_text(
+        &tree(cx, *window),
+        "draft after canceled quit"
+    ));
+    window
+        .update(cx, |root, _, cx| {
+            let chat = root.chats.values_mut().next().unwrap().first_mut().unwrap();
+            assert_eq!(
+                chat.chat_runtime.activity(),
+                chat_runtime::Activity::Stopping
+            );
+            assert!(chat.chat_runtime.settle_run(generation, false));
+            cx.notify();
+        })
+        .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_millis(50));
+    settle(cx, &mut vctx);
+    assert!(vctx.debug_bounds("send-message").is_some());
+    assert!(contains_text(
+        &tree(cx, *window),
+        "draft after canceled quit"
+    ));
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+    cx.run_until_parked();
+}
