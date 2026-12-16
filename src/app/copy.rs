@@ -48,7 +48,7 @@ impl RootView {
             // A failed read must not leave a potentially desynchronized stream
             // available to future Sends. Reap only this owned child off-thread.
             let session = if result.is_err() {
-                drop(session);
+                session.close();
                 None
             } else {
                 Some(session)

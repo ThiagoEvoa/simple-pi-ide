@@ -178,8 +178,10 @@ impl RootView {
             }
         }
         let targets = keys.clone();
+        let cleanup_checks = self.pi_checks.clone();
         let deleting = cx.background_spawn(async move {
-            drop(sessions); // Reap idle writers before any history can move.
+            drop(sessions);
+            cleanup_checks.wait_for_cleanup(); // Reap idle writers before any history can move.
             let mut moved = Vec::new();
             // Validate the entire batch before its first destructive action.
             if targets

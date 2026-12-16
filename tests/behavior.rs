@@ -11045,12 +11045,9 @@ async fn spi053_copy_without_session_keeps_chat_available(cx: &mut TestAppContex
             sentinel
         );
     }
-    spi045_slash(cx, &mut vctx, "/quit");
-    assert!(
-        vctx.debug_bounds("quit-dialog").is_none(),
-        "no phantom activity may require a quit guard"
-    );
     // Sending a fresh draft must not be disabled by a failed acquisition.
+    // Test this before Quit: child shutdown is now irreversible even when the
+    // test platform's final native termination is a no-op.
     spi030_click(cx, &mut vctx, "chat-composer");
     vctx.simulate_input("SPI053 usable after session-less copy");
     spi030_click(cx, &mut vctx, "send-message");
@@ -11065,6 +11062,11 @@ async fn spi053_copy_without_session_keeps_chat_available(cx: &mut TestAppContex
     let inbox: serde_json::Value =
         serde_json::from_slice(&std::fs::read(fixture.root().join("inbox.json")).unwrap()).unwrap();
     assert_eq!(inbox["message"], "SPI053 usable after session-less copy");
+    spi045_slash(cx, &mut vctx, "/quit");
+    let texts = read_a11y_texts(cx, *window);
+    assert!(texts.iter().any(|text| text == "Closing Simple Pi IDE"));
+    assert!(!texts.iter().any(|text| text == "Stop Runs and Quit"),
+        "no phantom activity may require a quit guard");
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
@@ -11485,8 +11487,9 @@ async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut 
     // Activation is the same user-facing path as the menu quit.
     vctx.simulate_keystrokes("enter");
     settle_for_a11y(cx, &mut vctx);
-    // The command draft is consumed and the chooser resets.
-    assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
+    // Quit enters an irreversible asynchronous child-cleanup phase rather
+    // than exposing an editable composer behind a no-op test-platform quit.
+    assert!(read_a11y_texts(cx, *window).iter().any(|text| text == "Closing Simple Pi IDE"));
     assert!(
         vctx.debug_bounds("slash-chooser").is_none(),
         "the chooser must reset after activating /quit"
@@ -11496,12 +11499,11 @@ async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut 
         !fixture.root().join("inbox.json").exists(),
         "the /quit draft must never reach the Pi boundary"
     );
-    // The idle quit settled inside the harness (the platform quit is a no-op
-    // here) and the production window remains intact and usable.
-    assert!(
-        vctx.debug_bounds("chat-composer").is_some(),
-        "the app must remain usable after an idle /quit"
-    );
+    // The platform quit is a no-op here. Production has already closed the
+    // window-owned child registry and must not offer Stay Open / Send again.
+    assert!(read_a11y_texts(cx, *window).iter().any(|text| text == "Closing Simple Pi IDE"));
+    let drafts = std::fs::read_to_string(fixture.root().join("state/drafts.json")).unwrap();
+    assert!(!drafts.contains("/quit"), "the command draft must be consumed");
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
@@ -13020,6 +13022,7 @@ async fn spi054_pending_navigation_is_exclusive_after_dismissal_and_quit_waits(
             .any(|t| t.contains("Deletion blocked:"))
     );
     spi030_click(cx, &mut vctx, "close-delete");
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "navigation retained draft", 25);
     vctx.simulate_keystrokes("cmd-q");
     settle_for_a11y(cx, &mut vctx);
     spi053_click_quit(cx, &mut vctx, "Stop Runs and Quit");
@@ -13037,8 +13040,11 @@ async fn spi054_pending_navigation_is_exclusive_after_dismissal_and_quit_waits(
             .iter()
             .any(|t| t.contains("Could not confirm"))
     );
-    spi053_click_quit(cx, &mut vctx, "Stay Open");
-    assert_composer_text_and_caret(cx, &mut vctx, &window, "navigation retained draft", 25);
+    // Settlement has now committed Quit. The scripted platform does not
+    // terminate, but it must not offer a fake Stay Open after children close.
+    assert!(read_a11y_texts(cx, *window).iter().any(|text| text == "Closing Simple Pi IDE"));
+    // Saved-session drafts are memory-only; their preservation was checked
+    // before committing Quit, rather than inventing a persistence contract.
     assert_eq!(std::fs::read(&history).unwrap(), original);
     assert!(
         std::fs::read_to_string(fixture.root().join("tree-leaf"))

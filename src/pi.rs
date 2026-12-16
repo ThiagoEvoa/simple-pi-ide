@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -19,6 +19,9 @@ use serde_json::{Value, json};
 use crate::session_association::SessionIdentity;
 
 mod catalog;
+mod children;
+use children::PiProcess;
+pub(crate) use children::PiChecks;
 mod fork;
 mod resume;
 mod tree;
@@ -132,11 +135,13 @@ impl PiLaunch {
                 .open(&run.cwd, &run.checks, true)
                 .map_err(PreparationFailure::without_catalog)?,
         };
-        session.selections = Some(
-            session
-                .read_selections(deadline)
-                .map_err(PreparationFailure::without_catalog)?,
-        );
+        session.selections = Some(match session.read_selections(deadline) {
+            Ok(selections) => selections,
+            Err(error) => {
+                session.close();
+                return Err(PreparationFailure::without_catalog(error));
+            }
+        });
         let applied = (|| {
             if let Some(model) = model {
                 session.select_model(model, deadline)?;
@@ -150,12 +155,16 @@ impl PiLaunch {
             // Rejection preserves the validated alternatives and an existing
             // conversation, but never submits this prompt with a substitute.
             let selections = session.selections.clone();
-            let retained = (had_session
+            let retained = if had_session
                 && matches!(
                     error,
                     Readiness::ProviderUnavailable | Readiness::ThinkingUnavailable
-                ))
-            .then(|| Box::new(session));
+                ) {
+                Some(Box::new(session))
+            } else {
+                session.close();
+                None
+            };
             return Err(Box::new(PreparationFailure {
                 session: retained,
                 selections,
@@ -169,8 +178,10 @@ impl PiLaunch {
     /// reserves a writer slot. The temporary, window-owned child is reaped on
     /// return; Send opens and validates its own actual conversation again.
     pub(crate) fn inspect(&self, cwd: &Path, checks: &PiChecks) -> Result<PiSelections, Readiness> {
-        self.open(cwd, checks, false)?
-            .read_selections(Instant::now() + Duration::from_secs(15))
+        let mut session = self.open(cwd, checks, false)?;
+        let result = session.read_selections(Instant::now() + Duration::from_secs(15));
+        session.close();
+        result
     }
 
     /// Discover thinking support for a future model in a disposable child,
@@ -183,9 +194,13 @@ impl PiLaunch {
     ) -> Result<PiSelections, Readiness> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let mut session = self.open(cwd, checks, false)?;
-        session.selections = Some(session.read_selections(deadline)?);
-        session.select_model(model, deadline)?;
-        Ok(session.selections().clone())
+        let result = (|| {
+            session.selections = Some(session.read_selections(deadline)?);
+            session.select_model(model, deadline)?;
+            Ok(session.selections().clone())
+        })();
+        session.close();
+        result
     }
 
     fn open(
@@ -243,20 +258,16 @@ impl PiLaunch {
             command.arg("--extension").arg(extension);
         }
         self.configure_command(&mut command);
-        // Spawn and register under the same lock as shutdown. Once closing
-        // begins, a queued background task cannot start another child.
-        let mut state = checks.state();
-        if state.closed {
-            return Err(Readiness::CheckFailed);
-        }
-        let Ok(mut child) = command.spawn() else {
-            return Err(Readiness::CannotLaunchPi);
-        };
-        let stdout = child.stdout.take().expect("piped stdout");
-        let stdin = child.stdin.take().expect("piped stdin");
-        let id = child.id();
-        state.children.insert(id, child);
-        drop(state);
+        let (process, stdin, stdout) =
+            checks.spawn(&mut command, cwd, persistent).map_err(|_| {
+                if checks.is_closed() {
+                    Readiness::CheckFailed
+                } else {
+                    Readiness::CannotLaunchPi
+                }
+            })?;
+        let stdin = stdin.ok_or(Readiness::CheckFailed)?;
+        let stdout = stdout.ok_or(Readiness::CheckFailed)?;
         let session = PiSession {
             stdin,
             stdout,
@@ -269,12 +280,10 @@ impl PiLaunch {
             history_key: None,
             session_name: None,
             resumed: false,
-            process: PiProcess {
-                checks: checks.clone(),
-                id,
-            },
+            process,
         };
         if set_nonblocking(&session.stdout).is_err() || set_nonblocking(&session.stdin).is_err() {
+            session.close();
             return Err(Readiness::CheckFailed);
         }
         Ok(session)
@@ -404,6 +413,14 @@ const MAX_RECORD: usize = 4 * 1024 * 1024;
 const MAX_TRANSCRIPT_TURN: usize = 8 * 1024 * 1024;
 
 impl PiSession {
+    /// Explicit background-only close barrier for uncertain operations/deletion.
+    /// Drop alone schedules safe cleanup and never stalls the foreground.
+    pub(crate) fn close(self) {
+        let completion = self.process.completion_handle();
+        drop(self);
+        completion.wait();
+    }
+
     /// The idle conversation is exclusively owned by this background task.
     /// A successful RPC alone is insufficient: use Pi's confirmed state and
     /// identity, never an optimistic local title or a direct JSONL rewrite.
@@ -1179,7 +1196,7 @@ impl PiSession {
         };
         // Retained conversations must use the same guard as first launches.
         // Future resume/fork/clone callers cannot run without a cwd claim.
-        let guarded = self.cwd == run.cwd && Arc::ptr_eq(&self.process.checks.0, &run.checks.0);
+        let guarded = self.cwd == run.cwd && self.process.checks.same_window(&run.checks);
         if let Err(error) = if guarded {
             self.run_inner(prompt, &mut result, stop, &mut progress)
         } else {
@@ -1843,21 +1860,6 @@ pub(crate) fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
     ))
 }
 
-/// Window-owned Pi children. The lock protects spawn/registration and
-/// the complete terminate/wait operation, not RPC I/O. Shutdown thus also waits
-/// for any normal cleanup already in progress, without a PID-only kill race.
-#[derive(Clone, Default)]
-pub(crate) struct PiChecks(Arc<Mutex<CheckState>>);
-
-#[derive(Default)]
-struct CheckState {
-    closed: bool,
-    children: HashMap<u32, Child>,
-    // Pending readiness counts as active, before any child can be spawned.
-    runs: HashMap<u64, PathBuf>,
-    next_run: u64,
-}
-
 /// RAII ownership of one active IDE turn (readiness through agent_settled,
 /// or until a failed child's termination/reap). Idle RPC sessions own no claim.
 /// Runtime-only: no stale on-disk markers survive app termination.
@@ -1869,7 +1871,7 @@ pub(crate) struct PiRun {
 
 impl Drop for PiRun {
     fn drop(&mut self) {
-        self.checks.state().runs.remove(&self.id);
+        self.checks.release_run(self.id);
     }
 }
 
@@ -1971,93 +1973,127 @@ impl StopControl {
     }
 }
 
-impl PiChecks {
-    fn state(&self) -> MutexGuard<'_, CheckState> {
-        self.0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    /// Check and reserve atomically, on the background executor. `None`
-    /// requires visible Continue/Cancel; only explicit Continue may override.
-    /// Use the effective directory, never a project/repository or isolation flag:
-    /// resumed/forked/cloned chats can share even an isolated source worktree.
-    pub(crate) fn claim_run(
-        &self,
-        cwd: &Path,
-        allow_concurrent: bool,
-    ) -> Result<Option<PiRun>, Readiness> {
-        if !cwd.is_absolute() {
-            return Err(Readiness::WorkingFolderUnavailable);
-        }
-        let cwd = cwd
-            .canonicalize()
-            .ok()
-            .filter(|path| path.is_dir())
-            .ok_or(Readiness::WorkingFolderUnavailable)?;
-        let mut state = self.state();
-        if state.closed {
-            return Err(Readiness::CheckFailed);
-        }
-        if !allow_concurrent && state.runs.values().any(|active| active == &cwd) {
-            return Ok(None);
-        }
-        let id = state.next_run;
-        state.next_run += 1;
-        state.runs.insert(id, cwd.clone());
-        Ok(Some(PiRun {
-            checks: self.clone(),
-            cwd,
-            id,
-        }))
-    }
-
-    pub(crate) fn is_closed(&self) -> bool {
-        self.state().closed
-    }
-
-    pub(crate) fn shutdown(&self) {
-        let mut state = self.state();
-        state.closed = true;
-        for (_, mut child) in state.children.drain() {
-            // Normal close must finish ownership before the platform exits.
-            // Kill only our Child handles; never signal a process name/group.
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-        state.runs.clear();
-    }
-}
-
-struct PiProcess {
-    checks: PiChecks,
-    id: u32,
-}
-
-impl Drop for PiProcess {
-    fn drop(&mut self) {
-        let mut state = self.checks.state();
-        let Some(mut child) = state.children.remove(&self.id) else {
-            return; // Window shutdown already killed and waited for this child.
-        };
-        // stdin is dropped by the caller before this guard. Allow Pi's normal
-        // EOF shutdown, then forcibly end a stalled startup/check. Keep the
-        // lock until wait completes so window shutdown cannot outrun cleanup.
-        let deadline = Instant::now() + Duration::from_secs(1);
-        while Instant::now() < deadline {
-            if matches!(child.try_wait(), Ok(Some(_))) {
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-}
-
 #[cfg(test)]
 mod run_guard_tests {
     use super::*;
+
+    #[test]
+    fn spi057_slow_eof_does_not_block_foreground_status() {
+        let folder = Folder::new();
+        let checks = PiChecks::default();
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi057_child.py"
+            ))
+            .arg(&folder.0)
+            .arg("slow")
+            .stdin(Stdio::piped());
+        let (process, stdin, _) = checks.spawn(&mut command, &folder.0, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !folder.0.join("started").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let cleanup = std::thread::spawn(move || {
+            drop(stdin);
+            drop(process);
+        });
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !folder.0.join("eof").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        let started = Instant::now();
+        assert!(!checks.is_closed());
+        let elapsed = started.elapsed();
+        std::fs::write(folder.0.join("release"), "").unwrap();
+        cleanup.join().unwrap();
+        checks.shutdown();
+        assert!(
+            elapsed < Duration::from_millis(200),
+            "foreground status blocked for {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn spi057_unrelated_chat_streams_while_slow_child_is_reaping() {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = Folder::new();
+        let slow = folder.0.join("slow");
+        std::fs::create_dir(&slow).unwrap();
+        let bin = folder.0.join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let pi = bin.join("pi");
+        std::fs::write(&pi, include_str!("../tests/support/spi057_stream.py")).unwrap();
+        std::fs::set_permissions(&pi, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let checks = PiChecks::default();
+        let launch = PiLaunch::isolated(vec![
+            ("PATH".into(), bin.into_os_string()),
+            ("HOME".into(), folder.0.clone().into_os_string()),
+        ]);
+        let cwd = folder.0.canonicalize().unwrap();
+        let run = checks.claim_run(&cwd, false).ok().unwrap().unwrap();
+        let mut session = launch
+            .open(&cwd, &checks, true)
+            .unwrap_or_else(|_| panic!("open fixture"));
+        let mut command = Command::new("/usr/bin/python3");
+        command
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/support/spi057_child.py"
+            ))
+            .arg(&slow)
+            .arg("slow")
+            .stdin(Stdio::piped());
+        let (process, stdin, _) = checks.spawn(&mut command, &slow, true).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !slow.join("started").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(stdin);
+        while !slow.join("eof").exists() {
+            assert!(Instant::now() < deadline);
+            std::thread::yield_now();
+        }
+        drop(process);
+        let (updates, receiver) = std::sync::mpsc::channel();
+        let streaming = std::thread::spawn(move || {
+            let result = session.run("local fixture only", &run, None, |entries| {
+                updates.send(entries.to_vec()).unwrap();
+            });
+            session.close();
+            result
+        });
+        // Same status access used in foreground update closures, interleaved
+        // with actual production transport snapshots from the unrelated chat.
+        let mut observed = Vec::new();
+        loop {
+            match receiver.recv_timeout(Duration::from_millis(500)) {
+                Ok(entries) => {
+                    let start = Instant::now();
+                    assert!(!checks.is_closed());
+                    assert!(start.elapsed() < Duration::from_millis(200));
+                    observed = entries;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    checks.shutdown();
+                    let _ = streaming.join();
+                    panic!("unrelated stream stalled during slow-child cleanup");
+                }
+            }
+        }
+        let result = streaming.join().unwrap();
+        assert!(result.accepted && result.usable && result.error.is_none());
+        assert!(observed.iter().any(|entry| matches!(entry,
+            TranscriptEntry::Text(text) if text == "unrelated chat streams")));
+        std::fs::write(slow.join("release"), "").unwrap();
+        checks.wait_for_cleanup();
+        checks.shutdown();
+    }
 
     #[test]
     fn concurrent_pi_launches_all_prepare_the_bundled_tree_extension() {

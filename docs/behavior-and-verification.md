@@ -1492,3 +1492,104 @@ through this contract; no parallel booleans (`checking_pi`, `deleting`,
    activity. A reaped connection is represented solely by `Activity::Closed`.
 7. **UI editing/navigation state stays separate.** Drafts, focus, selection,
    and dialogs are owned by the view and are never written by the runtime.
+
+## SPI-057: child ownership and asynchronous shutdown
+
+`src/pi/children.rs` owns the window's child registry and reaper. Compared with
+one cleanup thread per child (unbounded during rapid discovery), one worker per
+window polls all cleanup handles together. Unlike simply removing a child and
+unlocking before waiting, its registry entry survives ownership transfer:
+
+| State | Registry / authority | Completion |
+| --- | --- | --- |
+| Registered | Entry holds the `Child` | Pending |
+| Cleanup queued | Entry holds `Child`, cleanup requested | Pending |
+| Cleanup in progress | Entry stays present; single reaper holds `Child` | Pending |
+| Fully reaped | `Child::try_wait` returned `Some(ExitStatus)`; entry removed | Exit status retained by completion handle |
+
+Child/run keys are window-local monotonic IDs, **not PIDs**. No process-name,
+process-group or descendant killing is used. Already-exited children are reaped
+without signalling. Dropping session pipes requests EOF, and dropping its guard
+only queues cleanup. The worker allows one second of EOF grace, then calls
+`Child::kill` and polls until the owned handle has actually been waited for.
+Shutdown may skip grace; a successful kill alone never publishes completion.
+The worker exits when drained, and retains the registry independently of the
+root view while cleanup remains. There is at most one active reaper per window,
+not one worker per stream token or cleanup request.
+
+### Synchronization and reservations
+
+- `PiChecks::is_closed` is an atomic load; foreground status does not take the
+  registry mutex. Runtime/chat activity remains the SPI-056 UI-owned contract.
+- The registry lock serializes spawn/registration, closure, cleanup requests,
+  ownership transfer and completion publication. No registry lock spans child
+  polling, kill, sleep, RPC, or a completion wait. Spawn itself stays inside the
+  registration transaction: shutdown either includes the child or rejects it.
+- Lock order is **registry → completion status** when publishing a reap.
+  Completion waiters hold only the completion lock (released by the condition
+  variable), never acquire the registry while holding it, and perform no UI
+  callbacks. Registry-barrier waits also release their mutex while waiting.
+- Run tokens released during uncertain writer cleanup retain their canonical
+  effective-cwd claims until reap. The cleaning writer itself also reserves its
+  canonical cwd (including aliases). Read-only preview/catalog children never
+  create writer reservations. Explicit Continue retains the existing permission
+  to override a cwd warning; no new implicit concurrency is introduced.
+- Background readiness failures, unusable turns and uncertain mutations use
+  `PiSession::close` to settle only after reaping. Single-session, unsent-draft
+  and project deletion wait for cleanup even when a failed session's slot is
+  already empty. That conservative deletion barrier may wait for unrelated
+  cleanup, but does not close unrelated live chats or block their UI/streaming.
+
+### Quit, teardown and failures
+
+After existing Stop/operation confirmation, Quit and native window-close begin
+closure on the foreground, await `shutdown` on GPUI's background executor, and
+only then allow AppKit termination. The UI shows an irreversible closing phase;
+Stay Open remains available **before** committing this phase, not after. The
+awaiting task retains its barrier even if the root entity disappears.
+`on_app_quit` repeats the barrier in background cleanup and flushes drafts;
+RootView Drop/window-closed fallback only queues shutdown. GPUI 0.3's will-quit
+hook has a 200 ms timeout, so it is not the normal child-termination gate.
+Abrupt OS/process termination cannot be made graceful by Drop.
+
+Spawn failure creates no child record. Pipe/setup failures retain an owning
+guard. Failed kill or wait retains the actual `Child`, registry entry and cwd
+claim; the worker retries and shutdown/deletion remains pending rather than
+claiming success or forgetting a possible writer. A wait error does not permit
+signalling a possibly recycled PID; kill is attempted only after `try_wait`
+confirms the owned child is still running. A worker-start failure keeps
+pending ownership, reports a sanitized diagnostic, and subsequent cleanup or
+shutdown requests retry starting the worker. Persistent OS failure deliberately
+prevents completion; it is not converted into a successful close. Multiple
+cleanup/shutdown callers share the same reaped result, never double-waiting.
+
+### Verification and limits
+
+- `cargo test --locked --lib spi057`: disposable Python children coordinate
+  startup/EOF/release; covers nonblocking status/drop, unrelated production RPC
+  streaming, normal EOF, forced kill, already-exited child, cwd aliases,
+  concurrent cleanup/shutdown, 24 spawn/shutdown races, and spawn failure.
+  `try_wait` exit evidence, not process searches, establishes reaping.
+- The initial slow-EOF regression measured a **953.6 ms** foreground status
+  block on the old implementation. The fixed regression bounds that status
+  access below 200 ms while exit is held. This is controlled-subprocess
+  evidence, **not** a measurement of native UI stall duration.
+- `bash scripts/fast-checks.sh`: complete library/behavior/packaging/release-runner
+  suites and repository-policy Clippy. Focused Stop/Quit/project-delete paths
+  remain part of those suites. Scripted Quit tests no longer attempt to send
+  after the test platform's no-op native quit; they verify the closing phase
+  and preserved applicable drafts instead.
+- Native macOS `tests/native_spi025.py` passed with `--entry terminate --idle`,
+  `--entry close` (concurrent chats, failed Stop and retry), and
+  `--entry terminate --readiness`, using only disposable scripted Pi children.
+  These checks do not establish actual-provider, VoiceOver or packaged-runtime
+  behavior, nor inject OS kill/wait failures. Slow-EOF responsiveness itself is
+  covered by the controlled subprocess/transport regression, not a native
+  latency benchmark.
+
+An additional `tests/native_spi022.py` run timed out at its first
+`A-first`/running-sidebar assertion, and its failure cleanup timed out after
+force-closing the app. It is not counted as passing native streaming evidence;
+the cause was not established. The bounded disposable child fixture exits on
+its own deadline. The production-transport streaming regression and native
+SPI-025 concurrent-chat checks above are the verified evidence.

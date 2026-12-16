@@ -98,20 +98,10 @@ impl PiLaunch {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         self.configure_command(&mut command);
-        let mut state = checks.state();
-        if state.closed || cancelled.load(Ordering::Acquire) {
-            return Err(());
-        }
-        let mut child = command.spawn().map_err(|_| ())?;
-        let mut stdin = child.stdin.take().ok_or(())?;
-        let mut stdout = child.stdout.take().ok_or(())?;
-        let id = child.id();
-        state.children.insert(id, child);
-        drop(state);
-        let _process = PiProcess {
-            checks: checks.clone(),
-            id,
-        };
+        if cancelled.load(Ordering::Acquire) { return Err(()); }
+        let (process, stdin, stdout) = checks.spawn(&mut command, project, false).map_err(|_| ())?;
+        let mut stdin = stdin.ok_or(())?;
+        let mut stdout = stdout.ok_or(())?;
         set_nonblocking(&stdin).map_err(|_| ())?;
         set_nonblocking(&stdout).map_err(|_| ())?;
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -160,22 +150,9 @@ impl PiLaunch {
                 Err(_) => return Err(()),
             }
         }
-        // EOF alone is not success (e.g. an SDK/import failure).
-        loop {
-            if cancelled.load(Ordering::Acquire) || Instant::now() >= deadline {
-                return Err(());
-            }
-            let mut state = checks.state();
-            let child = state.children.get_mut(&id).ok_or(())?;
-            if let Some(status) = child.try_wait().map_err(|_| ())? {
-                if !status.success() {
-                    return Err(());
-                }
-                break;
-            }
-            drop(state);
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // stdout EOF alone is not success. The reaper owns all OS waits,
+        // including this short-lived SDK child, outside the registry lock.
+        if !process.finish().success() { return Err(()); }
         let value: Value = serde_json::from_slice(&output).map_err(|_| ())?;
         let rows = value
             .as_array()
