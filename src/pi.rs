@@ -23,7 +23,11 @@ mod children;
 pub(crate) use children::PiChecks;
 use children::PiProcess;
 mod fork;
+mod request;
 mod resume;
+use request::RequestReply;
+#[cfg(test)]
+mod request_tests;
 mod tree;
 pub(crate) use catalog::{CATALOG_FAILURE, SavedSession};
 pub(crate) use fork::{ForkFailure, ForkMessage, ForkResult};
@@ -460,30 +464,17 @@ impl PiSession {
     fn name_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, RenameFailure> {
-        let id = format!("ide-name-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
-        self.write(payload, deadline)
-            .map_err(|_| RenameFailure::Unconfirmed)?;
-        loop {
-            let response = self
-                .read(deadline)
-                .map_err(|_| RenameFailure::Unconfirmed)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
+        match self.request("name", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            Ok(RequestReply::Rejected) if command == "set_session_name" => {
+                Err(RenameFailure::Rejected)
             }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(RenameFailure::Unconfirmed);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                Some(false) if command == "set_session_name" => Err(RenameFailure::Rejected),
-                _ => Err(RenameFailure::Unconfirmed),
-            };
+            // Even a request not sent here cannot prove that an earlier rename
+            // in this operation had no effect (e.g. the confirming get_state).
+            _ => Err(RenameFailure::Unconfirmed),
         }
     }
 
@@ -555,29 +546,12 @@ impl PiSession {
     fn info_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, SessionInfoFailure> {
-        let id = format!("ide-info-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
-        self.write(payload, deadline)
-            .map_err(|_| SessionInfoFailure::Unavailable)?;
-        loop {
-            let response = self
-                .read(deadline)
-                .map_err(|_| SessionInfoFailure::Unavailable)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
-            }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(SessionInfoFailure::Unavailable);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                _ => Err(SessionInfoFailure::Unavailable),
-            };
+        match self.request("info", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            _ => Err(SessionInfoFailure::Unavailable),
         }
     }
 
@@ -634,27 +608,12 @@ impl PiSession {
     fn tree_command(
         &mut self,
         command: &str,
-        mut payload: Value,
+        payload: Value,
         deadline: Instant,
     ) -> Result<Value, TreeFailure> {
-        let id = format!("ide-tree-{}", self.next_request);
-        self.next_request += 1;
-        payload["id"] = json!(id);
-        payload["type"] = json!(command);
-        self.write(payload, deadline)
-            .map_err(|_| TreeFailure::Unavailable)?;
-        loop {
-            let response = self.read(deadline).map_err(|_| TreeFailure::Unavailable)?;
-            if response.get("id").and_then(Value::as_str) != Some(&id) {
-                continue;
-            }
-            if response["type"] != "response" || response["command"] != command {
-                return Err(TreeFailure::Unavailable);
-            }
-            return match response.get("success").and_then(Value::as_bool) {
-                Some(true) => Ok(response.get("data").cloned().unwrap_or(Value::Null)),
-                _ => Err(TreeFailure::Unavailable),
-            };
+        match self.request("tree", command, payload, deadline) {
+            Ok(RequestReply::Accepted(data)) => Ok(data),
+            _ => Err(TreeFailure::Unavailable),
         }
     }
 
@@ -882,73 +841,6 @@ impl PiSession {
         #[cfg(not(unix))]
         {
             current.is_dir()
-        }
-    }
-
-    fn write(&mut self, value: Value, deadline: Instant) -> Result<(), TurnError> {
-        let mut bytes = serde_json::to_vec(&value).map_err(|_| TurnError::Failed)?;
-        bytes.push(b'\n');
-        let mut written = 0;
-        while written < bytes.len() {
-            self.check_deadline(deadline)?;
-            match self.stdin.write(&bytes[written..]) {
-                Ok(0) => return Err(TurnError::Failed),
-                Ok(count) => written += count,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(TurnError::Failed),
-            }
-        }
-        Ok(())
-    }
-
-    fn check_deadline(&self, deadline: Instant) -> Result<(), TurnError> {
-        if self.process.checks.is_closed() {
-            return Err(TurnError::Failed);
-        }
-        if Instant::now() >= deadline {
-            return Err(TurnError::TimedOut);
-        }
-        Ok(())
-    }
-
-    fn read(&mut self, deadline: Instant) -> Result<Value, TurnError> {
-        self.read_inner(deadline, |_| Ok(()))
-    }
-
-    /// Reads one record while a run is active. Between polls, drains pending
-    /// stop requests so an `abort` reaches Pi promptly even while the agent is
-    /// silent (SPI-024).
-    fn read_inner(
-        &mut self,
-        deadline: Instant,
-        mut poll: impl FnMut(&mut Self) -> Result<(), TurnError>,
-    ) -> Result<Value, TurnError> {
-        let mut buffer = [0; 8192];
-        loop {
-            self.check_deadline(deadline)?;
-            poll(self)?;
-            if let Some(newline) = self.pending.iter().position(|byte| *byte == b'\n') {
-                if newline > MAX_RECORD {
-                    return Err(TurnError::TranscriptLimit);
-                }
-                let line: Vec<u8> = self.pending.drain(..=newline).collect();
-                return serde_json::from_slice(&line).map_err(|_| TurnError::Failed);
-            }
-            if self.pending.len() > MAX_RECORD {
-                return Err(TurnError::TranscriptLimit);
-            }
-            match self.stdout.read(&mut buffer) {
-                Ok(0) => return Err(TurnError::Failed),
-                Ok(count) => self.pending.extend_from_slice(&buffer[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(10));
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(_) => return Err(TurnError::Failed),
-            }
         }
     }
 
