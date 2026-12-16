@@ -120,6 +120,35 @@ mod tests {
     }
 
     #[test]
+    fn future_or_corrupt_associations_remain_immutable_on_bind() {
+        let fixture = Fixture::new();
+        let identity = SessionIdentity::from_state(&json!({
+            "sessionId": "00000000-0000-4000-8000-000000000001",
+            "sessionFile": fixture.0.join("pi/session.jsonl")
+        }))
+        .unwrap();
+        let directory = fixture.0.join("session-associations");
+        std::fs::create_dir_all(&directory).unwrap();
+        let file = directory.join("00000000-0000-4000-8000-000000000001.json");
+        for original in [
+            b"{\"version\":999,\"future\":\"keep\"}".as_slice(),
+            b"broken",
+        ] {
+            std::fs::write(&file, original).unwrap();
+            assert!(
+                identity
+                    .bind(
+                        &fixture.0,
+                        &fixture.0.join("project"),
+                        &fixture.0.join("cwd")
+                    )
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(&file).unwrap(), original);
+        }
+    }
+
+    #[test]
     fn competing_writers_publish_one_immutable_owner_and_idempotent_retries() {
         let fixture = Fixture::new();
         let identity = SessionIdentity::from_state(&json!({
