@@ -3,6 +3,15 @@ name = "simple-pi-ide"
 version = "0.0.1"
 edition = "2024"
 
+[features]
+# SPI-064: explicit development build path for the retained SPI-002..SPI-007
+# probe/spike binaries and their library modules. Default production builds
+# and the default `cargo test`/`cargo clippy` configurations never compile
+# probe implementation code. Build the dev probes deliberately, for example:
+#   cargo build --locked --features dev-probes --bin spike
+#   cargo test --locked --features dev-probes --lib --test behavior
+dev-probes = []
+
 [lib]
 name = "simple_pi_ide"
 path = "src/lib.rs"
@@ -12,46 +21,59 @@ name = "simple-pi-ide"
 path = "src/main.rs"
 
 # SPI-002 dev-only spike binary: the disposable GPUI validation workspace.
-# Not part of the production app; see src/spike.rs.
+# Not part of the production app; see src/spike.rs. Requires the dev-probes
+# feature: cargo build --locked --features dev-probes --bin spike
 [[bin]]
 name = "spike"
 path = "src/bin/spike.rs"
+required-features = ["dev-probes"]
 
 # SPI-003 dev-only probe: verifies installed Pi discovery and basic
 # streaming against the actual installed `pi` executable. Not part of the
-# production app; see src/pi_probe.rs and issue #4.
+# production app; see src/pi_probe.rs and issue #4. Requires the dev-probes
+# feature: cargo build --locked --features dev-probes --bin pi-probe
 [[bin]]
 name = "pi-probe"
 path = "src/bin/pi_probe.rs"
+required-features = ["dev-probes"]
 
 # SPI-004 dev-only probe: verifies session and settings round trips against
 # the actual installed Pi. Not part of the production app; see
-# src/session_probe.rs and issue #2.
+# src/session_probe.rs and issue #2. Requires the dev-probes feature:
+# cargo build --locked --features dev-probes --bin session-probe
 [[bin]]
 name = "session-probe"
 path = "src/bin/session_probe.rs"
+required-features = ["dev-probes"]
 
 # SPI-005 dev-only probe: verifies Pi run isolation, event coverage, and
 # cancellation against the actual installed Pi. Not part of the production
-# app; see src/run_probe.rs and issue #5.
+# app; see src/run_probe.rs and issue #5. Requires the dev-probes feature:
+# cargo build --locked --features dev-probes --bin run-probe
 [[bin]]
 name = "run-probe"
 path = "src/bin/run_probe.rs"
+required-features = ["dev-probes"]
 
 # SPI-006 dev-only probe: verifies all twelve Pi slash commands and the
 # integration contract against the actual installed Pi. Not part of the
-# production app; see src/pi_command_probe.rs and issue #7.
+# production app; see src/pi_command_probe.rs and issue #7. Requires the
+# dev-probes feature:
+# cargo build --locked --features dev-probes --bin pi-command-probe
 [[bin]]
 name = "pi-command-probe"
 path = "src/bin/pi_command_probe.rs"
+required-features = ["dev-probes"]
 
 # SPI-007 dev-only probe: decides the CLI-to-IDE session handoff (owner
 # detection vs close-one-before-opening) against the actual installed Pi.
 # Not part of the production app; see src/session_handoff_probe.rs and
-# issue #6.
+# issue #6. Requires the dev-probes feature:
+# cargo build --locked --features dev-probes --bin session-handoff-probe
 [[bin]]
 name = "session-handoff-probe"
 path = "src/bin/session_handoff_probe.rs"
+required-features = ["dev-probes"]
 
 [dependencies]
 gpui = "0.3"

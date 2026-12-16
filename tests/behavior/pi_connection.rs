@@ -384,6 +384,9 @@ async fn spi014_nonresponsive_pi_times_out_and_retry_still_works(cx: &mut TestAp
 /// executable, empty disposable HOME/agent directory, and no inherited keys.
 /// No network provider request or real user auth/config is used.
 #[gpui::test]
+// SPI-064: probe-dependent actual-Pi check; compiles with the dev-probes
+// feature only (default production builds exclude the probe modules).
+#[cfg(feature = "dev-probes")]
 #[ignore = "requires actual locally installed Pi; run explicitly on macOS"]
 async fn spi014_actual_pi_without_credentials_respects_trust_and_retains_draft(
     cx: &mut TestAppContext,
