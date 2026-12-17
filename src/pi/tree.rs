@@ -26,7 +26,7 @@ pub struct SessionTree {
 
 /// SPI-044: honest outcomes for tree reads and navigation confirmation.
 /// None of them change the session or its history.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TreeFailure {
     /// A read-only RPC failed or answered with a shape that was not parsed.
     Unavailable,

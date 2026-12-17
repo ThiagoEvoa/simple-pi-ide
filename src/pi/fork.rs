@@ -7,7 +7,7 @@
 use serde_json::Value;
 
 /// One user turn offered as a fork point, exactly as Pi reports it.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkMessage {
     /// The entry Pi would fork from (a user message entry id).
     pub entry_id: String,
@@ -18,7 +18,7 @@ pub struct ForkMessage {
 /// The outcome of a confirmed fork. `cancelled` is true when the user
 /// canceled at Pi's `session_before_fork` prompt; no session change occurs
 /// in that case and the source session is left exactly as it was.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForkResult {
     pub cancelled: bool,
     /// The selected user message text Pi echoed for the fork.
@@ -27,7 +27,7 @@ pub struct ForkResult {
 
 /// SPI-045: honest outcomes for fork reads and confirmation. None of them
 /// change the source session or its history.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForkFailure {
     /// A read-only RPC failed or answered with a shape that was not parsed.
     Unavailable,
