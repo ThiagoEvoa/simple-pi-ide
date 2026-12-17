@@ -35,6 +35,8 @@ int main(int argc, char **argv) {
             self.assertEqual(info["CFBundleVersion"], "42")
             self.assertEqual(info["CFBundleShortVersionString"], "0.0.1")
             self.assertEqual(info["LSMinimumSystemVersion"], "12.0")
+            self.assertEqual(info["CFBundleIconFile"], "AppIcon")
+            self.assertTrue((app / "Contents/Resources/AppIcon.icns").is_file())
             zdotdir = root / "login config"
             zdotdir.mkdir()
             (zdotdir / ".zprofile").write_text("export SPI_PACKAGE_TEST=login-loaded\n")
