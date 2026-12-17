@@ -873,7 +873,9 @@ impl PiSession {
         if !current.models.contains(model) {
             return Err(Readiness::ProviderUnavailable);
         }
-        if current.model.as_ref() != Some(model) {
+        if current.model.as_ref() == Some(model) {
+            return Ok(());
+        } else {
             let id = format!("ide-set-model-{}", self.next_request);
             self.next_request += 1;
             self.write(
@@ -895,8 +897,6 @@ impl PiSession {
                 }
                 break;
             }
-        } else {
-            return Ok(());
         }
         // Pi may adjust thinking support with the model. Read its effective
         // values rather than invent a level or carry stale availability.

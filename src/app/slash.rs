@@ -282,12 +282,12 @@ impl RootView {
                 // unwired-command pattern: the command draft and chooser stay
                 // visible with the notice, and a command draft can never be
                 // sent.
-                chat.slash.notice = Some(if !session_ready {
+                chat.slash.notice = Some(if session_ready {
+                    "Clone is unavailable: this session has no populated history to clone. Open or resume a populated saved session first. Nothing was sent.".to_owned()
+                } else {
                     format!(
                         "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
                     )
-                } else {
-                    "Clone is unavailable: this session has no populated history to clone. Open or resume a populated saved session first. Nothing was sent.".to_owned()
                 });
                 cx.notify();
             }
