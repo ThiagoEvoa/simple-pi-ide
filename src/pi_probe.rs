@@ -40,9 +40,10 @@ const PROMPT_COMMAND_ID: &str = "probe-prompt-1";
 // ---------------------------------------------------------------------------
 
 /// Discover the `pi` executable by scanning `PATH` for the first file named
-/// `pi` that is both a regular file and has the executable bit set. Returns
-/// `None` when Pi is unavailable — the same externally observable condition
-/// the IDE would face.
+/// `pi` that is both a regular file and has the executable bit set.
+///
+/// Returns `None` when Pi is unavailable — the same externally observable
+/// condition the IDE would face.
 pub fn discover_pi() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)

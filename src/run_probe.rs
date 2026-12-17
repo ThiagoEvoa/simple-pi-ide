@@ -43,11 +43,12 @@ pub const EVENTS_MARKER: &str = "SPI-005 EVENTS OK";
 /// scenarios (harmless: a `sleep` + `echo` bash call, or a numbered list).
 pub const LONG_RUN_MARKER_PREFIX: &str = "SPI-005 LONG RUN";
 
-/// Session event / record types documented by the installed Pi
-/// (`docs/json.md` of `@earendil-works/pi-coding-agent` 1.8.0). `session` is
-/// the stream header; `bash_execution_update` and `extension_error` are
-/// RPC-only; `response` is the RPC command-response record (not a session
-/// event, but part of the RPC wire protocol).
+/// Session event / record types documented by the installed Pi (`docs/json.md`
+/// of `@earendil-works/pi-coding-agent` 1.8.0).
+///
+/// `session` is the stream header; `bash_execution_update` and
+/// `extension_error` are RPC-only; `response` is the RPC command-response
+/// record (not a session event, but part of the RPC wire protocol).
 pub const DOCUMENTED_RPC_RECORDS: &[&str] = &[
     "session",
     "agent_start",
@@ -176,9 +177,9 @@ pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Builds the harmless prompt for one long run (isolation / stop-confirm).
-/// It asks for a `sleep`-backed bash call so the run stays active long
-/// enough to be stopped, with a text-list fallback if the model does not
-/// use tools.
+///
+/// It asks for a `sleep`-backed bash call so the run stays active long enough
+/// to be stopped, with a text-list fallback if the model does not use tools.
 pub fn long_run_prompt(marker: &str) -> String {
     format!(
         "Use the bash tool to run exactly this command: sleep 30 && echo {marker}. \
@@ -202,9 +203,11 @@ pub fn events_prompt() -> String {
 // RPC run driver
 // ---------------------------------------------------------------------------
 
-/// A spawned RPC-mode Pi process driven by JSONL commands, with bounded
-/// waits and continuous event collection. Reuses [`pi_probe::spawn_jsonl`]
-/// so stdout/stderr pipes are drained by reader threads and cannot stall Pi.
+/// A spawned RPC-mode Pi process driven by JSONL commands, with bounded waits
+/// and continuous event collection.
+///
+/// Reuses [`pi_probe::spawn_jsonl`] so stdout/stderr pipes are drained by
+/// reader threads and cannot stall Pi.
 pub struct RunDriver {
     process: pi_probe::JsonlProcess,
     /// Ordered observed record labels (top-level `type`, plus the nested
@@ -590,11 +593,12 @@ fn labels_documented(labels: &[String]) -> (bool, Vec<String>) {
 // ---------------------------------------------------------------------------
 
 /// Runs the `events` scenario: one RPC run with tools enabled exercises a
-/// harmless bash tool call and streams to `agent_settled`; the same prompt is
-/// then run through the one-shot JSON CLI (`pi --mode json`). The probe
-/// captures every observed record label, verifies all labels are documented,
-/// and compares the user-visible detail (tool arguments, output, errors,
-/// status, progress) between the RPC stream and the CLI.
+/// harmless bash tool call and streams to `agent_settled`;
+///
+/// the same prompt is then run through the one-shot JSON CLI (`pi --mode
+/// json`). The probe captures every observed record label, verifies all labels
+/// are documented, and compares the user-visible detail (tool arguments,
+/// output, errors, status, progress) between the RPC stream and the CLI.
 pub fn run_events_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -909,6 +913,7 @@ fn run_cli_collect(
 
 /// Runs the `isolation` scenario: start two harmless long runs as two RPC
 /// sessions (two Pi processes, each in its own disposable working folder),
+///
 /// stop one with `abort`, and observe that it retains partial output and
 /// terminates while the other continues to completion.
 pub fn run_isolation_scenario(
@@ -1129,7 +1134,7 @@ pub fn run_isolation_scenario(
 ///    response and `agent_settled` with `aborted: true`;
 /// 2. idle abort: an `abort` on a session with no active run must NOT be
 ///    reported as a confirmed run cancellation (observed Pi 1.8.0: the idle
-///    abort answers with a success response but emits no new agent_settled);
+///    abort answers with a success response but emits no new `agent_settled`);
 /// 3. dead process: a Pi process killed mid-run cannot confirm a stop
 ///    (transport failure / no response), which the probe distinguishes;
 /// 4. termination: SIGTERM on an idle Pi process ends it (orderly shutdown

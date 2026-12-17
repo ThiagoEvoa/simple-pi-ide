@@ -1,4 +1,4 @@
-//! GPUI 0.3 exposes only a *will*-quit cleanup hook. AppKit's earlier
+//! GPUI 0.3 exposes only a *will*-quit cleanup hook. `AppKit`'s earlier
 //! applicationShouldTerminate: veto is necessary for Dock Quit / OS requests.
 //! Keep the bridge here; all policy/dialog/run ownership stays in quit.rs.
 use gpui::App;

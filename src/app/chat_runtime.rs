@@ -211,8 +211,8 @@ pub(super) struct OperationToken {
 /// | Operation | `settle`(operation) | Idle or Closed | token-checked settlement |
 /// | Idle/Deleting/Closed | `begin_deleting` | Deleting | deletion waits for settlement; Deleting re-entry is idempotent |
 /// | Deleting | `end_deleting` | Idle | deletion settled |
-/// | Idle/Closed | `begin_project_closing` | ProjectClosing | cascade closing idle writers |
-/// | ProjectClosing | `end_project_closing` | Idle | cascade settled |
+/// | Idle/Closed | `begin_project_closing` | `ProjectClosing` | cascade closing idle writers |
+/// | `ProjectClosing` | `end_project_closing` | Idle | cascade settled |
 /// | any | `mark_closed` | Closed | connection reaped; recovery required |
 ///
 /// A `Closed` chat has no live writer, so deletion/cascade ownership may still
@@ -437,7 +437,7 @@ impl ChatRuntime {
 
     /// Begin a project cascade close. An idle chat may start, and a Closed
     /// chat (writer already reaped) may still join the cascade; the cascade
-    /// closes idle writers. ProjectClosing is busy.
+    /// closes idle writers. `ProjectClosing` is busy.
     pub(super) const fn begin_project_closing(&mut self) -> bool {
         if !matches!(self.activity, Activity::Idle | Activity::Closed) {
             return false;

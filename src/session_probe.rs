@@ -187,10 +187,11 @@ impl RpcCommand {
     }
 }
 
-/// A spawned RPC-mode Pi process driven command-by-command with bounded
-/// waits. Each [`RpcSession::send`] call writes one command, then reads
-/// records until the matching response arrives (and, for `prompt`, until
-/// `agent_settled`). All waits are bounded by the per-command timeout.
+/// A spawned RPC-mode Pi process driven command-by-command with bounded waits.
+///
+/// Each [`RpcSession::send`] call writes one command, then reads records until
+/// the matching response arrives (and, for `prompt`, until `agent_settled`).
+/// All waits are bounded by the per-command timeout.
 pub struct RpcSession {
     process: pi_probe::JsonlProcess,
     command_timeout: Duration,
@@ -466,8 +467,9 @@ pub fn pick_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
 }
 
 /// Picks a thinking level from a `get_available_thinking_levels` response,
-/// preferring one different from `current` when the state names one. Level
-/// entries are read tolerantly (bare strings or objects keyed by `level`,
+/// preferring one different from `current` when the state names one.
+///
+/// Level entries are read tolerantly (bare strings or objects keyed by `level`,
 /// `value`, `id`, or `name`).
 pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Option<String> {
     let candidates = candidates_from_data(levels_response.get("data"));
@@ -498,11 +500,12 @@ pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Op
 // Scenario: settings round trip
 // ---------------------------------------------------------------------------
 
-/// Runs the `settings` scenario: in one RPC session inside a disposable
-/// working directory with `--session-dir`, list the available models and
-/// thinking levels, change model + thinking level + session name, then
-/// assert the changes are visible in `get_state` and in the flat JSONL
-/// session entries (`model_change`, `thinking_level_change`,
+/// Runs the `settings` scenario: in one RPC session inside a disposable working
+/// directory with `--session-dir`,
+///
+/// list the available models and thinking levels, change model + thinking level
+/// + session name, then assert the changes are visible in `get_state` and in
+/// the flat JSONL session entries (`model_change`, `thinking_level_change`,
 /// `session_info`).
 pub fn run_settings_scenario(
     pi_bin: &Path,
@@ -785,9 +788,10 @@ pub fn run_settings_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `roundtrip` scenario: create a session with model/thinking/name
-/// changes and one probe turn, resume it in a second RPC process, assert
-/// persistence via `get_state`, add a second turn, then reopen through the
-/// user-facing CLI (`--mode json --continue`) and assert the same session
+/// changes and one probe turn, resume it in a second RPC process,
+///
+/// assert persistence via `get_state`, add a second turn, then reopen through
+/// the user-facing CLI (`--mode json --continue`) and assert the same session
 /// continues.
 pub fn run_roundtrip_scenario(
     pi_bin: &Path,
@@ -1109,13 +1113,14 @@ pub fn run_roundtrip_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `isolation` scenario: verify the default session store
-/// (`~/.pi/agent/sessions`) is keyed by the working folder through
-/// `--<encoded-cwd>--` directories. Part A runs in a disposable working
-/// folder; part B runs in a disposable git worktree of the current
-/// repository. Each part records one harmless turn (observed Pi only
-/// writes the session JSONL once the session gains content), asserts the
-/// session header's `cwd` is the canonicalized working folder, and then
-/// removes the probe-created encoded directory when it did not exist in a
+/// (`~/.pi/agent/sessions`) is keyed by the working folder through `--<encoded-
+/// cwd>--` directories.
+///
+/// Part A runs in a disposable working folder; part B runs in a disposable git
+/// worktree of the current repository. Each part records one harmless turn
+/// (observed Pi only writes the session JSONL once the session gains content),
+/// asserts the session header's `cwd` is the canonicalized working folder, and
+/// then removes the probe-created encoded directory when it did not exist in a
 /// baseline listing taken before the run.
 pub fn run_isolation_scenario(
     pi_bin: &Path,

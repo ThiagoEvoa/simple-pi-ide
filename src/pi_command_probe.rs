@@ -119,10 +119,11 @@ pub struct CommandContract {
     pub supported: bool,
 }
 
-/// The integration contract recorded by this probe. Statuses were
-/// established empirically against the installed Pi (see the scenario
-/// functions for the live evidence behind each row); the minimum tested
-/// version is printed by the probe binary at run time.
+/// The integration contract recorded by this probe.
+///
+/// Statuses were established empirically against the installed Pi (see the
+/// scenario functions for the live evidence behind each row); the minimum
+/// tested version is printed by the probe binary at run time.
 pub const CONTRACT: &[CommandContract] = &[
     CommandContract {
         command: "/model",
@@ -330,10 +331,11 @@ fn truncate_opt(text: Option<&str>, limit: usize) -> String {
 // Scenario: commands (the main matrix evidence)
 // ---------------------------------------------------------------------------
 
-/// Runs the `commands` scenario: one RPC session inside disposable
-/// fixtures exercising /model, /thinking, /name, /session, /tree (reads),
-/// /copy (data path), /fork, /clone, /new, /resume, persistence on reopen,
-/// and /quit (orderly stdin close).
+/// Runs the `commands` scenario: one RPC session inside disposable fixtures
+/// exercising /model, /thinking, /name, /session, /tree (reads),
+///
+/// /copy (data path), /fork, /clone, /new, /resume, persistence on reopen, and
+/// /quit (orderly stdin close).
 pub fn run_commands_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -744,10 +746,11 @@ pub fn run_commands_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `cancel` scenario: a disposable extension cancels
-/// `session_before_switch` and `session_before_fork`, and the probe verifies
-/// that `new_session`, `switch_session`, `fork`, and `clone` all respond
-/// with `cancelled: true` — the programmatic cancel behavior the interactive
-/// pickers rely on.
+/// `session_before_switch` and `session_before_fork`,
+///
+/// and the probe verifies that `new_session`, `switch_session`, `fork`, and
+/// `clone` all respond with `cancelled: true` — the programmatic cancel
+/// behavior the interactive pickers rely on.
 pub fn run_cancel_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -824,10 +827,12 @@ pub fn run_cancel_scenario(
 // Scenario: compact
 // ---------------------------------------------------------------------------
 
-/// Runs the `compact` scenario. First verifies `compact` is wired by
-/// observing its honest small-session rejection, then builds a session with
-/// enough context for a real compaction and verifies the success response
-/// (summary, `firstKeptEntryId`, `tokensBefore`).
+/// Runs the `compact` scenario.
+///
+/// First verifies `compact` is wired by observing its honest small-session
+/// rejection, then builds a session with enough context for a real compaction
+/// and verifies the success response (summary, `firstKeptEntryId`,
+/// `tokensBefore`).
 pub fn run_compact_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -961,11 +966,12 @@ pub fn run_compact_scenario(
 // Scenario: gaps (TUI names as RPC types)
 // ---------------------------------------------------------------------------
 
-/// Runs the `gaps` scenario: sends each of the twelve interactive command
-/// names as an RPC `type` and records which Pi accepts. This documents the
-/// contract fact that the TUI command names are not RPC names (except where
-/// a same-named RPC command exists, e.g. `fork`, `clone`, `compact`), so
-/// the IDE must map each command to the operation recorded in
+/// Runs the `gaps` scenario: sends each of the twelve interactive command names
+/// as an RPC `type` and records which Pi accepts.
+///
+/// This documents the contract fact that the TUI command names are not RPC
+/// names (except where a same-named RPC command exists, e.g. `fork`, `clone`,
+/// `compact`), so the IDE must map each command to the operation recorded in
 /// [`CONTRACT`].
 pub fn run_gaps_scenario(
     pi_bin: &Path,

@@ -386,16 +386,12 @@ impl Render for NameInput {
                 cx.listener(|this, _: &Backspace, window, cx| this.delete(false, window, cx)),
             )
             .on_action(cx.listener(|this, _: &Delete, window, cx| this.delete(true, window, cx)))
-            .on_action(
-                cx.listener(|this, _: &Left, window, cx| {
-                    this.move_cursor(false, false, window, cx);
-                }),
-            )
-            .on_action(
-                cx.listener(|this, _: &Right, window, cx| {
-                    this.move_cursor(true, false, window, cx);
-                }),
-            )
+            .on_action(cx.listener(|this, _: &Left, window, cx| {
+                this.move_cursor(false, false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &Right, window, cx| {
+                this.move_cursor(true, false, window, cx);
+            }))
             .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
                 this.move_cursor(false, true, window, cx);
             }))

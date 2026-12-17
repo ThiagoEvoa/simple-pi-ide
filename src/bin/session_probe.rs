@@ -62,7 +62,9 @@ fn main() -> ExitCode {
     println!("== SPI-004 session and settings round-trip probe ==");
 
     // 1. Discovery: find the installed `pi` executable on PATH.
-    let pi_bin = if let Some(path) = pi_probe::discover_pi() { path } else {
+    let pi_bin = if let Some(path) = pi_probe::discover_pi() {
+        path
+    } else {
         eprintln!(
             "Pi unavailable: no executable named `pi` found on PATH.\n\
              Install Pi or add its directory to PATH, then re-run this probe."

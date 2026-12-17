@@ -1,5 +1,5 @@
 //! SPI-025: one quit guard for menu/keyboard, native termination and close.
-//! This runs before App::quit: GPUI's on_app_quit is cleanup, not a veto hook.
+//! This runs before `App::quit`: GPUI's `on_app_quit` is cleanup, not a veto hook.
 use super::chat_runtime::{Activity, OperationKind};
 use super::*;
 use std::time::Duration;
@@ -21,7 +21,7 @@ pub(super) struct QuitDialog {
 }
 
 impl RootView {
-    /// begin_shutdown is the admission boundary shared with child producers.
+    /// `begin_shutdown` is the admission boundary shared with child producers.
     /// Before it, Quit loops over all accepted project revisions and can still
     /// fail back to Stay Open/Retry. After it, no new project intent is accepted.
     pub(super) fn reject_project_change_during_shutdown(
@@ -478,11 +478,9 @@ impl RootView {
                                     .py_2()
                                     .rounded_sm()
                                     .bg(rgb(0x0045_4851))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.stay_open(window, cx);
-                                        }),
-                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.stay_open(window, cx);
+                                    }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
                                             if matches!(

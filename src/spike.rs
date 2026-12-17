@@ -115,10 +115,12 @@ impl Render for Composer {
     }
 }
 
-/// Long transcript pane. Receives events through the public
-/// [`Transcript::push_scripted_event`] path (the scripted checks and the
-/// spike binary's timer both use it), renders them as selectable lines, and
-/// owns its own [`ScrollHandle`] so scrolling here never affects the diff.
+/// Long transcript pane.
+///
+/// Receives events through the public [`Transcript::push_scripted_event`] path
+/// (the scripted checks and the spike binary's timer both use it), renders them
+/// as selectable lines, and owns its own [`ScrollHandle`] so scrolling here
+/// never affects the diff.
 pub struct Transcript {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
@@ -857,7 +859,7 @@ mod tests {
 
     /// Accessibility smoke check: a screen-reader-style accessibility
     /// activation must not break rendering or input. NOTE: this exercises
-    /// gpui's test-platform accessibility activation path only; real VoiceOver
+    /// gpui's test-platform accessibility activation path only; real `VoiceOver`
     /// navigation and composer/pane operation is a manual check on macOS and
     /// is reported separately (see the PR description).
     #[gpui::test]

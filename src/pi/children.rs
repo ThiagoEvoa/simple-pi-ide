@@ -65,7 +65,7 @@ impl PiChecks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Spawn and registration are one transaction with begin_shutdown. Spawn
+    /// Spawn and registration are one transaction with `begin_shutdown`. Spawn
     /// failure creates no record. Infallible pipe extraction and registration
     /// finish before returning, so later setup failure has an owning guard.
     pub(super) fn spawn(

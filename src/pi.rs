@@ -69,9 +69,11 @@ fn tree_extension_path() -> Option<PathBuf> {
 }
 
 /// How the Pi child inherits its environment. Normal app launches inherit all
-/// configuration unchanged. Isolated launches let integration tests supply a
-/// disposable HOME/agent directory without changing process-global environment.
-/// The same environment is used for Git context preparation in that window.
+/// configuration unchanged.
+///
+/// Isolated launches let integration tests supply a disposable HOME/agent
+/// directory without changing process-global environment. The same environment
+/// is used for Git context preparation in that window.
 #[derive(Clone, Default)]
 pub struct PiLaunch {
     environment: Option<Vec<(OsString, OsString)>>,
@@ -193,7 +195,7 @@ impl PiLaunch {
     }
 
     /// Discover thinking support for a future model in a disposable child,
-    /// never the active conversation. RPC set_model does not persist defaults.
+    /// never the active conversation. RPC `set_model` does not persist defaults.
     pub(crate) fn inspect_model(
         &self,
         cwd: &Path,
@@ -860,12 +862,12 @@ impl PiSession {
     }
 
     /// Called only at the idle Send boundary, with that click's model snapshot.
-    /// Never issue set_model while run() owns this session's stream.
+    /// Never issue `set_model` while `run()` owns this session's stream.
     ///
     /// SPI-062: retained outside the request primitive. This readiness loop
     /// maps a transport failure onto the Readiness state machine
-    /// (TimedOut vs CheckFailed) and re-validates selections as a
-    /// post-condition; the primitive's RequestFailure does not carry that
+    /// (`TimedOut` vs `CheckFailed`) and re-validates selections as a
+    /// post-condition; the primitive's `RequestFailure` does not carry that
     /// distinction.
     fn select_model(&mut self, model: &PiModel, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
@@ -911,7 +913,7 @@ impl PiSession {
     /// Apply only the captured Send intent. Pi can report success while
     /// clamping a level, so support and effective state both must agree.
     /// SPI-062: retained for the same readiness-mapping reason as
-    /// select_model; see there.
+    /// `select_model`; see there.
     fn select_thinking(&mut self, thinking: &str, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.levels.iter().any(|level| level == thinking) {
@@ -1357,7 +1359,7 @@ pub(crate) struct HistoryMessage {
 }
 
 /// Ordered user-facing content only. Opaque result.details, provider errors,
-/// thinking and speculative toolcall_delta arguments never enter this model.
+/// thinking and speculative `toolcall_delta` arguments never enter this model.
 #[derive(Clone, PartialEq)]
 pub(crate) enum TranscriptEntry {
     Text(String),
@@ -1769,7 +1771,7 @@ pub(crate) fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
     ))
 }
 
-/// RAII ownership of one active IDE turn (readiness through agent_settled,
+/// RAII ownership of one active IDE turn (readiness through `agent_settled`,
 /// or until a failed child's termination/reap). Idle RPC sessions own no claim.
 /// Runtime-only: no stale on-disk markers survive app termination.
 pub(crate) struct PiRun {

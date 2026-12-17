@@ -186,10 +186,10 @@ const TEXT_PRIMARY: u32 = 0x00d7_dade;
 const TEXT_SECONDARY: u32 = 0x009c_a0a8;
 /// Shared by the focused chat composer and active sidebar session.
 const ACCENT_BLUE: u32 = 0x004f_8cff;
-/// Dimmer than TEXT_SECONDARY: marks a control that is present but currently
+/// Dimmer than `TEXT_SECONDARY`: marks a control that is present but currently
 /// unavailable (e.g. Rename/Delete on an unsent chat).
 const TEXT_DISABLED: u32 = 0x0062_666e;
-/// Quieter than TEXT_SECONDARY: transient guidance and status hints (e.g. the
+/// Quieter than `TEXT_SECONDARY`: transient guidance and status hints (e.g. the
 /// sidebar's " · Running…" indicator) that must stay readable without drawing
 /// the eye.
 const TEXT_QUIET: u32 = 0x006b_7078;
@@ -348,7 +348,7 @@ pub struct RootView {
 
 /// Runtime chat and Pi conversation. Activity/transcript state belongs here,
 /// never to the selected view. Detached Send tasks capture (project path, chat
-/// id, turn_serial), so navigation only changes which transcript is rendered.
+/// id, `turn_serial`), so navigation only changes which transcript is rendered.
 /// Isolated context metadata is durable; saved sessions and chat restoration
 /// remain separate responsibilities.
 struct Chat {
@@ -886,11 +886,9 @@ impl RootView {
             .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| {
                 this.model_picker_key("enter", window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &PickerUp, window, cx| {
-                    this.model_picker_key("up", window, cx);
-                }),
-            )
+            .on_action(cx.listener(|this, _: &PickerUp, window, cx| {
+                this.model_picker_key("up", window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PickerDown, window, cx| {
                 this.model_picker_key("down", window, cx);
             }))
@@ -2513,7 +2511,8 @@ impl RootView {
                         return None;
                     }
                     chat.response_model.clone_from(&session.selections().model);
-                    chat.response_thinking.clone_from(&session.selections().thinking);
+                    chat.response_thinking
+                        .clone_from(&session.selections().thinking);
                     // Nothing can change the activity while Preparing, so this
                     // always succeeds; the generation identifies the run for
                     // stale-completion checks at settlement.

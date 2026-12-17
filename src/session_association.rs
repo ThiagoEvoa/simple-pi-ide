@@ -15,7 +15,7 @@ pub(crate) struct SessionIdentity {
 }
 
 impl SessionIdentity {
-    /// Pi 1.9 get_state: sessionId is a UUID; sessionFile is allocated at
+    /// Pi 1.9 `get_state`: sessionId is a UUID; sessionFile is allocated at
     /// creation but may not exist until the first conversation entry.
     pub fn from_state(state: &Value) -> Option<Self> {
         let id = state.get("sessionId")?.as_str()?;

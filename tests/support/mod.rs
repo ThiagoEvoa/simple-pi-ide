@@ -83,10 +83,9 @@ impl DisposableFixture {
             .canonicalize()
             .is_ok_and(|temp| root.starts_with(temp));
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let touches_personal = home
-            .is_some_and(|home| {
-                root.starts_with(home.join("Projects")) || root.starts_with(home.join(".pi"))
-            });
+        let touches_personal = home.is_some_and(|home| {
+            root.starts_with(home.join("Projects")) || root.starts_with(home.join(".pi"))
+        });
         in_temp && !touches_personal
     }
 }

@@ -435,13 +435,14 @@ pub fn run_owner_detection_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `handoff` scenario: the documented **close-one-before-opening**
-/// handoff. The owner records one turn and is closed through its orderly
-/// stdin shutdown; a successor then resumes the same session. The scenario
-/// verifies the successor reports the same session identity, the prior
-/// history is intact, a new sequential turn succeeds, and the on-disk
-/// session file stays intact and valid. The owner is fully closed before
-/// the successor writes, so this is a sequential handoff, never a
-/// concurrent write.
+/// handoff.
+///
+/// The owner records one turn and is closed through its orderly stdin shutdown;
+/// a successor then resumes the same session. The scenario verifies the
+/// successor reports the same session identity, the prior history is intact, a
+/// new sequential turn succeeds, and the on-disk session file stays intact and
+/// valid. The owner is fully closed before the successor writes, so this is a
+/// sequential handoff, never a concurrent write.
 pub fn run_handoff_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -655,11 +656,12 @@ pub fn run_handoff_scenario(
 // ---------------------------------------------------------------------------
 
 /// Prints the handoff decision this spike records, derived from the observed
-/// `owner-detection` evidence. When every owner-detection check passed, the
-/// supported interface offers no trustworthy "already open" signal, so the
-/// IDE must use the close-one-before-opening handoff. When a check failed,
-/// the observed evidence is printed so the decision can be revisited rather
-/// than assumed.
+/// `owner-detection` evidence.
+///
+/// When every owner-detection check passed, the supported interface offers no
+/// trustworthy "already open" signal, so the IDE must use the close-one-before-
+/// opening handoff. When a check failed, the observed evidence is printed so
+/// the decision can be revisited rather than assumed.
 pub fn print_decision(reports: &[ScenarioReport]) {
     println!("\n== SPI-007 handoff decision ==");
     let detection = reports

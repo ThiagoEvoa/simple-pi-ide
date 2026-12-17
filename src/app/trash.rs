@@ -509,7 +509,11 @@ impl RootView {
                             .border_1()
                             .border_color(rgb(0x0058_3330))
                             .bg(rgb(0x0050_302e))
-                            .text_color(rgb(if can_delete { 0x00ff_453a } else { TEXT_DISABLED }))
+                            .text_color(rgb(if can_delete {
+                                0x00ff_453a
+                            } else {
+                                TEXT_DISABLED
+                            }))
                             .focus_visible(|s| s.border_2().border_color(rgb(0x000a_84ff)))
                             .child(text!("Delete"))
                             .debug_selector(|| "confirm-delete".to_owned())

@@ -65,7 +65,9 @@ fn main() -> ExitCode {
     println!("== SPI-003 Pi discovery and streaming probe ==");
 
     // 1. Discovery: find the installed `pi` executable on PATH.
-    let pi_bin = if let Some(path) = pi_probe::discover_pi() { path } else {
+    let pi_bin = if let Some(path) = pi_probe::discover_pi() {
+        path
+    } else {
         eprintln!(
             "Pi unavailable: no executable named `pi` found on PATH.\n\
              Install Pi or add its directory to PATH, then re-run this probe.\n\
@@ -124,8 +126,8 @@ fn main() -> ExitCode {
     println!("\n== comparison ==");
     if let (Some(rpc_out), Some(cli_out)) = (rpc_text.as_deref(), cli_text.as_deref()) {
         let identical = rpc_out.trim() == cli_out.trim();
-        let marker = rpc_out.contains(pi_probe::PROMPT_MARKER)
-            && cli_out.contains(pi_probe::PROMPT_MARKER);
+        let marker =
+            rpc_out.contains(pi_probe::PROMPT_MARKER) && cli_out.contains(pi_probe::PROMPT_MARKER);
         println!("probe final text: {:?}", rpc_out.trim());
         println!("cli final text:   {:?}", cli_out.trim());
         println!("texts identical: {identical}");
@@ -240,9 +242,10 @@ trait FinalTextOrStreamed {
 impl FinalTextOrStreamed for RpcProbeReport {
     fn final_text_or_streamed(&self) -> Option<String> {
         if let Some(message) = &self.final_message
-            && let Some(text) = pi_probe::message_text(message) {
-                return Some(text);
-            }
+            && let Some(text) = pi_probe::message_text(message)
+        {
+            return Some(text);
+        }
         if self.streamed_text.is_empty() {
             None
         } else {
