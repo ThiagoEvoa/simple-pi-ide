@@ -481,7 +481,7 @@ impl RootView {
                 .aria_description("Open current contents in the read-only side pane. Enter or Space opens; Escape in the pane returns to the composer.")
                 .tab_index(0).tab_stop(true).cursor_pointer().text_color(rgb(0x009f_c5ff))
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .debug_selector(move || selector.clone())
+                .debug_selector(move || selector)
                 .child(text!(label))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_file(path.clone(), window, cx)))
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {

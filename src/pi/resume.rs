@@ -176,8 +176,8 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<HistoryMessage>, ()> {
         if let Some(text) = message["content"].as_str() {
             if !text.is_empty() {
                 history.push(HistoryMessage {
-                    role: label.clone(),
-                    timestamp: timestamp.clone(),
+                    role: label,
+                    timestamp: timestamp,
                     entry: TranscriptEntry::Text(text.to_owned()),
                 });
             }

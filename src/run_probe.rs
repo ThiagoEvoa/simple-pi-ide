@@ -874,7 +874,7 @@ fn run_cli_collect(
             }
             "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
                 if tool_records.len() < 50 {
-                    tool_records.push(value.clone());
+                    tool_records.push(value);
                 }
                 event_labels.push(record_type);
             }

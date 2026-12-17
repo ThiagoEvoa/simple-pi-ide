@@ -1625,7 +1625,7 @@ impl RootView {
                 WorkingContext::create(&owner, &state_dir, &launch)
             }
         });
-        let owner = path.clone();
+        let owner = path;
         cx.spawn(async move |this, cx| {
             let context = prepare.await;
             let effective = context.as_ref().ok().map(|context| context.path.clone());

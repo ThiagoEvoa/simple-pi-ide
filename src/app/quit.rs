@@ -264,7 +264,7 @@ impl RootView {
                             if chat.chat_runtime.activity().is_active()
                                 && !chat.chat_runtime.activity().is_run()
                             {
-                                pending.push(label.clone());
+                                pending.push(label);
                                 continue;
                             }
                             if fork_targets.contains(&(path.clone(), *id)) {
@@ -290,14 +290,14 @@ impl RootView {
                                     .as_ref()
                                     .is_some_and(|s| s.outcome() == StopOutcome::Failed)
                                 {
-                                    failures.push(label.clone());
+                                    failures.push(label);
                                 }
                             } else if !chat.run_stopped
                                 && !chat.completed_pi
                                 && !operation_targets.contains(&(path.clone(), *id))
                             {
                                 // EOF/protocol failure is not cancellation confirmation.
-                                failures.push(label.clone());
+                                failures.push(label);
                             }
                         }
                         let dialog = this.quit_dialog.as_mut().unwrap();
