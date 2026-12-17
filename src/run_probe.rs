@@ -329,14 +329,14 @@ impl RunDriver {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
         };
-        Ok(Some(self.consume_line(line)))
+        Ok(Some(self.consume_line(&line)))
     }
 
     /// Parses one raw stdout line into driver state (parse + observe),
     /// returning the record value (or `Null` when unparseable). Shared by
     /// [`Self::recv`] and [`Self::drain_quiet`].
-    fn consume_line(&mut self, line: String) -> Value {
-        if let Ok(value) = serde_json::from_str(&line) {
+    fn consume_line(&mut self, line: &str) -> Value {
+        if let Ok(value) = serde_json::from_str(line) {
             self.observe(&value);
             value
         } else {
@@ -366,7 +366,7 @@ impl RunDriver {
             }
             match self.process.stdout_lines.recv_timeout(remaining) {
                 Ok(line) => {
-                    self.consume_line(line);
+                    self.consume_line(&line);
                     deadline = Instant::now() + quiet_duration;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
@@ -539,7 +539,7 @@ impl RunDriver {
         }
         Ok(ShutdownOutcome {
             exit_code: status.code(),
-            terminated_by_signal: cfg!(unix).then(|| signal_of(&status)),
+            terminated_by_signal: cfg!(unix).then(|| signal_of(status)),
             stderr_tail,
             error_notes: self.error_notes,
         })
@@ -578,14 +578,14 @@ pub struct ShutdownOutcome {
 /// Returns the terminating signal of `status` on Unix, or `None` when the
 /// process exited normally.
 #[cfg(unix)]
-fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal()
 }
 
 /// Non-Unix fallback: signal termination is not observable.
 #[cfg(not(unix))]
-fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
@@ -1360,7 +1360,7 @@ pub fn run_stop_confirm_scenario(
             match idle.process.child.try_wait() {
                 Ok(Some(status)) => {
                     exited = true;
-                    exit_signal = cfg!(unix).then(|| signal_of(&status));
+                    exit_signal = cfg!(unix).then(|| signal_of(status));
                     break;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),

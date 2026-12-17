@@ -63,7 +63,7 @@ pub(super) enum CompactOutcome {
 pub(super) fn fork_session(
     mut session: PiSession,
     request: ForkRequest,
-    checks: PiChecks,
+    checks: &PiChecks,
     approved: bool,
     cwd: &Path,
     state: &Path,
@@ -104,7 +104,7 @@ pub(super) fn fork_session(
 pub(super) fn compact_session(
     mut session: PiSession,
     instructions: &str,
-    checks: PiChecks,
+    checks: &PiChecks,
     approved: bool,
     cwd: &Path,
 ) -> (Option<PiSession>, CompactOutcome) {

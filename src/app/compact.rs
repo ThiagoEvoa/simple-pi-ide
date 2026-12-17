@@ -100,7 +100,7 @@ impl RootView {
         });
         let checks = self.pi_checks.clone();
         let task = cx.background_spawn(async move {
-            chat_runtime::compact_session(session, &instructions, checks, approved, &cwd)
+            chat_runtime::compact_session(session, &instructions, &checks, approved, &cwd)
         });
         cx.spawn(async move |this, cx| {
             let (mut session, outcome) = task.await;

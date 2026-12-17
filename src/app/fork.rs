@@ -236,7 +236,7 @@ impl RootView {
             } else {
                 ForkRequest::Fork(entry_id)
             };
-            chat_runtime::fork_session(session, request, checks, approved, &cwd, &state, &owner)
+            chat_runtime::fork_session(session, request, &checks, approved, &cwd, &state, &owner)
         });
         cx.spawn(async move |this, cx| {
             let (mut session, guard) = fork.await;

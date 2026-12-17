@@ -232,7 +232,7 @@ impl RootView {
         cx.spawn_in(window, async move |this, cx| {
             let moved = deleting.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_project_trash(project, keys, moved, window, cx);
+                this.finish_project_trash(project, keys, &moved, window, cx);
             });
         })
         .detach();
@@ -243,7 +243,7 @@ impl RootView {
         &mut self,
         project: PathBuf,
         keys: Vec<HistoryKey>,
-        moved: Vec<HistoryKey>,
+        moved: &[HistoryKey],
         window: &Window,
         cx: &mut Context<Self>,
     ) {

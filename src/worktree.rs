@@ -66,7 +66,7 @@ impl WorkingContext {
             }
             Err(error) => return Err(Self::setup_error(error)),
         };
-        Self::isolate(&project, repository, state_dir, &git, root).map_err(Self::setup_error)
+        Self::isolate(&project, repository, state_dir, &git, &root).map_err(Self::setup_error)
     }
 
     const fn shared(path: PathBuf, reason: &'static str) -> Self {
@@ -93,7 +93,7 @@ impl WorkingContext {
         repository: &Path,
         state_dir: &Path,
         git: &Git<'_>,
-        root: String,
+        root: &str,
     ) -> Result<Self, String> {
         let root = Path::new(
             root.strip_suffix('\n')
@@ -267,7 +267,7 @@ impl<'a> Git<'a> {
     /// Only a failed native lookup with a definitively empty search establishes
     /// missing Git. An existing (even dangling) candidate, inaccessible entry,
     /// broken interpreter or unknown native default must fail closed instead.
-    fn launch_error(&self, error: std::io::Error) -> GitError {
+    fn launch_error(&self, error: &std::io::Error) -> GitError {
         if error.kind() == std::io::ErrorKind::NotFound
             && let Some(path) = &self.path
             && std::env::split_paths(path).all(|dir| {
@@ -331,7 +331,7 @@ impl<'a> Git<'a> {
                 command.env_remove(key);
             }
         }
-        let mut child = command.spawn().map_err(|error| self.launch_error(error))?;
+        let mut child = command.spawn().map_err(|error| self.launch_error(&error))?;
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let mut out = Vec::new();
