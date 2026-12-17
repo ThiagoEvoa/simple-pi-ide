@@ -112,20 +112,19 @@ gpui = { version = "0.3", features = ["test-support"] }
 # ---------------------------------------------------------------------------
 # Strict lint policy
 # ---------------------------------------------------------------------------
-# Every Clippy lint group is denied: the default groups (correctness,
-# suspicious, style, complexity, perf via `all`), plus `pedantic`, `nursery`,
-# and `cargo`. Any violation is a hard error for `cargo clippy`, `cargo
-# build`, and `cargo test`, so scripts/fast-checks.sh fails the gate on the
-# first lint instead of silently warning. rustc's `unused` group is denied as
-# well. The `restriction` group is deliberately NOT enabled: it is a
+# The default Clippy groups (correctness, suspicious, style, complexity,
+# and perf via `all`) are denied, plus `pedantic`, `nursery`,
+# and `cargo`. Clippy violations are errors when Clippy is run; CI and
+# scripts/fast-checks.sh run it in the default and dev-probes configurations.
+# rustc's `unused` group is denied in builds and tests as well. The
+# `restriction` group is deliberately NOT enabled: it is a
 # collection of highly opinionated style lints (measured: ~10k violations in
 # this tree, e.g. implicit_return, unwrap_used, absolute_paths) that would
 # require hundreds of blanket allows rather than real fixes.
 #
-# Lints that cannot be satisfied in this tree are allowed above with the
-# reason; test-harness-only lints are allowed per file where they fire
-# (see the `#![cfg_attr(test, ...)]` in src/lib.rs and the headers of
-# tests/behavior/*.rs) so production code stays fully checked.
+# Manifest-level exceptions are documented below; other exceptions are
+# scoped to affected functions or test/probe code with their reasons
+# (see the `#![cfg_attr(test, ...)]` in src/lib.rs and probe headers).
 [lints.rust]
 unused = "deny"
 
