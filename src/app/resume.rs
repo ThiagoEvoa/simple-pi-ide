@@ -370,6 +370,8 @@ impl RootView {
         None
     }
 
+    // GPUI supplies f32 pixel ratios; Rust’s saturating float-to-usize cast preserves the existing page-step behavior.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn resume_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chooser) = &mut self.resume_chooser else {
             return;

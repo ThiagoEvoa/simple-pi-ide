@@ -61,6 +61,8 @@ impl RootView {
         }
     }
 
+    // GPUI scroll offsets are f32 pixels; extremely large choice indices may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     pub(super) fn slash_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;

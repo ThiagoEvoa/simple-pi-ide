@@ -1041,6 +1041,8 @@ impl RootView {
         }
     }
 
+    // GPUI scroll offsets are f32 pixels; large model indices may lose subpixel precision.
+    #[allow(clippy::cast_precision_loss)]
     fn model_picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -1211,6 +1213,8 @@ impl RootView {
         }
     }
 
+    // GPUI scroll offsets are f32 pixels; large choice indices may lose subpixel precision.
+    #[allow(clippy::cast_precision_loss)]
     fn thinking_picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -2128,6 +2132,8 @@ impl RootView {
         }
     }
 
+    // GPUI line metrics are f32 pixels; extremely large wrap counts may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     fn move_composer_vertical(
         &mut self,
         down: bool,
@@ -2223,6 +2229,8 @@ impl RootView {
     /// visible: shape the text the same way `composer_index_for_point` does,
     /// then convert the caret from content space into the scroll-adjusted
     /// viewport that `composer_scroll` tracks.
+    // GPUI line metrics are f32 pixels; extremely large wrap counts may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     fn ensure_composer_caret_visible(&self, window: &Window, cx: &mut Context<Self>) {
         let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
             return;
@@ -3601,7 +3609,7 @@ impl RootView {
                                             .role(gpui::accesskit::Role::Tab)
                                             .aria_label(title)
                                             .aria_selected(selected)
-                                            .tab_index(order as isize)
+                                            .tab_index(isize::try_from(order).unwrap_or(isize::MAX))
                                             .focus_visible(|style| style.border_color(rgb(TEXT_PRIMARY)))
                                             .debug_selector(move || format!("unsent-chat-{id}"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -4056,6 +4064,8 @@ impl Focusable for RootView {
     }
 }
 
+// GPUI hit testing uses f32 pixels; extremely large wrap counts may lose precision.
+#[allow(clippy::cast_precision_loss)]
 fn composer_index_for_point(
     message: &str,
     layout: Option<&(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,

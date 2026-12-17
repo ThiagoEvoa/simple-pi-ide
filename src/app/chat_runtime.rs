@@ -521,6 +521,8 @@ mod tests {
             std::fs::set_permissions(pi, std::fs::Permissions::from_mode(0o755)).unwrap();
             Self(path.canonicalize().unwrap())
         }
+        // Test callers use the same optional session-slot contract as the production runtime.
+        #[allow(clippy::unnecessary_wraps)]
         fn session(&self) -> Option<PiSession> {
             let checks = PiChecks::default();
             let run = checks

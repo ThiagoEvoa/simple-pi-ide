@@ -320,7 +320,10 @@ async fn settings_picker_wheel_does_not_scroll_chat_behind_it(cx: &mut TestAppCo
             "opening a picker must show the top of the list, even when the selected option is near the end"
         );
 
-        for delta in [100., -10000., -100., 50., 10000., 100.] {
+        for (event_index, delta) in [100., -10000., -100., 50., 10000., 100.]
+            .into_iter()
+            .enumerate()
+        {
             vctx.simulate_event(wheel(wheel_position, delta));
             settle(cx, &mut vctx);
             let after = vctx.debug_bounds("transcript-message-0").unwrap();
@@ -328,7 +331,7 @@ async fn settings_picker_wheel_does_not_scroll_chat_behind_it(cx: &mut TestAppCo
                 after.origin, history.origin,
                 "scroll leaked behind picker (model={model_picker}, choices={choice_count}, delta={delta})"
             );
-            if choice_count == 30 && delta == -10000. {
+            if choice_count == 30 && event_index == 1 {
                 assert!(
                     vctx.debug_bounds(option).unwrap().top() < first.top(),
                     "the popup itself must still scroll"

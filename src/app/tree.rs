@@ -223,6 +223,8 @@ impl RootView {
 
     // GPUI element tree for the file tree; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
+    // GPUI indentation is in f32 pixels; extreme tree depths may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     pub(super) fn render_tree(
         &self,
         window: &mut Window,
