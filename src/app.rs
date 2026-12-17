@@ -793,7 +793,7 @@ impl RootView {
     /// clicking it never moves the caret in the text area.
     fn render_composer_footer(
         &self,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
         can_send: bool,
         send_label: &'static str,
         activity_reason: Option<&'static str>,
@@ -843,7 +843,7 @@ impl RootView {
     fn render_model_trigger(
         &self,
         chat: &Chat,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
         label: &str,
     ) -> impl IntoElement {
         let expanded = chat.model_picker_expanded;
@@ -885,7 +885,7 @@ impl RootView {
 
     // GPUI element tree for the model picker popup; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
-    fn render_model_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_model_picker_popup(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let choices = chat.pi_selections.as_ref();
         let models = choices.map_or_default(|c| c.models.clone());
         let selected = chat.selected_model();
@@ -1083,7 +1083,7 @@ impl RootView {
     fn render_thinking_trigger(
         &self,
         chat: &Chat,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
         label: &str,
     ) -> impl IntoElement {
         let expanded = chat.thinking_picker_expanded;
@@ -1123,11 +1123,7 @@ impl RootView {
             }))
     }
 
-    fn render_thinking_picker_popup(
-        &self,
-        chat: &Chat,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_thinking_picker_popup(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let levels = chat.thinking_levels().unwrap_or_default().to_vec();
         let selected = chat.selected_thinking();
         // Short lists and scroll boundaries must not pass wheel input to chat.
@@ -1401,7 +1397,7 @@ impl RootView {
             )
     }
 
-    fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_pi_selections(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
         if let Some(error) = chat.pi_selection_error {
@@ -3383,7 +3379,7 @@ impl RootView {
     /// that project.
     // GPUI element tree for the sidebar entries; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
-    fn sidebar_entries(&self, standalone: bool, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
+    fn sidebar_entries(&self, standalone: bool, cx: &Context<Self>) -> Vec<impl IntoElement> {
         self.sidebar_groups()
             .filter(|(group, _)| (*group == SidebarGroup::Chat) == standalone)
             .map(|(ix, project)| {

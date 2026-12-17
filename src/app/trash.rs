@@ -17,7 +17,7 @@ pub(super) struct DeleteDialog {
 }
 
 impl RootView {
-    pub(super) fn delete_control(&self, chat: &Chat, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn delete_control(&self, chat: &Chat, cx: &Context<Self>) -> gpui::AnyElement {
         div().id("delete-session").role(gpui::Role::Button).aria_label("Delete session")
             .aria_description(if chat.history_key.is_some() {
                 "Move only this saved session to macOS Trash after confirmation; running sessions must be stopped first"

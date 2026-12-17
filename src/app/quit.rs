@@ -346,7 +346,7 @@ impl RootView {
 
     // GPUI element tree for the quit dialog; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
-    pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_quit_dialog(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if self.pi_checks.is_closed() {
             return div()
                 .id("quit-dialog")

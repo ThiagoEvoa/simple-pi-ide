@@ -67,7 +67,7 @@ impl RootView {
         Ok(revision)
     }
 
-    pub(super) fn render_project_save_status(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn render_project_save_status(&self, cx: &Context<Self>) -> gpui::AnyElement {
         let status = match self.project_save_status {
             ProjectSaveStatus::Unchanged => return div().into_any_element(),
             ProjectSaveStatus::Pending => "Saving project changes… Not yet confirmed saved.",

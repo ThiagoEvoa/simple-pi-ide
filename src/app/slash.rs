@@ -344,7 +344,7 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn render_slash(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_slash(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let open = chat.slash.open(&chat.message);
         let matches = Chooser::matches(&chat.message);
         div().flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))

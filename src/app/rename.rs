@@ -15,7 +15,7 @@ pub(super) struct RenameDialog {
 }
 
 impl RootView {
-    pub(super) fn rename_control(&self, chat: &Chat, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn rename_control(&self, chat: &Chat, cx: &Context<Self>) -> gpui::AnyElement {
         let enabled = !chat.is_busy()
             && chat.session.is_some()
             && !chat.chat_runtime.is_closed()
