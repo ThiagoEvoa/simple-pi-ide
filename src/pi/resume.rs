@@ -3,7 +3,7 @@ use super::*;
 
 pub(crate) struct ResumedSession {
     pub session: PiSession,
-    pub history: Vec<(String, TranscriptEntry)>,
+    pub history: Vec<HistoryMessage>,
     pub saved: SavedSession,
 }
 
@@ -19,7 +19,7 @@ pub(crate) enum ResumeOutcome {
 
 pub(crate) struct HistoryOnly {
     pub saved: SavedSession,
-    pub history: Vec<(String, TranscriptEntry)>,
+    pub history: Vec<HistoryMessage>,
 }
 
 impl PiLaunch {
@@ -126,20 +126,29 @@ impl PiLaunch {
 /// Build the inspectable transcript from Pi message records. Shared by the
 /// live RPC resume and SPI-032's read-only SDK projection so both apply the same
 /// policy (no images or private thinking/opaque metadata in the transcript).
-fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEntry)>, ()> {
-    let mut history: Vec<(String, TranscriptEntry)> = Vec::new();
+fn transcript_history(messages: Vec<Value>) -> Result<Vec<HistoryMessage>, ()> {
+    let mut history: Vec<HistoryMessage> = Vec::new();
     for message in messages {
         let role = message["role"].as_str().ok_or(())?;
         // Pi custom messages may participate in context without being visible.
         if role == "custom" && message["display"] == false {
             continue;
         }
+        // The session file carries an RFC3339 timestamp per message; keep it
+        // verbatim for the transcript's in-bubble clock and day chips.
+        let timestamp = message["timestamp"]
+            .as_str()
+            .filter(|timestamp| !timestamp.is_empty())
+            .map(str::to_owned);
         if role == "toolResult" {
             let id = message["toolCallId"].as_str().ok_or(())?;
-            if let Some((_, TranscriptEntry::Tool(tool))) = history
+            if let Some(tool) = history
                 .iter_mut()
                 .rev()
-                .find(|(_, entry)| matches!(entry, TranscriptEntry::Tool(tool) if tool.id == id))
+                .find_map(|record| match &mut record.entry {
+                    TranscriptEntry::Tool(tool) if tool.id == id => Some(tool),
+                    _ => None,
+                })
             {
                 if message["toolName"].as_str() != Some(tool.name.as_str()) {
                     return Err(());
@@ -165,7 +174,11 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
         };
         if let Some(text) = message["content"].as_str() {
             if !text.is_empty() {
-                history.push((label.clone(), TranscriptEntry::Text(text.to_owned())));
+                history.push(HistoryMessage {
+                    role: label.clone(),
+                    timestamp: timestamp.clone(),
+                    entry: TranscriptEntry::Text(text.to_owned()),
+                });
             }
         } else if let Some(content) = message["content"].as_array() {
             for block in content {
@@ -173,13 +186,18 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
                     Some("text") => {
                         let text = block["text"].as_str().ok_or(())?;
                         if !text.is_empty() {
-                            history.push((label.clone(), TranscriptEntry::Text(text.to_owned())));
+                            history.push(HistoryMessage {
+                                role: label.clone(),
+                                timestamp: timestamp.clone(),
+                                entry: TranscriptEntry::Text(text.to_owned()),
+                            });
                         }
                     }
                     Some("toolCall") if role == "assistant" => {
-                        history.push((
-                            label.clone(),
-                            TranscriptEntry::Tool(ToolAction {
+                        history.push(HistoryMessage {
+                            role: label.clone(),
+                            timestamp: timestamp.clone(),
+                            entry: TranscriptEntry::Tool(ToolAction {
                                 id: block["id"].as_str().ok_or(())?.into(),
                                 name: block["name"].as_str().ok_or(())?.into(),
                                 args: serde_json::to_string(&block["arguments"]).map_err(|_| ())?,
@@ -191,7 +209,7 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<(String, TranscriptEnt
                                 progress: Vec::new(),
                                 output: None,
                             }),
-                        ));
+                        });
                     }
                     // Images and private thinking/opaque metadata are not
                     // transcript text; same policy as live streaming.
@@ -210,7 +228,7 @@ impl PiSession {
     pub(super) fn resume_messages(
         &mut self,
         deadline: Instant,
-    ) -> Result<Vec<(String, TranscriptEntry)>, ()> {
+    ) -> Result<Vec<HistoryMessage>, ()> {
         self.write(
             json!({"id":"ide-resume-messages", "type":"get_messages"}),
             deadline,

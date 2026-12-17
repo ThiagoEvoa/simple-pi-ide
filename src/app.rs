@@ -58,13 +58,14 @@ use crate::pi::{
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
+    App, Bounds, Context, Div, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
     WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, text,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use unicode_segmentation::UnicodeSegmentation;
 
 // GPUI supplies text insertion, but editing/selection commands belong to the
@@ -130,6 +131,7 @@ mod resume;
 mod session_info;
 mod slash;
 mod state_writer;
+mod timestamps;
 mod trash;
 mod tree;
 use quit::{Quit, QuitDialog};
@@ -404,6 +406,9 @@ struct Chat {
     messages: Vec<ChatMessage>,
     transcript_scroll: gpui::ScrollHandle,
     tool_details: HashMap<usize, ToolDetails>,
+    // Indices of text messages the reader chose to expand past the collapsed
+    // height cap; absent from the set means collapsed (or not collapsible).
+    expanded_messages: HashSet<usize>,
     files: files::Files,
     run_error: Option<TurnError>,
     completed_pi: bool,
@@ -434,7 +439,36 @@ struct ToolDetails {
 struct ChatMessage {
     entry: TranscriptEntry,
     role: String,
+    // The send instant driving the in-bubble clock; None when a restored
+    // record carries no usable timestamp.
+    sent_at: Option<SystemTime>,
 }
+
+impl ChatMessage {
+    /// WhatsApp alignment: user-authored messages — including one whose
+    /// acceptance never confirmed — render on the right; Pi renders left.
+    fn is_outgoing(&self) -> bool {
+        self.role == "You" || self.role.starts_with("Not sent")
+    }
+
+    /// A text bubble grows a shrink/expand toggle when it is long enough
+    /// that the collapsed height cap would clip it: more than a handful of
+    /// lines, or a wall of text that wraps past the cap at the bubble's
+    /// 640px width. Short messages never grow a toggle.
+    fn is_collapsible_text(&self) -> bool {
+        let TranscriptEntry::Text(value) = &self.entry else {
+            return false;
+        };
+        value.lines().count() > COLLAPSE_LINE_THRESHOLD
+            || value.chars().count() > COLLAPSE_CHAR_THRESHOLD
+    }
+}
+
+/// Collapsed text bubbles cap their text at `COLLAPSE_MAX_TEXT_HEIGHT`; the
+/// shrink/expand toggle only appears on messages longer than these limits.
+const COLLAPSE_MAX_TEXT_HEIGHT: f32 = 132.;
+const COLLAPSE_LINE_THRESHOLD: usize = 6;
+const COLLAPSE_CHAR_THRESHOLD: usize = 400;
 
 impl Chat {
     /// The chat name rendered in the sidebar and the chat header. Both must
@@ -493,6 +527,7 @@ impl Chat {
             messages: Vec::new(),
             transcript_scroll: gpui::ScrollHandle::new(),
             tool_details: HashMap::new(),
+            expanded_messages: HashSet::new(),
             files: files::Files::new(),
             run_error: None,
             completed_pi: false,
@@ -652,6 +687,7 @@ impl Chat {
                         )
                     },
                 ),
+                sent_at: Some(SystemTime::now()),
                 entry,
             }));
     }
@@ -2490,6 +2526,7 @@ impl RootView {
                     chat.transcript_scroll.scroll_to_bottom();
                     chat.messages.push(ChatMessage {
                         role: "You".to_owned(),
+                        sent_at: Some(SystemTime::now()),
                         entry: TranscriptEntry::Text(prompt.clone()),
                     });
                     // Preserve edits made during readiness. Clear only the submitted
@@ -2663,6 +2700,27 @@ impl RootView {
                     focus: cx.focus_handle().tab_index(0).tab_stop(true),
                 });
             details.expanded = !details.expanded;
+            cx.notify();
+        }
+    }
+
+    /// Shrink/expand toggle for a long text bubble: flips the index in or
+    /// out of `expanded_messages` so the transcript re-renders with (or
+    /// without) the collapsed height cap.
+    fn toggle_message_expansion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+            && matches!(
+                chat.messages.get(index).map(|message| &message.entry),
+                Some(TranscriptEntry::Text(_))
+            )
+        {
+            if !chat.expanded_messages.remove(&index) {
+                chat.expanded_messages.insert(index);
+            }
             cx.notify();
         }
     }
@@ -2914,73 +2972,16 @@ impl RootView {
                 .child(
                     div().id("chat-transcript").role(gpui::Role::Group).aria_label("Chat transcript").debug_selector(|| "chat-transcript".to_string())
                         .flex_1().min_h_0().when(has_messages, |view| view.min_h(px(80.)))
-                        .overflow_y_scroll().track_scroll(&chat.transcript_scroll).flex().flex_col().gap_3()
+                        // Bottom padding so the last bubble can scroll clear of
+                        // the composer edge instead of ending flush against it.
+                        .pb_4()
+                        .overflow_y_scroll().track_scroll(&chat.transcript_scroll).flex().flex_col()
                         .text_sm().text_color(rgb(TEXT_PRIMARY))
                         // Same collapse as the context block: the unsent
                         // marker stays in the accessibility tree but is not
                         // painted on an otherwise clean chat pane.
                         .when(!has_messages, |view| view.child(div().h(px(0.)).overflow_hidden().child(text!("New chat · not sent"))))
-                        .children(chat.messages.iter().enumerate().map(|(index, message)| {
-                            let row = div().id(format!("message-{index}"))
-                                .debug_selector(move || format!("transcript-message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
-                            match &message.entry {
-                                TranscriptEntry::Text(value) => row
-                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(
-                                        if message.role.starts_with("Pi · ") { "Pi".to_owned() } else { message.role.clone() }
-                                    )))
-                                    .child(text!(value.clone()))
-                                    .children(self.text_file_links(chat, value, index, cx)),
-                                TranscriptEntry::Tool(tool) => {
-                                    let details = chat.tool_details.get(&index).filter(|details| details.expanded);
-                                    let expanded = details.is_some();
-                                    let label = format!("{} {} tool {}", if expanded { "Collapse" } else { "Expand" }, tool.name, tool.id);
-                                    row.border_1().border_color(rgb(0x44464d)).rounded_sm().p_2()
-                                        .child(div().id(format!("tool-toggle-{index}"))
-                                            .debug_selector(move || format!("tool-toggle-{index}"))
-                                            .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
-                                            .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
-                                            .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
-                                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                                            .child(text!(label))
-                                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
-                                        .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
-                                            .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
-                                        .children(self.tool_file_links(chat, tool, index, cx))
-                                        .when_some(details, |row, details| row.child(
-                                            div().id(format!("tool-details-{index}"))
-                                                .debug_selector(move || format!("tool-details-{index}"))
-                                                .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
-                                                .aria_description("Full content. Scroll with arrow keys, Page Up, Page Down, Home or End. Tab returns to other controls.")
-                                                .tab_index(0).tab_stop(true)
-                                                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                                                .track_focus(&details.focus)
-                                                .key_context("ToolDetails")
-                                                .on_action(cx.listener(move |this, _: &ToolUp, _, cx| this.scroll_tool(index, "up", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolDown, _, cx| this.scroll_tool(index, "down", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolLeft, _, cx| this.scroll_tool(index, "left", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolRight, _, cx| this.scroll_tool(index, "right", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolPageUp, _, cx| this.scroll_tool(index, "pageup", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolPageDown, _, cx| this.scroll_tool(index, "pagedown", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolHome, _, cx| this.scroll_tool(index, "home", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolEnd, _, cx| this.scroll_tool(index, "end", cx)))
-                                                .track_scroll(&details.scroll)
-                                                .max_h(px(180.)).w_full().min_w_0().overflow_scroll()
-                                                .flex().flex_col().gap_2().font_family("Menlo")
-                                                .child(div().flex_none().child(text!("Arguments (Pi-reported)")))
-                                                .child(div().flex_none().child(text!(tool.args.clone())))
-                                                .children(tool.progress.iter().enumerate().map(|(update, blocks)| {
-                                                    div().id(format!("progress-{update}")).flex_none().flex().flex_col().gap_1()
-                                                        .child(text!(format!("Progress update {}", update + 1)))
-                                                        .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone()))))
-                                                }))
-                                                .when_some(tool.output.as_ref(), |details, blocks| details
-                                                    .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
-                                                    .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
-                                                    .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
-                                        ))
-                                }
-                            }
-                        })),
+                        .children(self.render_transcript(chat, cx)),
                 )
                 .child(self.render_pi_selections(chat, cx))
                 .when(slash::is_command_draft(&chat.message), |view| view.child(self.render_slash(chat, cx)))
@@ -3615,6 +3616,220 @@ impl Drop for RootView {
         // Nonblocking fallback. The reaper retains ownership even if no UI
         // callback survives. Normal Quit awaits the barrier before termination.
         self.pi_checks.begin_shutdown();
+    }
+}
+
+impl RootView {
+    /// WhatsApp-style transcript items: one sender bubble per message.
+    /// Consecutive messages from the same sender sit closer together than a
+    /// sender switch. Messages whose timestamp is unusable get no clock and
+    /// keep the plain sender-switch spacing — never an invented time.
+    fn render_transcript(&self, chat: &Chat, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        let mut previous_sender: Option<bool> = None;
+        for (index, message) in chat.messages.iter().enumerate() {
+            let outgoing = message.is_outgoing();
+            let margin = match previous_sender {
+                None => px(8.0),
+                Some(previous) if previous == outgoing => px(2.0),
+                Some(_) => px(12.0),
+            };
+            previous_sender = Some(outgoing);
+            items.push(
+                self.render_message_row(chat, message, index, outgoing, margin, cx)
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    /// One transcript row: the sender bubble aligned to the outgoing (right)
+    /// or incoming (left) side, with the local clock time inside the bubble's
+    /// bottom-right corner. Long text bubbles also grow a Show more/Show less
+    /// toggle that shrinks or restores the collapsed height cap. The sender's
+    /// role label stays in the accessibility tree but is not painted, so the
+    /// WhatsApp bubbles carry the visual identity while screen readers keep
+    /// the bare role.
+    fn render_message_row(
+        &self,
+        chat: &Chat,
+        message: &ChatMessage,
+        index: usize,
+        outgoing: bool,
+        margin: gpui::Pixels,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let row = div()
+            .id(format!("message-{index}"))
+            .debug_selector(move || format!("transcript-message-{index}"))
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .mt(margin)
+            .flex()
+            .flex_col()
+            .when(outgoing, |row| row.items_end());
+        match &message.entry {
+            TranscriptEntry::Text(value) => {
+                let role_label = if message.role.starts_with("Pi · ") {
+                    "Pi".to_owned()
+                } else {
+                    message.role.clone()
+                };
+                let collapsible = message.is_collapsible_text();
+                let expanded = collapsible && chat.expanded_messages.contains(&index);
+                let mut bubble = div()
+                    .max_w(px(640.))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                bubble = if outgoing {
+                    bubble
+                        .bg(rgb(0x365782))
+                        .rounded_lg()
+                        .rounded_br_sm()
+                        .self_end()
+                } else {
+                    bubble
+                        .bg(rgb(0x2f3138))
+                        .rounded_lg()
+                        .rounded_bl_sm()
+                        .self_start()
+                };
+                row
+                    .child(
+                        div()
+                            .h(px(0.))
+                            .overflow_hidden()
+                            .text_color(rgb(TEXT_SECONDARY))
+                            .child(text!(role_label)),
+                    )
+                    .child(
+                        bubble
+                            .child(div().w_full().min_w_0()
+                                .when(collapsible && !expanded, |text| {
+                                    text.max_h(px(COLLAPSE_MAX_TEXT_HEIGHT))
+                                        .overflow_hidden()
+                                })
+                                .child(text!(value.clone())))
+                            .children(self.text_file_links(chat, value, index, cx))
+                            .when(collapsible, |bubble| bubble.child(
+                                div()
+                                    .id(format!("message-expand-{index}"))
+                                    .debug_selector(move || format!("message-expand-{index}"))
+                                    .self_end()
+                                    .role(gpui::Role::Button)
+                                    .aria_label(if expanded {
+                                        "Collapse message"
+                                    } else {
+                                        "Expand message"
+                                    })
+                                    .aria_expanded(expanded)
+                                    .cursor_pointer().px_1().rounded_sm()
+                                    .text_sm().text_color(rgb(ACCENT_BLUE))
+                                    .tab_index(0).tab_stop(true)
+                                    .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                    .child(text!(if expanded { "Show less" } else { "Show more" }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_message_expansion(index, cx)
+                                    })),
+                            ))
+                            .when_some(
+                                message.sent_at.and_then(timestamps::clock_label),
+                                |bubble, clock| {
+                                    bubble.child(
+                                        div()
+                                            .w_full()
+                                            .flex()
+                                            .justify_end()
+                                            .text_sm()
+                                            .text_color(rgb(if outgoing {
+                                                TEXT_SECONDARY
+                                            } else {
+                                                TEXT_QUIET
+                                            }))
+                                            .child(text!(clock)),
+                                    )
+                                },
+                            ),
+                    )
+            }
+            TranscriptEntry::Tool(tool) => {
+                let details = chat.tool_details.get(&index).filter(|details| details.expanded);
+                let expanded = details.is_some();
+                let label = format!(
+                    "{} {} tool {}",
+                    if expanded { "Collapse" } else { "Expand" },
+                    tool.name,
+                    tool.id
+                );
+                row.border_1()
+                    .border_color(rgb(0x44464d))
+                    .bg(rgb(0x2f3138))
+                    .rounded_lg()
+                    .p_2()
+                    .gap_1()
+                    .child(div().id(format!("tool-toggle-{index}"))
+                        .debug_selector(move || format!("tool-toggle-{index}"))
+                        .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
+                        .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
+                        .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
+                        .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                        .child(text!(label))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
+                    .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
+                        .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
+                    .children(self.tool_file_links(chat, tool, index, cx))
+                    .when_some(
+                        message.sent_at.and_then(timestamps::clock_label),
+                        |row, clock| {
+                            row.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_end()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_QUIET))
+                                    .child(text!(clock)),
+                            )
+                        },
+                    )
+                    .when_some(details, |row, details| row.child(
+                        div().id(format!("tool-details-{index}"))
+                            .debug_selector(move || format!("tool-details-{index}"))
+                            .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
+                            .aria_description("Full content. Scroll with arrow keys, Page Up, Page Down, Home or End. Tab returns to other controls.")
+                            .tab_index(0).tab_stop(true)
+                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                            .track_focus(&details.focus)
+                            .key_context("ToolDetails")
+                            .on_action(cx.listener(move |this, _: &ToolUp, _, cx| this.scroll_tool(index, "up", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolDown, _, cx| this.scroll_tool(index, "down", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolLeft, _, cx| this.scroll_tool(index, "left", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolRight, _, cx| this.scroll_tool(index, "right", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolPageUp, _, cx| this.scroll_tool(index, "pageup", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolPageDown, _, cx| this.scroll_tool(index, "pagedown", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolHome, _, cx| this.scroll_tool(index, "home", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolEnd, _, cx| this.scroll_tool(index, "end", cx)))
+                            .track_scroll(&details.scroll)
+                            .max_h(px(180.)).w_full().min_w_0().overflow_scroll()
+                            .flex().flex_col().gap_2().font_family("Menlo")
+                            .child(div().flex_none().child(text!("Arguments (Pi-reported)")))
+                            .child(div().flex_none().child(text!(tool.args.clone())))
+                            .children(tool.progress.iter().enumerate().map(|(update, blocks)| {
+                                div().id(format!("progress-{update}")).flex_none().flex().flex_col().gap_1()
+                                    .child(text!(format!("Progress update {}", update + 1)))
+                                    .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone()))))
+                            }))
+                            .when_some(tool.output.as_ref(), |details, blocks| details
+                                .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
+                                .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
+                                .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
+                    ))
+            }
+        }
     }
 }
 

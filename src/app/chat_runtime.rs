@@ -29,7 +29,7 @@
 //! It avoids speculative trait hierarchies and keeps the runtime private to
 //! the app module.
 
-use crate::pi::{ForkFailure, PiChecks, PiSession, Readiness, TranscriptEntry};
+use crate::pi::{ForkFailure, HistoryMessage, PiChecks, PiSession, Readiness};
 use std::path::{Path, PathBuf};
 
 /// Mutation results are not generic success flags: approval and Pi veto are
@@ -38,7 +38,7 @@ pub(super) enum ForkOutcome {
     NeedsApproval(PathBuf),
     GuardFailed(Readiness),
     Cancelled,
-    Forked(Vec<(String, TranscriptEntry)>),
+    Forked(Vec<HistoryMessage>),
     Failed(ForkFailure),
 }
 

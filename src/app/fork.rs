@@ -271,7 +271,14 @@ impl RootView {
                     chat.messages = history
                         .iter()
                         .cloned()
-                        .map(|(role, entry)| ChatMessage { role, entry })
+                        .map(|message| ChatMessage {
+                            role: message.role,
+                            sent_at: message
+                                .timestamp
+                                .as_deref()
+                                .and_then(timestamps::parse_timestamp),
+                            entry: message.entry,
+                        })
                         .collect();
                     chat.tool_details.clear();
                     chat.files = files::Files::new();
