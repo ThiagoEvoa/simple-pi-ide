@@ -664,12 +664,13 @@ pub fn run_events_scenario(
     report.check(
         "RPC: every observed record type is documented",
         rpc_documented,
-        match rpc_unknown.is_empty() {
-            true => format!(
+        if rpc_unknown.is_empty() {
+            format!(
                 "all {} labels covered by docs/json.md",
                 rpc.event_labels.len()
-            ),
-            false => format!("undocumented labels: {rpc_unknown:?}"),
+            )
+        } else {
+            format!("undocumented labels: {rpc_unknown:?}")
         },
     );
     report.check(
@@ -766,12 +767,13 @@ pub fn run_events_scenario(
     report.check(
         "CLI: every observed record type is documented",
         cli_documented,
-        match cli_unknown.is_empty() {
-            true => format!(
+        if cli_unknown.is_empty() {
+            format!(
                 "all {} labels covered by docs/json.md",
                 cli.event_labels.len()
-            ),
-            false => format!("undocumented labels: {cli_unknown:?}"),
+            )
+        } else {
+            format!("undocumented labels: {cli_unknown:?}")
         },
     );
     report.check(

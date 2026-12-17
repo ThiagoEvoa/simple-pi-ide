@@ -95,7 +95,7 @@ impl RootView {
                     chat.id,
                     StoredDraft {
                         project: project.to_string_lossy().into_owned(),
-                        message: chat.message.to_string(),
+                        message: chat.message.clone(),
                         title: chat.title.clone(),
                         cwd: chat
                             .working_context
