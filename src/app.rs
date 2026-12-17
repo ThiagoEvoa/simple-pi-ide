@@ -73,48 +73,91 @@ use unicode_segmentation::UnicodeSegmentation;
 gpui::actions!(
     composer,
     [
+        #[derive(Eq)]
         Backspace,
+        #[derive(Eq)]
         Delete,
+        #[derive(Eq)]
         Left,
+        #[derive(Eq)]
         Right,
+        #[derive(Eq)]
         SelectLeft,
+        #[derive(Eq)]
         SelectRight,
+        #[derive(Eq)]
         SelectAll,
+        #[derive(Eq)]
         HoldDraft,
+        #[derive(Eq)]
         SendPrompt,
+        #[derive(Eq)]
         InsertNewline,
+        #[derive(Eq)]
         CopyDraft,
+        #[derive(Eq)]
         CutDraft,
+        #[derive(Eq)]
         PasteDraft,
+        #[derive(Eq)]
         Up,
+        #[derive(Eq)]
         Down,
+        #[derive(Eq)]
         SelectUp,
+        #[derive(Eq)]
         SelectDown,
+        #[derive(Eq)]
         SlashUp,
+        #[derive(Eq)]
         SlashDown,
+        #[derive(Eq)]
         SlashHome,
+        #[derive(Eq)]
         SlashEnd,
+        #[derive(Eq)]
         SlashActivate,
+        #[derive(Eq)]
         SlashDismiss,
+        #[derive(Eq)]
         SlashOpen,
+        #[derive(Eq)]
         InspectPiChoices,
+        #[derive(Eq)]
         CancelSettingsPicker,
+        #[derive(Eq)]
         PickerConfirm,
+        #[derive(Eq)]
         PickerUp,
+        #[derive(Eq)]
         PickerDown,
+        #[derive(Eq)]
         PickerHome,
+        #[derive(Eq)]
         PickerEnd,
+        #[derive(Eq)]
         StopRun,
+        #[derive(Eq)]
         FocusNext,
+        #[derive(Eq)]
         FocusPrevious,
+        #[derive(Eq)]
         ToolUp,
+        #[derive(Eq)]
         ToolDown,
+        #[derive(Eq)]
         ToolLeft,
+        #[derive(Eq)]
         ToolRight,
+        #[derive(Eq)]
         ToolPageUp,
+        #[derive(Eq)]
         ToolPageDown,
+        #[derive(Eq)]
         ToolHome,
+        #[derive(Eq)]
         ToolEnd,
+        #[derive(Eq)]
         CloseFilePane
     ]
 );
@@ -144,7 +187,13 @@ pub fn install_native_quit_handler(cx: &App) {
 }
 
 // Keep session discovery available without a redundant sidebar entry.
-gpui::actions!(sessions, [BrowseSavedSessions]);
+gpui::actions!(
+    sessions,
+    [
+        #[derive(Eq)]
+        BrowseSavedSessions
+    ]
+);
 
 struct ComposerKeyBindings;
 impl gpui::Global for ComposerKeyBindings {}

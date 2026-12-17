@@ -4,7 +4,13 @@ use super::chat_runtime::{Activity, OperationKind};
 use super::*;
 use std::time::Duration;
 
-gpui::actions!(app, [Quit]);
+gpui::actions!(
+    app,
+    [
+        #[derive(Eq)]
+        Quit
+    ]
+);
 
 #[derive(Default)]
 pub(super) struct QuitDialog {

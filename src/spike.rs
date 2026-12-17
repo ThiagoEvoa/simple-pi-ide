@@ -19,7 +19,13 @@ use gpui::{
 
 // Action used by keyboard-only focus navigation (tab moves focus between
 // the transcript, the diff, and the composer).
-actions!(spike_actions, [TabNext]);
+actions!(
+    spike_actions,
+    [
+        #[derive(Eq)]
+        TabNext
+    ]
+);
 
 /// Size of the scripted transcript event stream started by the spike binary.
 pub const SCRIPTED_EVENT_COUNT: usize = 400;
