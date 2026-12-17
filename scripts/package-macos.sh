@@ -20,8 +20,15 @@ out="$(cd "$out" && pwd)"
 app="$out/Simple Pi IDE.app"
 [[ ! -e "$app" ]] || { echo "Already exists: $app" >&2; exit 1; }
 
+# The bundle icon is a required asset checked in next to this script's
+# repository (assets/AppIcon.icns, generated from assets/app-icon.png).
+script_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+icon="$script_dir/assets/AppIcon.icns"
+[[ -f "$icon" ]] || { echo "Missing icon: $icon" >&2; exit 1; }
+
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp "$binary" "$app/Contents/MacOS/simple-pi-ide-bin"
+cp "$icon" "$app/Contents/Resources/AppIcon.icns"
 # Finder does not inherit the terminal's PATH. Read the user's zsh login
 # configuration (e.g. Homebrew/nvm in .zprofile), then replace the launcher.
 cat > "$app/Contents/MacOS/simple-pi-ide" <<'LAUNCHER'
@@ -38,6 +45,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
   <key>CFBundleName</key><string>Simple Pi IDE</string>
   <key>CFBundleDisplayName</key><string>Simple Pi IDE</string>
   <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>CFBundleShortVersionString</key><string>$version</string>
   <key>CFBundleVersion</key><string>$build_number</string>
   <key>LSMinimumSystemVersion</key><string>12.0</string>
