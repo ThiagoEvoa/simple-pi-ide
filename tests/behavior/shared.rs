@@ -189,7 +189,7 @@ pub fn install_readiness_pi(fixture: &DisposableFixture, outcome: &str) {
     std::fs::create_dir_all(&bin).unwrap();
     // Synthetic secret used only to prove raw stdout/stderr is never presented.
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, os, sys, time
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -238,7 +238,7 @@ for line in sys.stdin:
     print(json.dumps({{'id': request['id'], 'type': 'response', 'command': kind,
         'success': outcome != 'rpc-error', 'data': data,
         'error': 'synthetic-secret-SPI014'}}), flush=True)
-"#
+"
     );
     let executable = bin.join("pi");
     std::fs::write(&executable, script).unwrap();
@@ -309,7 +309,7 @@ pub fn install_chat_pi(fixture: &DisposableFixture, outcome: &str) {
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, os, sys
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -368,7 +368,7 @@ for line in sys.stdin:
     else:
         sys.exit(4)
     emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
-"#,
+",
         receipt = fixture.root().join("pi-started"),
     );
     std::fs::write(bin.join("pi"), script).unwrap();
@@ -440,7 +440,7 @@ pub fn install_inspecting_pi(fixture: &DisposableFixture, inspection: &str) {
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, sys
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -462,7 +462,7 @@ for line in sys.stdin:
         import contextlib, io
         result = io.StringIO()
         with contextlib.redirect_stdout(result):
-            exec({inspect:?}, {{'mutate': request['message'] == 'mutate A'}})
+            exec({inspection:?}, {{'mutate': request['message'] == 'mutate A'}})
         emit({{'id':request['id'], 'type':'response','command':kind,'success':True,'data':{{'disposition':'started'}}}})
         emit({{'type':'message_end', 'message':{{'role':'assistant','content':[{{'type':'text','text':result.getvalue().strip()}}], 'stopReason':'stop'}}}})
         emit({{'type':'agent_settled','aborted':False}})
@@ -470,8 +470,7 @@ for line in sys.stdin:
     else:
         sys.exit(4)
     emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
-"#,
-        inspect = inspection
+"
     );
     std::fs::write(bin.join("pi"), script).unwrap();
     std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -501,7 +500,7 @@ pub fn install_spi026_profile(fixture: &DisposableFixture, profile: serde_json::
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, sys
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -522,7 +521,7 @@ for line in sys.stdin:
         response['data'] = {{'levels': [{{'secret': 'SPI026-private-diagnostic'}}]}}
     print(json.dumps(response), flush=True)
     if kind == 'prompt': print(json.dumps({{'type': 'agent_settled', 'aborted': False}}), flush=True)
-"#,
+",
         root = fixture.root().to_str().unwrap(),
     );
     std::fs::write(bin.join("pi"), script).unwrap();

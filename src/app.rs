@@ -182,17 +182,17 @@ const PENCIL_ICON_SVG: &[u8] = include_bytes!("../assets/pencil.svg");
 
 // Current dark-shell palette. GPUI itself supplies no application theme;
 // required labels must not fall back to its default black foreground.
-const TEXT_PRIMARY: u32 = 0xd7dade;
-const TEXT_SECONDARY: u32 = 0x9ca0a8;
+const TEXT_PRIMARY: u32 = 0x00d7_dade;
+const TEXT_SECONDARY: u32 = 0x009c_a0a8;
 /// Shared by the focused chat composer and active sidebar session.
-const ACCENT_BLUE: u32 = 0x4f8cff;
+const ACCENT_BLUE: u32 = 0x004f_8cff;
 /// Dimmer than TEXT_SECONDARY: marks a control that is present but currently
 /// unavailable (e.g. Rename/Delete on an unsent chat).
-const TEXT_DISABLED: u32 = 0x62666e;
+const TEXT_DISABLED: u32 = 0x0062_666e;
 /// Quieter than TEXT_SECONDARY: transient guidance and status hints (e.g. the
 /// sidebar's " · Running…" indicator) that must stay readable without drawing
 /// the eye.
-const TEXT_QUIET: u32 = 0x6b7078;
+const TEXT_QUIET: u32 = 0x006b_7078;
 
 /// The app-local state directory (SPI-010).
 ///
@@ -756,8 +756,8 @@ impl RootView {
                 .aria_description(activity_reason.unwrap_or(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" }))
                 .flex_none().size(px(28.)).rounded_full()
                 .flex().items_center().justify_center()
-                .bg(if can_send { rgb(0x3d6fe0) } else { rgb(0x3a3c42) })
-                .text_color(rgb(0xf2f3f5))
+                .bg(if can_send { rgb(0x003d_6fe0) } else { rgb(0x003a_3c42) })
+                .text_color(rgb(0x00f2_f3f5))
                 .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .when(stop_control.is_none(), |view| view.child(text!("↑")))
                 .when_some(stop_control, |view, (enabled, description)| view.child(
@@ -806,9 +806,9 @@ impl RootView {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x2f3138))
+            .bg(rgb(0x002f_3138))
             .text_color(rgb(TEXT_SECONDARY))
-            .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
+            .hover(|s| s.bg(rgb(0x003a_3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
             .debug_selector(|| "choose-next-model".to_owned())
@@ -860,10 +860,10 @@ impl RootView {
             .flex()
             .flex_col()
             .py_1()
-            .bg(rgb(0x1b1c20))
+            .bg(rgb(0x001b_1c20))
             .rounded_lg()
             .border_1()
-            .border_color(rgb(0x3a3d44))
+            .border_color(rgb(0x003a_3d44))
             .shadow_lg()
             .debug_selector(|| "model-picker".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
@@ -918,7 +918,7 @@ impl RootView {
                     .px_3()
                     .py_1()
                     .text_sm()
-                    .text_color(rgb(0x8b8f98))
+                    .text_color(rgb(0x008b_8f98))
                     .child(text!("Select model")),
             )
             .children(models.into_iter().enumerate().map(|(index, model)| {
@@ -936,7 +936,7 @@ impl RootView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
+                    .when(index == chat.model_cursor, |s| s.bg(rgb(0x0036_5782)))
                     .child(text!(label))
                     .when(is_selected, |s| s.child(text!("✓")))
                     .debug_selector(move || format!("model-option-{index}"))
@@ -1048,9 +1048,9 @@ impl RootView {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x2f3138))
+            .bg(rgb(0x002f_3138))
             .text_color(rgb(TEXT_SECONDARY))
-            .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
+            .hover(|s| s.bg(rgb(0x003a_3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
             .debug_selector(|| "choose-next-thinking".to_owned())
@@ -1090,7 +1090,7 @@ impl RootView {
             .mb(self.composer_scroll.bounds().size.height + px(24.))
             .w(px(280.)).max_h(px(224.)).overflow_y_scroll()
             .flex().flex_col().py_1()
-            .bg(rgb(0x1b1c20)).rounded_lg().border_1().border_color(rgb(0x3a3d44))
+            .bg(rgb(0x001b_1c20)).rounded_lg().border_1().border_color(rgb(0x003a_3d44))
             .shadow_lg()
             .debug_selector(|| "thinking-picker".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
@@ -1114,14 +1114,14 @@ impl RootView {
             } else {
                 "No verified thinking choices for this model. Retry Send or choose an available model. No replacement was selected by the IDE."
             })))
-            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x8b8f98)).child(text!("Select thinking")))
+            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x008b_8f98)).child(text!("Select thinking")))
             .children(levels.into_iter().enumerate().map(|(index, level)| {
                 let is_selected = selected.is_some_and(|selected| selected == level);
                 div().id(format!("thinking-option-{index}")).role(gpui::Role::Button)
                     .aria_label(format!("Use thinking {level} for next prompt"))
                     .cursor_pointer().h(px(28.)).flex_none().px_3()
                     .flex().items_center().justify_between().gap_2()
-                    .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x365782)))
+                    .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x0036_5782)))
                     .child(text!(level))
                     .when(is_selected, |s| s.child(text!("✓")))
                     .debug_selector(move || format!("thinking-option-{index}"))
@@ -2904,7 +2904,7 @@ impl RootView {
             .with_highlights((!selection.is_empty()).then_some((
                 selection.clone(),
                 gpui::HighlightStyle {
-                    background_color: Some(rgb(0x365782).into()),
+                    background_color: Some(rgb(0x0036_5782).into()),
                     ..Default::default()
                 },
             )));
@@ -2963,7 +2963,7 @@ impl RootView {
                     div().id("retry-working-context").role(gpui::Role::Button).aria_label("Retry working context")
                         .aria_description("Retry Git setup for this chat without sending or clearing the draft")
                         .tab_index(0).tab_stop(true).cursor_pointer().text_sm().text_color(rgb(TEXT_PRIMARY))
-                        .px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                        .px_3().py_1().rounded_sm().bg(rgb(0x0045_4851))
                         .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                         .child(text!("Retry working context"))
                         .debug_selector(|| "retry-working-context".to_string())
@@ -2997,9 +2997,9 @@ impl RootView {
                         .w_full()
                         .min_h(px(100.0))
                         .p_3()
-                        .bg(rgb(0x24252a))
+                        .bg(rgb(0x0024_252a))
                         .border_1()
-                        .border_color(rgb(0x44464d))
+                        .border_color(rgb(0x0044_464d))
                         .rounded_xl()
                         .when(focus.is_focused(window), |style| style.border_color(rgb(ACCENT_BLUE)))
                         .text_sm()
@@ -3215,13 +3215,13 @@ impl RootView {
                     div().id("shared-run-warning").role(gpui::Role::Alert)
                         .debug_selector(|| "shared-run-warning".to_string())
                         .flex_none().w_full().flex().flex_col().gap_2().p_2()
-                        .bg(rgb(0x383126)).text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .bg(rgb(0x0038_3126)).text_sm().text_color(rgb(TEXT_PRIMARY))
                         .child(text!(format!("Another IDE run is active in this working folder: {cwd}. Concurrent runs can change the same files. Continue with the captured message, or Cancel without sending.")))
                         .child(div().flex().gap_3().children([(false, "Cancel"), (true, "Continue")].map(|(proceed, label)| {
                             div().id(if proceed { "shared-run-continue" } else { "shared-run-cancel" })
                                 .role(gpui::Role::Button).aria_label(label)
                                 .aria_description(if proceed { "Allow this message to run concurrently in the same working folder" } else { "Do not start Pi or send this message; keep the draft" })
-                                .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                                .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x0045_4851))
                                 .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                                 .child(text!(label))
                                 .debug_selector(move || if proceed { "shared-run-continue".to_string() } else { "shared-run-cancel".to_string() })
@@ -3482,7 +3482,7 @@ impl RootView {
                             .aria_label(format!("{} sessions", project.name))
                             .aria_expanded(expanded)
                             .tab_index(0).tab_stop(true)
-                            .focus_visible(|style| style.bg(rgb(0x454851)))
+                            .focus_visible(|style| style.bg(rgb(0x0045_4851)))
                             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                     this.toggle_group(ix, cx);
@@ -3540,8 +3540,8 @@ impl RootView {
                                             // instead of stretching it to the row and
                                             // drawing its text top-aligned.
                                             .items_center()
-                                            .border_b_1().border_color(rgb(0x2d2e33))
-                                            .hover(|style| style.border_color(rgb(0x383a41)))
+                                            .border_b_1().border_color(rgb(0x002d_2e33))
+                                            .hover(|style| style.border_color(rgb(0x0038_3a41)))
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .cursor_pointer()
                                             .when(selected, |row| row
@@ -3590,9 +3590,9 @@ impl RootView {
                                         let keyboard_owner = owner.clone();
                                         let keyboard_row = row.clone();
                                         div().flex_none().w_full().px_2().py(px(2.))
-                                            .border_b_1().border_color(rgb(0x2d2e33))
+                                            .border_b_1().border_color(rgb(0x002d_2e33))
                                             .text_color(rgb(TEXT_PRIMARY))
-                                            .hover(|style| style.border_color(rgb(0x383a41)))
+                                            .hover(|style| style.border_color(rgb(0x0038_3a41)))
                                             .id(format!("saved-session-{ix}-{index}"))
                                             .debug_selector(move || format!("saved-session-{ix}-{index}"))
                                             .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
@@ -3884,7 +3884,7 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(0x1e1f22))
+            .bg(rgb(0x001e_1f22))
             .child(
                 // Sidebar: the project list (SPI-009) and the Add Project
                 // action, rendered as a plus icon beside the "Projects"
@@ -3898,9 +3898,9 @@ impl Render for RootView {
                     .gap_2()
                     .px_4()
                     .py_3()
-                    .bg(rgb(0x24252a))
+                    .bg(rgb(0x0024_252a))
                     .border_r_1()
-                    .border_color(rgb(0x33343a))
+                    .border_color(rgb(0x0033_343a))
                     .when(self.drafts_unavailable(), |sidebar| sidebar.child(
                         div().id("draft-storage-warning").text_xs().text_color(rgb(TEXT_SECONDARY)).role(gpui::Role::Status)
                             .child(text!("Draft storage unreadable. Autosave disabled; check drafts.json and restart."))

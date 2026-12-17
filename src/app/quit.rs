@@ -351,7 +351,7 @@ impl RootView {
                 .flex()
                 .justify_center()
                 .items_center()
-                .bg(rgb(0x1e1f22))
+                .bg(rgb(0x001e_1f22))
                 .text_color(rgb(TEXT_PRIMARY))
                 .child(
                     div()
@@ -443,7 +443,7 @@ impl RootView {
             .flex_col()
             .justify_center()
             .items_center()
-            .bg(rgb(0x1e1f22))
+            .bg(rgb(0x001e_1f22))
             .text_color(rgb(TEXT_PRIMARY))
             .child(
                 div()
@@ -477,7 +477,7 @@ impl RootView {
                                     .px_3()
                                     .py_2()
                                     .rounded_sm()
-                                    .bg(rgb(0x454851))
+                                    .bg(rgb(0x0045_4851))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| {
                                             this.stay_open(window, cx)
@@ -506,7 +506,7 @@ impl RootView {
                                     .px_3()
                                     .py_2()
                                     .rounded_sm()
-                                    .bg(rgb(0x454851))
+                                    .bg(rgb(0x0045_4851))
                                     .when(can_retry, |button| {
                                         button
                                             .cursor_pointer()

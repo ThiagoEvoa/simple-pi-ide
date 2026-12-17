@@ -65,16 +65,13 @@ fn main() -> ExitCode {
     println!("== SPI-003 Pi discovery and streaming probe ==");
 
     // 1. Discovery: find the installed `pi` executable on PATH.
-    let pi_bin = match pi_probe::discover_pi() {
-        Some(path) => path,
-        None => {
-            eprintln!(
-                "Pi unavailable: no executable named `pi` found on PATH.\n\
-                 Install Pi or add its directory to PATH, then re-run this probe.\n\
-                 (This is the outcome the IDE would surface for a missing Pi.)"
-            );
-            return ExitCode::from(EXIT_PI_MISSING);
-        }
+    let pi_bin = if let Some(path) = pi_probe::discover_pi() { path } else {
+        eprintln!(
+            "Pi unavailable: no executable named `pi` found on PATH.\n\
+             Install Pi or add its directory to PATH, then re-run this probe.\n\
+             (This is the outcome the IDE would surface for a missing Pi.)"
+        );
+        return ExitCode::from(EXIT_PI_MISSING);
     };
     println!("discovered pi: {}", pi_bin.display());
     match pi_probe::pi_version(&pi_bin) {
@@ -123,30 +120,26 @@ fn main() -> ExitCode {
 
     // 5. Compare the visible outcomes.
     let rpc_text = rpc.final_text_or_streamed();
-    let cli_text = cli.final_text.clone();
+    let cli_text = cli.final_text;
     println!("\n== comparison ==");
-    match (rpc_text.as_deref(), cli_text.as_deref()) {
-        (Some(rpc_out), Some(cli_out)) => {
-            let identical = rpc_out.trim() == cli_out.trim();
-            let marker = rpc_out.contains(pi_probe::PROMPT_MARKER)
-                && cli_out.contains(pi_probe::PROMPT_MARKER);
-            println!("probe final text: {:?}", rpc_out.trim());
-            println!("cli final text:   {:?}", cli_out.trim());
-            println!("texts identical: {identical}");
-            println!("marker present in both: {marker}");
-            if rpc.settled && marker && identical {
-                ExitCode::from(EXIT_OK)
-            } else {
-                ExitCode::from(EXIT_FAILED)
-            }
-        }
-        _ => {
-            println!(
-                "no comparable assistant text (rpc final/streamed: {:?}, cli final: {:?})",
-                rpc_text, cli_text
-            );
+    if let (Some(rpc_out), Some(cli_out)) = (rpc_text.as_deref(), cli_text.as_deref()) {
+        let identical = rpc_out.trim() == cli_out.trim();
+        let marker = rpc_out.contains(pi_probe::PROMPT_MARKER)
+            && cli_out.contains(pi_probe::PROMPT_MARKER);
+        println!("probe final text: {:?}", rpc_out.trim());
+        println!("cli final text:   {:?}", cli_out.trim());
+        println!("texts identical: {identical}");
+        println!("marker present in both: {marker}");
+        if rpc.settled && marker && identical {
+            ExitCode::from(EXIT_OK)
+        } else {
             ExitCode::from(EXIT_FAILED)
         }
+    } else {
+        println!(
+            "no comparable assistant text (rpc final/streamed: {rpc_text:?}, cli final: {cli_text:?})"
+        );
+        ExitCode::from(EXIT_FAILED)
     }
 }
 
@@ -246,11 +239,10 @@ trait FinalTextOrStreamed {
 
 impl FinalTextOrStreamed for RpcProbeReport {
     fn final_text_or_streamed(&self) -> Option<String> {
-        if let Some(message) = &self.final_message {
-            if let Some(text) = pi_probe::message_text(message) {
+        if let Some(message) = &self.final_message
+            && let Some(text) = pi_probe::message_text(message) {
                 return Some(text);
             }
-        }
         if self.streamed_text.is_empty() {
             None
         } else {

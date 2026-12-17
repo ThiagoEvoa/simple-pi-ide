@@ -430,7 +430,7 @@ impl RootView {
             chooser.focus.focus(window, cx);
         }
         div().size_full().flex().flex_col().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("resume-dialog").role(gpui::Role::Dialog).aria_label("Resume Pi Session")
             .track_focus(&chooser.focus).tab_group()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -480,7 +480,7 @@ impl RootView {
                         div().id(format!("resume-session-{index}")).role(gpui::Role::ListItem)
                             .debug_selector(move || format!("resume-session-{index}"))
                             .flex_none().flex().flex_col().gap_1().p_2().mb_3().border_1()
-                            .border_color(rgb(if index == chooser.cursor { TEXT_PRIMARY } else { 0x454851 }))
+                            .border_color(rgb(if index == chooser.cursor { TEXT_PRIMARY } else { 0x0045_4851 }))
                             .child(div().id(format!("open-resume-{index}")).role(gpui::Role::Button)
                                 .aria_label(format!("Open session {}", row.title))
                                 .cursor_pointer().child(text!("Open session"))

@@ -104,13 +104,13 @@ impl Render for Composer {
             .flex_1()
             .px_3()
             .py_2()
-            .bg(rgb(0x24252A))
+            .bg(rgb(0x0024_252A))
             .border_1()
-            .border_color(rgb(0x3A3B42))
+            .border_color(rgb(0x003A_3B42))
             .rounded_sm()
-            .focus(|style| style.border_color(rgb(0x4F8CFF)))
+            .focus(|style| style.border_color(rgb(0x004F_8CFF)))
             .text_sm()
-            .text_color(rgb(0xD7DADE))
+            .text_color(rgb(0x00D7_DADE))
             .child(draft)
     }
 }
@@ -204,12 +204,12 @@ impl Render for Transcript {
                 let mut line_div = div()
                     .id(("spike-transcript-line", index))
                     .text_sm()
-                    .text_color(rgb(0xD7DADE))
+                    .text_color(rgb(0x00D7_DADE))
                     .py_1()
                     .px_2();
                 line_div = with_debug_selector(line_div, line_debug_selector(index));
                 if selected == Some(index) {
-                    line_div = line_div.bg(rgb(0x2D3348));
+                    line_div = line_div.bg(rgb(0x002D_3348));
                 }
                 line_div
                     .on_click(cx.listener(move |this, _, _window, cx| {
@@ -320,7 +320,7 @@ impl Render for DiffPanel {
                     .text_sm()
                     .py_1()
                     .px_2()
-                    .text_color(rgb(0xD7DADE));
+                    .text_color(rgb(0x00D7_DADE));
                 line_div = with_debug_selector(
                     line_div,
                     if index == 0 {
@@ -330,7 +330,7 @@ impl Render for DiffPanel {
                     },
                 );
                 if index % 3 == 0 {
-                    line_div = line_div.bg(rgb(0x3A2B2E));
+                    line_div = line_div.bg(rgb(0x003A_2B2E));
                 }
                 line_div.child(line.clone())
             })
@@ -346,7 +346,7 @@ impl Render for DiffPanel {
                     .text_sm()
                     .py_1()
                     .px_2()
-                    .text_color(rgb(0xD7DADE));
+                    .text_color(rgb(0x00D7_DADE));
                 line_div = with_debug_selector(
                     line_div,
                     if index == 0 {
@@ -356,7 +356,7 @@ impl Render for DiffPanel {
                     },
                 );
                 if index % 3 == 0 {
-                    line_div = line_div.bg(rgb(0x2B3A2E));
+                    line_div = line_div.bg(rgb(0x002B_3A2E));
                 }
                 line_div.child(line.clone())
             })
@@ -482,7 +482,7 @@ impl Render for SpikeWorkspace {
             .flex_col()
             .gap_2()
             .p_2()
-            .bg(rgb(0x1E1F22))
+            .bg(rgb(0x001E_1F22))
             .child(
                 div()
                     .flex()
@@ -513,10 +513,10 @@ impl Render for SpikeWorkspace {
                             .accessibility_id("spike.send")
                             .px_4()
                             .py_2()
-                            .bg(rgb(0x2E5BFF))
+                            .bg(rgb(0x002E_5BFF))
                             .rounded_sm()
                             .cursor_pointer()
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(rgb(0x00FF_FFFF))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_send_draft(window, cx);
                             }))

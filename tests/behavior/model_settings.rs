@@ -1,4 +1,4 @@
-//! model_settings capability scenarios — SPI-063 module split of tests/behavior.rs.
+//! `model_settings` capability scenarios — SPI-063 module split of tests/behavior.rs.
 //!
 //! Test names keep their pre-split names; the module path is added
 //! by the entry point's `mod` declaration.

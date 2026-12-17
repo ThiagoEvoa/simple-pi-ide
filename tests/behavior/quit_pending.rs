@@ -1,4 +1,4 @@
-//! quit_pending capability scenarios — SPI-063 module split of tests/behavior.rs.
+//! `quit_pending` capability scenarios — SPI-063 module split of tests/behavior.rs.
 //!
 //! Test names keep their pre-split names; the module path is added
 //! by the entry point's `mod` declaration.
@@ -112,7 +112,7 @@ fn spi053_install_barrier(fixture: &DisposableFixture, kind: &str) -> std::path:
     let script = include_str!("../support/spi045_rpc.py").replace(
         "    kind = request['type']",
         &format!(
-            r#"    kind = request['type']
+            r"    kind = request['type']
     if kind == {kind:?} and (root / 'hold-read').exists():
         import socket
         with socket.socket(socket.AF_INET) as barrier:
@@ -121,7 +121,7 @@ fn spi053_install_barrier(fixture: &DisposableFixture, kind: &str) -> std::path:
             barrier.sendall(b'R')
             assert barrier.recv(1) == b'G'
         (root / 'hold-read').unlink()
-"#
+"
         ),
     );
     std::fs::write(fixture.root().join("bin/pi"), script).unwrap();
@@ -248,7 +248,7 @@ async fn spi053_pending_copy_failure_preserves_draft_selection_clipboard_and_qui
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     cx.update(|cx| {
-        cx.write_to_clipboard(gpui::ClipboardItem::new_string("SPI053 sentinel".into()))
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("SPI053 sentinel".into()));
     });
     spi030_click(cx, &mut vctx, "chat-composer");
     vctx.simulate_input("/copy");
@@ -368,7 +368,7 @@ fn spi054_install_barrier(
     let script = script.replace(
         "    kind = request['type']",
         &format!(
-            r#"    kind = request['type']
+            r"    kind = request['type']
     if kind == {kind:?} and (root / 'hold-read').exists():
         import socket
         with socket.socket(socket.AF_INET) as barrier:
@@ -377,7 +377,7 @@ fn spi054_install_barrier(
             barrier.sendall(b'R')
             assert barrier.recv(1) == b'G'
         (root / 'hold-read').unlink()
-"#
+"
         ),
     );
     std::fs::write(fixture.root().join("bin/pi"), script).unwrap();

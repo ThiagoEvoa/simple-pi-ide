@@ -211,7 +211,7 @@ impl RootView {
             }
         }
         div().size_full().flex().flex_col().justify_center().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("rename-dialog").role(gpui::Role::Dialog).aria_label("Rename Pi session")
             .track_focus(&dialog.focus).tab_group()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
@@ -227,7 +227,7 @@ impl RootView {
             .when(pending, |view| view.child(div().id("rename-saving").role(gpui::Role::Status).child(text!("Saving name… Wait for Pi to confirm; cancellation is unavailable once saving begins."))))
             .child(div().flex().gap_3()
                 .child(div().id("confirm-rename").role(gpui::Role::Button).aria_label("Save name")
-                    .tab_index(0).tab_stop(can_save).px_3().py_1().bg(rgb(0x454851))
+                    .tab_index(0).tab_stop(can_save).px_3().py_1().bg(rgb(0x0045_4851))
                     .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                     .child(text!("Save name")).debug_selector(|| "confirm-rename".to_owned())
                     .when(can_save, |button| button.cursor_pointer()
@@ -236,7 +236,7 @@ impl RootView {
                             if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.confirm_rename(window, cx); cx.stop_propagation(); }
                         }))))
                 .child(div().id("cancel-rename").role(gpui::Role::Button).aria_label("Cancel rename")
-                    .tab_index(0).tab_stop(!pending).px_3().py_1().bg(rgb(0x454851))
+                    .tab_index(0).tab_stop(!pending).px_3().py_1().bg(rgb(0x0045_4851))
                     .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                     .child(text!("Cancel rename")).debug_selector(|| "cancel-rename".to_owned())
                     .when(!pending, |button| button.cursor_pointer()
@@ -354,7 +354,7 @@ impl Render for NameInput {
             (!selection.is_empty()).then_some((
                 selection.clone(),
                 gpui::HighlightStyle {
-                    background_color: Some(rgb(0x365782).into()),
+                    background_color: Some(rgb(0x0036_5782).into()),
                     ..Default::default()
                 },
             )),
@@ -376,9 +376,9 @@ impl Render for NameInput {
             .overflow_y_scroll()
             .flex_none()
             .p_3()
-            .bg(rgb(0x24252a))
+            .bg(rgb(0x0024_252a))
             .border_1()
-            .border_color(rgb(0x44464d))
+            .border_color(rgb(0x0044_464d))
             .track_focus(&self.focus)
             .key_context("RenameInput")
             .cursor(gpui::CursorStyle::IBeam)

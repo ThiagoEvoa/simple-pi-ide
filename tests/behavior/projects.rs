@@ -146,7 +146,7 @@ async fn add_project_inserts_selects_and_dedupes(cx: &mut TestAppContext) {
 /// SPI-011: removing a project changes only saved app metadata. A real Git
 /// worktree and sentinel survive removal and relaunch; re-adding the same
 /// folder restores its sidebar entry. The action is invoked through the same
-/// RootView action used by the per-entry sidebar control.
+/// `RootView` action used by the per-entry sidebar control.
 #[gpui::test]
 async fn removing_project_preserves_files_and_worktree_across_restart_and_allows_readd(
     cx: &mut TestAppContext,

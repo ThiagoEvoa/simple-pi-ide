@@ -402,12 +402,12 @@ impl RootView {
                             .pr_2()
                             .py_1()
                             .bg(if selected {
-                                rgb(0x33465e)
+                                rgb(0x0033_465e)
                             } else {
-                                rgb(0x26272b)
+                                rgb(0x0026_272b)
                             })
                             .when(selected, |d| {
-                                d.border_l_2().border_color(rgb(0x6c8cff))
+                                d.border_l_2().border_color(rgb(0x006c_8cff))
                             })
                             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(text!(format!("Row {}: {}", index + 1, message.text)))
@@ -455,7 +455,7 @@ impl RootView {
                     .when(dialog.clone && !dialog.confirming && dialog.warning.is_none(), |d| d.child(
                         div().id("confirm-clone").debug_selector(|| "confirm-clone".to_owned())
                             .role(gpui::Role::Button).aria_label("Clone session now")
-                            .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x454851))
+                            .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x0045_4851))
                             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(text!("Clone session now"))
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_fork(false, cx)))
@@ -469,13 +469,13 @@ impl RootView {
                         div().id("fork-shared-run-warning").role(gpui::Role::Alert)
                             .debug_selector(|| "fork-shared-run-warning".to_string())
                             .flex_none().w_full().flex().flex_col().gap_2().p_2()
-                            .bg(rgb(0x383126)).text_sm().text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(0x0038_3126)).text_sm().text_color(rgb(TEXT_PRIMARY))
                             .child(text!(format!("Another IDE run is active in this working folder: {}. Concurrent runs can change the same files. Continue with the {operation}, or Cancel without creating a session.", cwd.display())))
                             .child(div().flex().gap_3().children([(false, "Cancel"), (true, "Continue")].map(|(proceed, label)| {
                                 div().id(if proceed { "fork-shared-run-continue" } else { "fork-shared-run-cancel" })
                                     .role(gpui::Role::Button).aria_label(label)
                                     .aria_description(if proceed { "Allow this operation to start concurrently in the same working folder" } else { "Do not start; keep the source session and dialog unchanged" })
-                                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x0045_4851))
                                     .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                                     .child(text!(label))
                                     .debug_selector(move || if proceed { "fork-shared-run-continue".to_string() } else { "fork-shared-run-cancel".to_string() })
@@ -498,7 +498,7 @@ impl RootView {
             }
         };
         div().size_full().flex().flex_col().justify_center().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("fork-dialog").role(gpui::Role::Dialog).aria_label(title)
             .aria_description("Confirming creates a distinct Pi session in the same working folder; the source session and its history are never changed.")
             .track_focus(&dialog.focus).tab_group()
@@ -519,7 +519,7 @@ impl RootView {
             .child(text!(title))
             .child(body)
             .child(div().id("close-fork").role(gpui::Role::Button).aria_label(if dialog.clone { "Close clone session" } else { "Close fork session" })
-                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x454851))
+                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x0045_4851))
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .child(text!("Close")).debug_selector(|| "close-fork".to_owned())
                 .cursor_pointer()

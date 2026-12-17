@@ -1079,7 +1079,7 @@ async fn spi045_assert_second_row_fork(cx: &mut TestAppContext, keys: Option<&st
     assert_eq!(files.len(), 2);
     let fork = files.iter().find(|p| **p != history).unwrap();
     let fork_before_send = std::fs::read(fork).unwrap();
-    let fork_text = String::from_utf8(fork_before_send.clone()).unwrap();
+    let fork_text = String::from_utf8(fork_before_send).unwrap();
     let header: serde_json::Value =
         serde_json::from_str(fork_text.lines().next().unwrap()).unwrap();
     assert_ne!(header["id"], "00000000-0000-4000-8000-000000000031");

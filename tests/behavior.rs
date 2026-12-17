@@ -56,7 +56,7 @@
 //!   disposable environment, empty auth, and trust canary. It makes no model
 //!   request and does not verify remote credentials.
 //! - Native macOS window-server/titlebar behavior and real screen-reader
-//!   (VoiceOver) interaction remain separate smoke/manual checks. The a11y assertions here
+//!   (`VoiceOver`) interaction remain separate smoke/manual checks. The a11y assertions here
 //!   use gpui's debug a11y tree, which is the same tree a screen reader
 //!   consumes, but they are not a substitute for a real assistive-technology
 //!   session.

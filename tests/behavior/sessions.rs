@@ -515,7 +515,7 @@ async fn spi030_empty_failure_retry_and_keyboard_cancel_leave_no_sidebar_imports
             "corrupt-history" => std::fs::write(&path, &bytes).unwrap(),
             "corrupt-mapping" => {
                 std::fs::remove_file(fixture.root().join("state/session-associations/bad.json"))
-                    .unwrap()
+                    .unwrap();
             }
             _ => {
                 std::fs::remove_file(path.parent().unwrap()).unwrap();
@@ -784,7 +784,7 @@ async fn spi057_resume_retry_waits_for_discarded_writer(cx: &mut TestAppContext)
         listener.set_nonblocking(true).unwrap();
         let mut script = include_str!("../support/spi031_rpc.py").to_owned();
         script.push_str(&format!(
-            r#"
+            r"
 if file:
     import socket
     with socket.socket() as barrier:
@@ -793,7 +793,7 @@ if file:
         barrier.sendall(b'E')
         assert barrier.recv(1) == b'G'
         barrier.sendall(b'X')
-"#,
+",
             port = listener.local_addr().unwrap().port()
         ));
         match blocker {
@@ -838,7 +838,7 @@ if file:
                 script = script.replace(
                     "    if kind == 'get_state':",
                     &format!(
-                        r#"    if kind == 'get_state':
+                        r"    if kind == 'get_state':
         if file:
             import socket
             with socket.socket() as barrier:
@@ -846,7 +846,7 @@ if file:
                 barrier.connect(('127.0.0.1', {}))
                 barrier.sendall(b'S')
                 assert barrier.recv(1) == b'G'
-"#,
+",
                         listener.local_addr().unwrap().port()
                     ),
                 );

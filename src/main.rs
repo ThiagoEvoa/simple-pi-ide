@@ -1,7 +1,7 @@
 //! Simple Pi IDE — macOS.
 //!
 //! SPI-001: launch an empty Rust/GPUI window with a sidebar placeholder and
-//! an empty workspace. No WebView, no Swift frontend, and no Pi launch on
+//! an empty workspace. No `WebView`, no Swift frontend, and no Pi launch on
 //! startup.
 //!
 //! SPI-008 moved the root view and the window open path into the

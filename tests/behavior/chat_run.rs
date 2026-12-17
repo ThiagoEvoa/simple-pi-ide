@@ -1,4 +1,4 @@
-//! chat_run capability scenarios — SPI-063 module split of tests/behavior.rs.
+//! `chat_run` capability scenarios — SPI-063 module split of tests/behavior.rs.
 //!
 //! Test names keep their pre-split names; the module path is added
 //! by the entry point's `mod` declaration.
@@ -391,7 +391,7 @@ async fn spi021_interleaved_tools_keep_call_identity_and_inspectable_nontext_con
     let fixture = DisposableFixture::create();
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
-    let script = r#"#!/usr/bin/python3
+    let script = r"#!/usr/bin/python3
 import json, sys, os, uuid
 session_id = str(uuid.uuid4())
 identity = {'sessionId': session_id, 'sessionFile': os.path.join(os.environ['PI_CODING_AGENT_DIR'], 'sessions', session_id + '.jsonl')}
@@ -412,7 +412,7 @@ for line in sys.stdin:
     emit({'type':'tool_execution_start','toolCallId':'outer','toolName':'one','args':{'choice':'retry'}})
     emit({'type':'tool_execution_end','toolCallId':'outer','toolName':'one','isError':False,'result':{'content':[{'type':'text','text':'Reused ID result'}]}})
     emit({'type':'agent_settled','aborted':False})
-"#;
+";
     std::fs::write(bin.join("pi"), script).unwrap();
     std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
     let launch = isolated_pi_environment(&fixture, bin.into_os_string());
@@ -485,7 +485,7 @@ for line in sys.stdin:
 
 /// The same production Send/project-header/chat-row paths used by native
 /// SPI-022. Gates are pre-released here so the backend executor can settle;
-/// native_spi022.py separately asserts every concurrent intermediate render.
+/// `native_spi022.py` separately asserts every concurrent intermediate render.
 #[gpui::test]
 async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with_its_chat(
     cx: &mut TestAppContext,
@@ -622,7 +622,7 @@ async fn spi022_project_and_chat_navigation_keep_completed_or_failed_output_with
 }
 
 /// SPI-024: GPUI's deterministic executor drains blocking background I/O to
-/// completion, so pending cancellation is driven by native_spi024.py instead.
+/// completion, so pending cancellation is driven by `native_spi024.py` instead.
 /// These production Send tests cover normal completion and unsolicited/stale
 /// aborted events; neither may be falsely reported as a confirmed user stop.
 #[gpui::test]
