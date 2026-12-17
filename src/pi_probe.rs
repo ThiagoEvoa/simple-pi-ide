@@ -525,8 +525,7 @@ pub fn run_json_cli(
             Ok(line) => line,
             // Channel disconnects when the reader thread hits EOF (process
             // exit), which is the normal end of the JSON-mode stream.
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => break,
         };
         let value: Value = match serde_json::from_str(&line) {
             Ok(value) => value,

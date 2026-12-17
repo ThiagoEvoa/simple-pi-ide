@@ -129,8 +129,8 @@ impl RootView {
                     )),
                     CompactOutcome::Failed(failure) => {
                         let notice = match failure {
-                            CompactFailure::Rejected(notice) => notice,
-                            CompactFailure::Unconfirmed(notice) => notice,
+                            CompactFailure::Rejected(notice)
+                            | CompactFailure::Unconfirmed(notice) => notice,
                         };
                         Some(notice.to_owned())
                     }

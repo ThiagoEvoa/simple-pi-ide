@@ -884,8 +884,10 @@ fn run_cli_collect(
         }
         let line = match process.stdout_lines.recv_timeout(remaining) {
             Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(
+                std::sync::mpsc::RecvTimeoutError::Disconnected
+                | std::sync::mpsc::RecvTimeoutError::Timeout,
+            ) => break,
         };
         let value: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
@@ -1267,8 +1269,7 @@ pub fn run_stop_confirm_scenario(
                     idle_abort_response = run.abort_responses.last().cloned();
                 }
             }
-            Ok(None) => break,
-            Err(_) => break,
+            Ok(None) | Err(_) => break,
         }
     }
     let idle_success = idle_abort_response
@@ -1324,8 +1325,7 @@ pub fn run_stop_confirm_scenario(
                             break;
                         }
                     }
-                    Ok(None) => break,
-                    Err(_) => break,
+                    Ok(None) | Err(_) => break,
                 }
             }
         }
