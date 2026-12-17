@@ -406,6 +406,9 @@ struct Chat {
     messages: Vec<ChatMessage>,
     transcript_scroll: gpui::ScrollHandle,
     tool_details: HashMap<usize, ToolDetails>,
+    // Indices of text messages the reader chose to expand past the collapsed
+    // height cap; absent from the set means collapsed (or not collapsible).
+    expanded_messages: HashSet<usize>,
     files: files::Files,
     run_error: Option<TurnError>,
     completed_pi: bool,
@@ -436,8 +439,8 @@ struct ToolDetails {
 struct ChatMessage {
     entry: TranscriptEntry,
     role: String,
-    // The send instant driving the in-bubble clock and day chips; None when a
-    // restored record carries no usable timestamp.
+    // The send instant driving the in-bubble clock; None when a restored
+    // record carries no usable timestamp.
     sent_at: Option<SystemTime>,
 }
 
@@ -447,7 +450,25 @@ impl ChatMessage {
     fn is_outgoing(&self) -> bool {
         self.role == "You" || self.role.starts_with("Not sent")
     }
+
+    /// A text bubble grows a shrink/expand toggle when it is long enough
+    /// that the collapsed height cap would clip it: more than a handful of
+    /// lines, or a wall of text that wraps past the cap at the bubble's
+    /// 640px width. Short messages never grow a toggle.
+    fn is_collapsible_text(&self) -> bool {
+        let TranscriptEntry::Text(value) = &self.entry else {
+            return false;
+        };
+        value.lines().count() > COLLAPSE_LINE_THRESHOLD
+            || value.chars().count() > COLLAPSE_CHAR_THRESHOLD
+    }
 }
+
+/// Collapsed text bubbles cap their text at `COLLAPSE_MAX_TEXT_HEIGHT`; the
+/// shrink/expand toggle only appears on messages longer than these limits.
+const COLLAPSE_MAX_TEXT_HEIGHT: f32 = 132.;
+const COLLAPSE_LINE_THRESHOLD: usize = 6;
+const COLLAPSE_CHAR_THRESHOLD: usize = 400;
 
 impl Chat {
     /// The chat name rendered in the sidebar and the chat header. Both must
@@ -506,6 +527,7 @@ impl Chat {
             messages: Vec::new(),
             transcript_scroll: gpui::ScrollHandle::new(),
             tool_details: HashMap::new(),
+            expanded_messages: HashSet::new(),
             files: files::Files::new(),
             run_error: None,
             completed_pi: false,
@@ -2682,6 +2704,27 @@ impl RootView {
         }
     }
 
+    /// Shrink/expand toggle for a long text bubble: flips the index in or
+    /// out of `expanded_messages` so the transcript re-renders with (or
+    /// without) the collapsed height cap.
+    fn toggle_message_expansion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+            && matches!(
+                chat.messages.get(index).map(|message| &message.entry),
+                Some(TranscriptEntry::Text(_))
+            )
+        {
+            if !chat.expanded_messages.remove(&index) {
+                chat.expanded_messages.insert(index);
+            }
+            cx.notify();
+        }
+    }
+
     fn scroll_tool(&mut self, index: usize, key: &str, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -3602,9 +3645,11 @@ impl RootView {
 
     /// One transcript row: the sender bubble aligned to the outgoing (right)
     /// or incoming (left) side, with the local clock time inside the bubble's
-    /// bottom-right corner. The sender's role label stays in the
-    /// accessibility tree but is not painted, so the WhatsApp bubbles carry
-    /// the visual identity while screen readers keep the bare role.
+    /// bottom-right corner. Long text bubbles also grow a Show more/Show less
+    /// toggle that shrinks or restores the collapsed height cap. The sender's
+    /// role label stays in the accessibility tree but is not painted, so the
+    /// WhatsApp bubbles carry the visual identity while screen readers keep
+    /// the bare role.
     fn render_message_row(
         &self,
         chat: &Chat,
@@ -3631,6 +3676,8 @@ impl RootView {
                 } else {
                     message.role.clone()
                 };
+                let collapsible = message.is_collapsible_text();
+                let expanded = collapsible && chat.expanded_messages.contains(&index);
                 let mut bubble = div()
                     .max_w(px(640.))
                     .px_3()
@@ -3661,8 +3708,34 @@ impl RootView {
                     )
                     .child(
                         bubble
-                            .child(div().w_full().min_w_0().child(text!(value.clone())))
+                            .child(div().w_full().min_w_0()
+                                .when(collapsible && !expanded, |text| {
+                                    text.max_h(px(COLLAPSE_MAX_TEXT_HEIGHT))
+                                        .overflow_hidden()
+                                })
+                                .child(text!(value.clone())))
                             .children(self.text_file_links(chat, value, index, cx))
+                            .when(collapsible, |bubble| bubble.child(
+                                div()
+                                    .id(format!("message-expand-{index}"))
+                                    .debug_selector(move || format!("message-expand-{index}"))
+                                    .self_end()
+                                    .role(gpui::Role::Button)
+                                    .aria_label(if expanded {
+                                        "Collapse message"
+                                    } else {
+                                        "Expand message"
+                                    })
+                                    .aria_expanded(expanded)
+                                    .cursor_pointer().px_1().rounded_sm()
+                                    .text_sm().text_color(rgb(ACCENT_BLUE))
+                                    .tab_index(0).tab_stop(true)
+                                    .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                    .child(text!(if expanded { "Show less" } else { "Show more" }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_message_expansion(index, cx)
+                                    })),
+                            ))
                             .when_some(
                                 message.sent_at.and_then(timestamps::clock_label),
                                 |bubble, clock| {

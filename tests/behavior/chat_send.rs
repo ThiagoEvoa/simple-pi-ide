@@ -1762,3 +1762,53 @@ async fn spi018_unset_child_path_uses_native_git_lookup_not_shared(cx: &mut Test
         .unwrap();
     cx.run_until_parked();
 }
+
+#[gpui::test]
+async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_chat_pi(&fixture, "success");
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    // Well past the shrink threshold, so the sent bubble grows a toggle.
+    let long = "shrink me ".repeat(100);
+    vctx.simulate_input(&long);
+    let send = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible.iter().any(|text| text == "Show more"),
+        "{visible:?}"
+    );
+    // The long user bubble grows a toggle; the short "Settled reply" never does.
+    assert!(
+        vctx.debug_bounds("message-expand-0").is_some(),
+        "long bubble must grow a toggle"
+    );
+    assert!(
+        vctx.debug_bounds("message-expand-2").is_none(),
+        "short bubble must never grow a toggle"
+    );
+    let collapsed = vctx.debug_bounds("transcript-message-0").unwrap().size.height;
+    let toggle = vctx.debug_bounds("message-expand-0").unwrap();
+    vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible.iter().any(|text| text == "Show less"),
+        "{visible:?}"
+    );
+    let expanded = vctx.debug_bounds("transcript-message-0").unwrap().size.height;
+    assert!(
+        expanded > collapsed,
+        "expanded {expanded} must exceed collapsed {collapsed}"
+    );
+    let toggle = vctx.debug_bounds("message-expand-0").unwrap();
+    vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert_eq!(
+        vctx.debug_bounds("transcript-message-0").unwrap().size.height,
+        collapsed,
+        "collapsing again must restore the capped height"
+    );
+}
