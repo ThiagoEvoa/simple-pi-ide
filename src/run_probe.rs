@@ -336,15 +336,12 @@ impl RunDriver {
     /// returning the record value (or `Null` when unparseable). Shared by
     /// [`Self::recv`] and [`Self::drain_quiet`].
     fn consume_line(&mut self, line: String) -> Value {
-        match serde_json::from_str(&line) {
-            Ok(value) => {
-                self.observe(&value);
-                value
-            }
-            Err(_) => {
-                self.error_notes.push(format!("unparseable record: {line}"));
-                Value::Null
-            }
+        if let Ok(value) = serde_json::from_str(&line) {
+            self.observe(&value);
+            value
+        } else {
+            self.error_notes.push(format!("unparseable record: {line}"));
+            Value::Null
         }
     }
 
@@ -704,28 +701,25 @@ pub fn run_events_scenario(
         .tool_records
         .iter()
         .find(|record| record.get("type").and_then(Value::as_str) == Some("tool_execution_update"));
-    match tool_start {
-        Some(start) => {
-            let args = start.get("args");
-            report.check(
-                "RPC: tool arguments exposed in tool_execution_start",
-                args.is_some_and(|args| !args.is_null()),
-                format!(
-                    "toolName = {:?}, args = {}",
-                    start.get("toolName").and_then(Value::as_str),
-                    truncate(&args.map_or_default(Value::to_string), 300)
-                ),
-            );
-        }
-        None => {
-            report.environment_blocked = true;
-            report.notes.push(
-                "environment blocked: no tool_execution_start observed; the configured \
+    if let Some(start) = tool_start {
+        let args = start.get("args");
+        report.check(
+            "RPC: tool arguments exposed in tool_execution_start",
+            args.is_some_and(|args| !args.is_null()),
+            format!(
+                "toolName = {:?}, args = {}",
+                start.get("toolName").and_then(Value::as_str),
+                truncate(&args.map_or_default(Value::to_string), 300)
+            ),
+        );
+    } else {
+        report.environment_blocked = true;
+        report.notes.push(
+            "environment blocked: no tool_execution_start observed; the configured \
                  model did not exercise a tool call, so tool-argument parity cannot be \
                  compared"
-                    .into(),
-            );
-        }
+                .into(),
+        );
     }
     if let Some(end) = tool_end {
         let result = end.get("result");

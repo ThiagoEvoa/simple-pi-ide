@@ -375,13 +375,12 @@ impl RpcSession {
                 .push("bounded wait expired while reading pi stdout".into());
             return Err(std::io::Error::other("timeout waiting for pi stdout"));
         }
-        match self.process.stdout_lines.recv_timeout(remaining) {
-            Ok(line) => Ok(line),
-            Err(_) => {
-                self.error_notes
-                    .push("bounded wait expired while reading pi stdout".into());
-                Err(std::io::Error::other("timeout waiting for pi stdout"))
-            }
+        if let Ok(line) = self.process.stdout_lines.recv_timeout(remaining) {
+            Ok(line)
+        } else {
+            self.error_notes
+                .push("bounded wait expired while reading pi stdout".into());
+            Err(std::io::Error::other("timeout waiting for pi stdout"))
         }
     }
 
