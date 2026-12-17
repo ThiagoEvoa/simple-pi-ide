@@ -727,6 +727,8 @@ mod tests {
     /// scripted transcript events interleaved with edits (backspace, more
     /// typing), with every event delivered.
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn draft_input_survives_interleaved_events_and_edits(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
@@ -760,6 +762,8 @@ mod tests {
     /// transcript region changes only the transcript's scroll offset; scrolling
     /// over the diff region changes only the diff's offset.
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn transcript_and_diff_scroll_independently(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
@@ -801,6 +805,8 @@ mod tests {
     /// selects it (the selection is observed through the public
     /// `selected_line()` path).
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn clicking_a_visible_transcript_line_selects_it(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
         push_scripted_events(&workspace, cx, 25);
@@ -829,6 +835,8 @@ mod tests {
     /// transcript, the diff, and the composer, and input routes only to the
     /// focused element.
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn keyboard_focus_cycles_panes_and_routes_input(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
@@ -884,6 +892,8 @@ mod tests {
     /// navigation and composer/pane operation is a manual check on macOS and
     /// is reported separately (see the PR description).
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn accessibility_activation_smoke(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
