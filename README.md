@@ -71,11 +71,13 @@ app. Check the same environment with:
 Existing Pi authentication is reused; Pi is not bundled with the download.
 
 Each push to `main` triggers an automated build and publishes a new release if
-successful. Versioned releases start at **v0.0.1**. The first build of each app
-version uses a `vX.Y.Z` tag; further builds of that version use
-`vX.Y.Z-build.<run>.<attempt>` without replacing the original release.
-New pushes can cancel an older build still in progress. These are
-**development snapshots**, not manually tested stable releases. Releases include
+successful. Releases are named with the app version only: the tag and release
+title are `vX.Y.Z` (the current version is **v0.0.2**). An existing version's
+tag is preserved, so bump the version in `Cargo.toml` before pushing to `main`
+to publish a new release; a push whose version tag already exists stops the
+release job with an error instead of renaming it. New pushes can cancel an
+older build still in progress. These are **development snapshots**, not
+manually tested stable releases. Releases include
 `SHA256SUMS.txt`; run `shasum -a 256 Simple-Pi-IDE-apple-silicon.dmg` to compare
 the downloaded file's checksum. There is no in-app updater: download a newer
 DMG and replace the app when needed.
