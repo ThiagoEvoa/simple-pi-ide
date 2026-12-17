@@ -177,7 +177,7 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<HistoryMessage>, ()> {
             if !text.is_empty() {
                 history.push(HistoryMessage {
                     role: label,
-                    timestamp: timestamp,
+                    timestamp,
                     entry: TranscriptEntry::Text(text.to_owned()),
                 });
             }

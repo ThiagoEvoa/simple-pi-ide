@@ -613,7 +613,7 @@ fn labels_documented(labels: &[String]) -> (bool, Vec<String>) {
             None => (label.as_str(), None),
         };
         let top_ok = DOCUMENTED_RPC_RECORDS.contains(&top);
-        let nested_ok = nested.map_or(true, |nested| DOCUMENTED_NESTED_EVENTS.contains(&nested));
+        let nested_ok = nested.is_none_or(|nested| DOCUMENTED_NESTED_EVENTS.contains(&nested));
         if !top_ok || !nested_ok {
             unknown.push(label.clone());
         }

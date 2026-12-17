@@ -339,16 +339,14 @@ impl RpcSession {
                             .push(format!("auto retry after error: {error}"));
                     }
                 }
-                Some("auto_retry_end") => {
-                    if value.get("success") == Some(&Value::Bool(false)) {
-                        self.error_notes.push(format!(
-                            "auto retry exhausted: {}",
-                            value
-                                .get("finalError")
-                                .and_then(Value::as_str)
-                                .unwrap_or("<no final error>")
-                        ));
-                    }
+                Some("auto_retry_end") if value.get("success") == Some(&Value::Bool(false)) => {
+                    self.error_notes.push(format!(
+                        "auto retry exhausted: {}",
+                        value
+                            .get("finalError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<no final error>")
+                    ));
                 }
                 _ => {}
             }
@@ -484,7 +482,7 @@ pub fn pick_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
     {
         return Some(pair);
     }
-    candidates.iter().filter_map(extract).next()
+    candidates.iter().find_map(extract)
 }
 
 /// Picks a thinking level from a `get_available_thinking_levels` response,
