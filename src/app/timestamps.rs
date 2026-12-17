@@ -1,25 +1,16 @@
 //! WhatsApp-style transcript timestamps.
 //!
-//! The transcript renders the sender's local clock time inside each bubble
-//! and a centered date chip whenever the local day changes. Saved sessions
-//! carry Pi's RFC3339 per-message timestamp; live messages capture the send
-//! instant directly. Both reduce to `SystemTime` here so rendering only ever
-//! sees one type.
+//! The transcript renders the sender's local clock time inside each bubble.
+//! Saved sessions carry Pi's RFC3339 per-message timestamp; live messages
+//! capture the send instant directly. Both reduce to `SystemTime` here so
+//! rendering only ever sees one type.
 //!
 //! Local civil time comes from the platform clock (`localtime_r`, the same
-//! source the OS clock uses), so day boundaries and clock labels follow the
-//! user's real time zone without a time-zone database dependency. Malformed
-//! timestamps degrade to "no time shown"; they never invent a clock value.
+//! source the OS clock uses), so clock labels follow the user's real time
+//! zone without a time-zone database dependency. Malformed timestamps
+//! degrade to "no time shown"; they never invent a clock value.
 
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// A local civil day: the key a transcript date chip renders and groups by.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) struct Day {
-    pub year: i32,
-    pub month: u8,
-    pub day: u8,
-}
 
 /// Parse a Pi session timestamp (RFC3339, e.g. `2026-12-17T15:37:20.123Z`)
 /// into an instant. A missing offset is treated as UTC. Returns `None` for
@@ -88,16 +79,6 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
 }
 
-/// The local civil day an instant falls on (the user's time zone).
-pub(super) fn day_key(at: SystemTime) -> Option<Day> {
-    let local = local_time(at)?;
-    Some(Day {
-        year: local.tm_year + 1900,
-        month: (local.tm_mon + 1) as u8,
-        day: local.tm_mday as u8,
-    })
-}
-
 /// The 12-hour local clock label rendered inside a bubble, e.g. `1:44 PM`.
 pub(super) fn clock_label(at: SystemTime) -> Option<String> {
     let local = local_time(at)?;
@@ -105,31 +86,6 @@ pub(super) fn clock_label(at: SystemTime) -> Option<String> {
     let hour = if hour == 0 { 12 } else { hour };
     let suffix = if local.tm_hour < 12 { "AM" } else { "PM" };
     Some(format!("{}:{:02} {}", hour, local.tm_min as u32, suffix))
-}
-
-/// The centered chip label for a day boundary: `Today`, `Yesterday`, or a
-/// short date that gains the year when it is not the current year.
-pub(super) fn day_label(day: Day) -> String {
-    const MONTHS: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let today = day_key(SystemTime::now());
-    let day_number = days_from_civil(day.year as i64, day.month as i64, day.day as i64);
-    if let Some(today) = today {
-        let today_number = days_from_civil(today.year as i64, today.month as i64, today.day as i64);
-        if day_number == today_number {
-            return "Today".to_owned();
-        }
-        if day_number == today_number - 1 {
-            return "Yesterday".to_owned();
-        }
-    }
-    let month = MONTHS.get(day.month as usize - 1).copied().unwrap_or("?");
-    if today.is_some_and(|today| today.year == day.year) {
-        format!("{month} {}", day.day)
-    } else {
-        format!("{month} {}, {}", day.day, day.year)
-    }
 }
 
 /// Howard Hinnant's `days_from_civil`: the continuous civil-day count from
@@ -217,18 +173,5 @@ mod tests {
         let label = clock_label(at).expect("local time readable");
         assert!(label.contains(':'), "{label}");
         assert!(label.ends_with(" AM") || label.ends_with(" PM"), "{label}");
-    }
-
-    #[test]
-    fn day_key_round_trips_a_parsed_timestamp() {
-        let at = parse_timestamp("2026-12-17T15:37:20Z").expect("valid");
-        let day = day_key(at).expect("local time readable");
-        assert_eq!(days_from_civil(day.year as i64, day.month as i64, day.day as i64), 20_804);
-    }
-
-    #[test]
-    fn current_day_is_labelled_today() {
-        let day = day_key(SystemTime::now()).expect("local time readable");
-        assert_eq!(day_label(day), "Today");
     }
 }

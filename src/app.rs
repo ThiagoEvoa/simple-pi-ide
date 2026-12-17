@@ -3577,23 +3577,14 @@ impl Drop for RootView {
 }
 
 impl RootView {
-    /// WhatsApp-style transcript items: a centered date chip whenever the
-    /// local day changes, then one sender bubble per message. Consecutive
-    /// messages from the same sender sit closer together than a sender
-    /// switch. Messages whose timestamp is unusable get no chip or clock and
+    /// WhatsApp-style transcript items: one sender bubble per message.
+    /// Consecutive messages from the same sender sit closer together than a
+    /// sender switch. Messages whose timestamp is unusable get no clock and
     /// keep the plain sender-switch spacing — never an invented time.
     fn render_transcript(&self, chat: &Chat, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let mut items: Vec<gpui::AnyElement> = Vec::new();
-        let mut previous_day: Option<timestamps::Day> = None;
         let mut previous_sender: Option<bool> = None;
         for (index, message) in chat.messages.iter().enumerate() {
-            if let Some(day) = message.sent_at.and_then(timestamps::day_key) {
-                if previous_day != Some(day) {
-                    items.push(self.render_date_chip(day).into_any_element());
-                    previous_sender = None;
-                }
-                previous_day = Some(day);
-            }
             let outgoing = message.is_outgoing();
             let margin = match previous_sender {
                 None => px(8.0),
@@ -3607,22 +3598,6 @@ impl RootView {
             );
         }
         items
-    }
-
-    /// The centered day-boundary chip ("Today", "Yesterday", a short date).
-    fn render_date_chip(&self, day: timestamps::Day) -> Div {
-        div()
-            .flex_none()
-            .self_center()
-            .mt_3()
-            .px_3()
-            .py_1()
-            .rounded_full()
-            .bg(rgb(0x2f3138))
-            .text_sm()
-            .text_color(rgb(TEXT_SECONDARY))
-            .debug_selector(|| "transcript-date-chip".to_string())
-            .child(text!(timestamps::day_label(day)))
     }
 
     /// One transcript row: the sender bubble aligned to the outgoing (right)
