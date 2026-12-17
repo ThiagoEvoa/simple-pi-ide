@@ -733,7 +733,7 @@ impl PiSession {
     /// source's later turns as if they belonged to the fork.
     pub(crate) fn refresh_forked_identity(
         &mut self,
-    ) -> Result<Vec<(String, TranscriptEntry)>, ForkFailure> {
+    ) -> Result<Vec<HistoryMessage>, ForkFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let state = self
             .fork_command("get_state", json!({}), deadline)
@@ -1340,6 +1340,16 @@ fn assistant_text(message: &Value) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n"),
     )
+}
+
+/// A restored transcript record: sender role, the Pi-recorded timestamp
+/// when the session file carries one, and the visible entry. The timestamp
+/// is passed through verbatim; the app layer formats it for the transcript.
+#[derive(Clone)]
+pub(crate) struct HistoryMessage {
+    pub role: String,
+    pub timestamp: Option<String>,
+    pub entry: TranscriptEntry,
 }
 
 /// Ordered user-facing content only. Opaque result.details, provider errors,

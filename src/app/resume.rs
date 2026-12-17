@@ -333,7 +333,14 @@ impl RootView {
         }
         chat.messages = history
             .into_iter()
-            .map(|(role, entry)| ChatMessage { role, entry })
+            .map(|message| ChatMessage {
+                role: message.role,
+                sent_at: message
+                    .timestamp
+                    .as_deref()
+                    .and_then(timestamps::parse_timestamp),
+                entry: message.entry,
+            })
             .collect();
         // GPUI applies this on the first layout, using the loaded history's
         // actual height. Do it once so later renders preserve manual scrolling.
