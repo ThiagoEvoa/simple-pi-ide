@@ -421,9 +421,9 @@ pub struct SpikeWorkspace {
 
 impl SpikeWorkspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| Composer::new(cx));
-        let transcript = cx.new(|cx| Transcript::new(cx));
-        let diff = cx.new(|cx| DiffPanel::new(cx));
+        let composer = cx.new(Composer::new);
+        let transcript = cx.new(Transcript::new);
+        let diff = cx.new(DiffPanel::new);
         Self {
             focus_handle: cx.focus_handle(),
             composer,
