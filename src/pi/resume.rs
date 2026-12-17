@@ -108,12 +108,9 @@ impl PiLaunch {
             session.bind(state_dir, project).map_err(|_| ())?;
             Ok(messages)
         })();
-        let messages = match history {
-            Ok(messages) => messages,
-            Err(()) => {
-                session.close();
-                return Err(());
-            }
+        let Ok(messages) = history else {
+            session.close();
+            return Err(());
         };
         Ok(ResumeOutcome::Session(Box::new(ResumedSession {
             session,

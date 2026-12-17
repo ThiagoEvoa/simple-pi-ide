@@ -304,14 +304,11 @@ pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeRepo
             Ok(line) => line,
             Err(_) => break,
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                report
-                    .error_notes
-                    .push(format!("unparseable record: {line}"));
-                continue;
-            }
+        let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+            report
+                .error_notes
+                .push(format!("unparseable record: {line}"));
+            continue;
         };
         let record_type = value
             .get("type")
@@ -527,14 +524,11 @@ pub fn run_json_cli(
             // exit), which is the normal end of the JSON-mode stream.
             Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => break,
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                report
-                    .error_notes
-                    .push(format!("unparseable record: {line}"));
-                continue;
-            }
+        let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+            report
+                .error_notes
+                .push(format!("unparseable record: {line}"));
+            continue;
         };
         let record_type = value
             .get("type")

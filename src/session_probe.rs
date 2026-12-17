@@ -280,12 +280,9 @@ impl RpcSession {
         let deadline = Instant::now() + self.command_timeout;
         loop {
             let line = self.recv_line(deadline)?;
-            let value: Value = match serde_json::from_str(&line) {
-                Ok(value) => value,
-                Err(_) => {
-                    self.error_notes.push(format!("unparseable record: {line}"));
-                    continue;
-                }
+            let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+                self.error_notes.push(format!("unparseable record: {line}"));
+                continue;
             };
             match value.get("type").and_then(Value::as_str) {
                 Some("response") if value.get("id").and_then(Value::as_str) == Some(id) => {
@@ -1493,12 +1490,9 @@ pub fn run_json_cli_once(
             Ok(line) => line,
             Err(_) => break,
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                error_notes.push(format!("unparseable record: {line}"));
-                continue;
-            }
+        let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+            error_notes.push(format!("unparseable record: {line}"));
+            continue;
         };
         match value.get("type").and_then(Value::as_str) {
             Some("session") => session_header = Some(value),
