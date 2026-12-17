@@ -454,7 +454,7 @@ async fn opening_saved_sessions_preserves_sidebar_order(cx: &mut TestAppContext)
             window
                 .update(cx, |root, window, cx| {
                     root.import_resumed(
-                        project.clone(),
+                        &project,
                         crate::pi::ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
                             saved: saved[row_index].clone(),
                             history: vec![crate::pi::HistoryMessage {
@@ -545,7 +545,7 @@ async fn loaded_session_opens_at_last_message_and_allows_scrolling_up(cx: &mut T
                     .collect(),
             }));
             root.import_resumed(
-                fixture.project_dir().canonicalize().unwrap(),
+                &fixture.project_dir().canonicalize().unwrap(),
                 outcome,
                 window,
                 cx,

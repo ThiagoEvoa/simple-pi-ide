@@ -850,7 +850,7 @@ impl PiSession {
         let request = stop.requests();
         let id = format!("ide-abort-{}", self.next_request);
         self.next_request += 1;
-        self.write(json!({"id": id, "type": "abort"}), deadline)?;
+        self.write(&json!({"id": id, "type": "abort"}), deadline)?;
         stop.begin_attempt(request);
         Ok(Some(id))
     }
@@ -880,7 +880,7 @@ impl PiSession {
         let id = format!("ide-set-model-{}", self.next_request);
         self.next_request += 1;
         self.write(
-            json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
+            &json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
             deadline,
         )
         .map_err(readiness_error)?;
@@ -925,7 +925,7 @@ impl PiSession {
         let id = format!("ide-set-thinking-{}", self.next_request);
         self.next_request += 1;
         self.write(
-            json!({"id": id, "type": "set_thinking_level", "level": thinking}),
+            &json!({"id": id, "type": "set_thinking_level", "level": thinking}),
             deadline,
         )
         .map_err(readiness_error)?;
@@ -964,7 +964,7 @@ impl PiSession {
             ("ide-models", "get_available_models"),
             ("ide-levels", "get_available_thinking_levels"),
         ] {
-            self.write(json!({"id":id,"type":command}), deadline)
+            self.write(&json!({"id":id,"type":command}), deadline)
                 .map_err(readiness_error)?;
         }
         let mut state = None;
@@ -1129,7 +1129,7 @@ impl PiSession {
         let deadline = Instant::now() + Duration::from_secs(300);
         let id = format!("ide-prompt-{}", self.next_request);
         self.next_request += 1;
-        self.write(json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
+        self.write(&json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
         let mut settled = false;
         let mut aborted_settled = false;
         let mut last_message_failed = false;

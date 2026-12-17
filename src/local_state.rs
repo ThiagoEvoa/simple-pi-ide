@@ -195,9 +195,9 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
-        fn put(&self, name: &str, value: Value) -> std::path::PathBuf {
+        fn put(&self, name: &str, value: &Value) -> std::path::PathBuf {
             let path = self.0.join(name);
-            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
             path
         }
     }
@@ -215,7 +215,7 @@ mod tests {
         let missing = f.0.join("missing/never-create");
         let path = f.put(
             "projects.json",
-            json!([
+            &json!([
                 {"path": missing, "name": "漢🙂\nfirst"},
                 {"path": f.0, "name": "second"}
             ]),
@@ -251,7 +251,7 @@ mod tests {
             [] as [StoredDraft; 0]
         );
         for value in [json!([]), json!({"version":1,"records":[]})] {
-            let path = f.put("state.json", value);
+            let path = f.put("state.json", &value);
             assert_eq!(load_projects(&path).records, [] as [StoredProject; 0]);
             assert!(load_projects(&path).writable);
             assert_eq!(load_drafts(&path).unwrap(), [] as [StoredDraft; 0]);
@@ -268,7 +268,7 @@ mod tests {
         let f = Fixture::new();
         let standalone = f.0.join("chat-workspace");
         let missing = f.0.join("missing-cwd");
-        let path = f.put("drafts.json", json!([
+        let path = f.put("drafts.json", &json!([
             {"order":91,"project":standalone,"message":"line one\n漢🙂","title":"自分","cwd":missing},
             {"order":0,"project":f.0,"message":"project draft"}
         ]));
@@ -299,7 +299,7 @@ mod tests {
         let f = Fixture::new();
         let path = f.put(
             "projects.json",
-            json!([
+            &json!([
                 {"path":"/valid","name":"first"}, {"path":42,"name":"bad"},
                 {"name":"missing"}, null, {"path":"/last","name":"last"}
             ]),
@@ -323,7 +323,7 @@ mod tests {
             json!([{"path":"/valid","name":"name","extension":"keep"}]),
             json!({"not":"a schema"}),
         ] {
-            let path = f.put("projects.json", value);
+            let path = f.put("projects.json", &value);
             let original = std::fs::read(&path).unwrap();
             let loaded = load_projects(&path);
             assert!(!loaded.writable);
@@ -349,7 +349,7 @@ mod tests {
             json!([{"project":"/valid","message":"keep","cwd":"relative"}]),
             json!([{"project":"/valid","message":"keep","extension":"unknown"}]),
         ] {
-            let path = f.put("drafts.json", value);
+            let path = f.put("drafts.json", &value);
             let original = std::fs::read(&path).unwrap();
             assert!(load_drafts(&path).is_err());
             assert_eq!(std::fs::read(path).unwrap(), original);
@@ -368,7 +368,7 @@ mod tests {
         assert!(atomic_replace(&directory, b"replacement").is_err());
         assert_eq!(std::fs::read(directory.join("sentinel")).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(&f.0).unwrap().count(), 1);
-        let path = f.put("projects.json", json!([]));
+        let path = f.put("projects.json", &json!([]));
         let original = std::fs::read(&path).unwrap();
         // A parent that is a file deterministically rejects preparation.
         let blocked = path.join("blocked.json");

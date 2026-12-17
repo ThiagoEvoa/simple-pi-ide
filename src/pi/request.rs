@@ -86,8 +86,8 @@ impl PiSession {
         }
     }
 
-    pub(super) fn write(&mut self, value: Value, deadline: Instant) -> Result<(), TurnError> {
-        let mut bytes = serde_json::to_vec(&value).map_err(|_| TurnError::Failed)?;
+    pub(super) fn write(&mut self, value: &Value, deadline: Instant) -> Result<(), TurnError> {
+        let mut bytes = serde_json::to_vec(value).map_err(|_| TurnError::Failed)?;
         bytes.push(b'\n');
         self.write_bytes(&bytes, deadline)
             .map_err(|failure| failure.error)

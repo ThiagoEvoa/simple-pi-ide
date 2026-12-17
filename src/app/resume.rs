@@ -244,7 +244,8 @@ impl RootView {
                     Ok(resumed) => {
                         // A duplicate may have appeared while opening. Return
                         // its unimported session for background disposal too.
-                        if let Some(discarded) = this.import_resumed(project, resumed, window, cx) {
+                        if let Some(discarded) = this.import_resumed(&project, resumed, window, cx)
+                        {
                             result = Some(Ok(discarded));
                         }
                         if sidebar {
@@ -287,7 +288,7 @@ impl RootView {
 
     pub(super) fn import_resumed(
         &mut self,
-        project: PathBuf,
+        project: &Path,
         resumed: ResumeOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -360,8 +361,11 @@ impl RootView {
             .and_then(|session| session.session_name.clone())
             .or(Some(saved.title));
         chat.session = session;
-        self.chats.entry(project.clone()).or_default().push(chat);
-        self.select_chat(&project, id, cx);
+        self.chats
+            .entry(project.to_path_buf())
+            .or_default()
+            .push(chat);
+        self.select_chat(project, id, cx);
         self.composer_focus.focus(window, cx);
         None
     }
@@ -600,7 +604,7 @@ mod tests {
                         if mode == "duplicate" {
                             assert!(
                                 root.import_resumed(
-                                    project.clone(),
+                                    &project,
                                     ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
                                         saved: saved.clone(),
                                         history: vec![],

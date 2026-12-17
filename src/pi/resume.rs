@@ -228,7 +228,7 @@ impl PiSession {
     /// is the feature's own outcome, not the transport primitive's.
     pub(super) fn resume_messages(&mut self, deadline: Instant) -> Result<Vec<HistoryMessage>, ()> {
         self.write(
-            json!({"id":"ide-resume-messages", "type":"get_messages"}),
+            &json!({"id":"ide-resume-messages", "type":"get_messages"}),
             deadline,
         )
         .map_err(|_| ())?;
