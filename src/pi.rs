@@ -668,7 +668,7 @@ impl PiSession {
                     .get("tokensBefore")
                     .and_then(Value::as_u64)
                     .ok_or(uncertain)?;
-                return Ok((summary.to_owned(), tokens));
+                Ok((summary.to_owned(), tokens))
             }
             Ok(RequestReply::Rejected(error)) => {
                 // Do not surface arbitrary provider/extension diagnostics. A
@@ -687,12 +687,12 @@ impl PiSession {
                         "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
                     }
                 };
-                return Err((false, message));
+                Err((false, message))
             }
             // A lost, malformed or partially delivered compaction exchange is
             // uncertain; the transport deadline never looks like cancellation
             // or rollback.
-            Err(_) => return Err(uncertain),
+            Err(_) => Err(uncertain),
         }
     }
 
