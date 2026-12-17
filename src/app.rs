@@ -1928,20 +1928,19 @@ impl RootView {
             // re-picking A restores its selected chat, not its newest chat.
             self.select_group(SidebarGroup::Project(ix), cx);
             return;
-        } else {
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |name| name.to_string_lossy().into_owned(),
-            );
-            self.discover_sidebar_sessions(path.clone(), cx);
-            self.projects.push(Project {
-                path,
-                name: name.into(),
-            });
-            self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
-            self.selected_chat = None;
-            let _ = self.save_project_metadata(cx);
         }
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.discover_sidebar_sessions(path.clone(), cx);
+        self.projects.push(Project {
+            path,
+            name: name.into(),
+        });
+        self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
+        self.selected_chat = None;
+        let _ = self.save_project_metadata(cx);
         self.reset_composer_selection();
         cx.notify();
     }

@@ -1317,15 +1317,10 @@ pub fn run_stop_confirm_scenario(
         let mut confirmed_after_death = false;
         if send_result.is_ok() {
             let probe_deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match dying.recv(probe_deadline) {
-                    Ok(Some(_)) => {
-                        if dying.settled_aborted == Some(true) {
-                            confirmed_after_death = true;
-                            break;
-                        }
-                    }
-                    Ok(None) | Err(_) => break,
+            while let Ok(Some(_)) = dying.recv(probe_deadline) {
+                if dying.settled_aborted == Some(true) {
+                    confirmed_after_death = true;
+                    break;
                 }
             }
         }

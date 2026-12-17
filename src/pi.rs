@@ -875,28 +875,27 @@ impl PiSession {
         }
         if current.model.as_ref() == Some(model) {
             return Ok(());
-        } else {
-            let id = format!("ide-set-model-{}", self.next_request);
-            self.next_request += 1;
-            self.write(
-                json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
-                deadline,
-            )
-            .map_err(readiness_error)?;
-            loop {
-                let record = self.read(deadline).map_err(readiness_error)?;
-                if record.get("id").and_then(Value::as_str) != Some(&id) {
-                    continue;
-                }
-                if record.get("type").and_then(Value::as_str) != Some("response")
-                    || record.get("command").and_then(Value::as_str) != Some("set_model")
-                    || record.get("success").and_then(Value::as_bool) != Some(true)
-                    || record.get("data").and_then(PiModel::parse).as_ref() != Some(model)
-                {
-                    return Err(Readiness::ProviderUnavailable);
-                }
-                break;
+        }
+        let id = format!("ide-set-model-{}", self.next_request);
+        self.next_request += 1;
+        self.write(
+            json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
+            deadline,
+        )
+        .map_err(readiness_error)?;
+        loop {
+            let record = self.read(deadline).map_err(readiness_error)?;
+            if record.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
             }
+            if record.get("type").and_then(Value::as_str) != Some("response")
+                || record.get("command").and_then(Value::as_str) != Some("set_model")
+                || record.get("success").and_then(Value::as_bool) != Some(true)
+                || record.get("data").and_then(PiModel::parse).as_ref() != Some(model)
+            {
+                return Err(Readiness::ProviderUnavailable);
+            }
+            break;
         }
         // Pi may adjust thinking support with the model. Read its effective
         // values rather than invent a level or carry stale availability.
