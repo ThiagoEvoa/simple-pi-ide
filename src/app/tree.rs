@@ -210,9 +210,7 @@ impl RootView {
         if count == 0 {
             return;
         }
-        dialog.cursor = (dialog.cursor as isize)
-            .saturating_add(delta)
-            .clamp(0, count as isize - 1) as usize;
+        dialog.cursor = dialog.cursor.saturating_add_signed(delta).min(count - 1);
         cx.notify();
     }
 

@@ -71,19 +71,22 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
     let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
         - offset_secs;
-    if secs < 0 {
-        return None;
-    }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    let secs = u64::try_from(secs).ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 /// The 12-hour local clock label rendered inside a bubble, e.g. `1:44 PM`.
 pub(super) fn clock_label(at: SystemTime) -> Option<String> {
     let local = local_time(at)?;
-    let hour = local.tm_hour as u32 % 12;
+    let hour = u32::try_from(local.tm_hour).ok()? % 12;
     let hour = if hour == 0 { 12 } else { hour };
     let suffix = if local.tm_hour < 12 { "AM" } else { "PM" };
-    Some(format!("{}:{:02} {}", hour, local.tm_min as u32, suffix))
+    Some(format!(
+        "{}:{:02} {}",
+        hour,
+        u32::try_from(local.tm_min).ok()?,
+        suffix
+    ))
 }
 
 /// Howard Hinnant's `days_from_civil`: the continuous civil-day count from
@@ -100,8 +103,8 @@ const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 fn local_time(at: SystemTime) -> Option<libc::tm> {
     let secs = match at.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs() as i64,
-        Err(error) => -(error.duration().as_secs() as i64),
+        Ok(duration) => i64::try_from(duration.as_secs()).ok()?,
+        Err(error) => -i64::try_from(error.duration().as_secs()).ok()?,
     };
     let raw = secs as libc::time_t;
     let mut local: libc::tm = unsafe { std::mem::zeroed() };
@@ -125,6 +128,17 @@ mod tests {
             parse_timestamp("2026-12-17T15:37:20Z"),
             Some(UNIX_EPOCH + Duration::from_secs(UTC_2026_12_17_1537))
         );
+    }
+
+    #[test]
+    fn out_of_range_system_time_has_no_local_label() {
+        let seconds = u64::try_from(i64::MAX).unwrap() + 1;
+        if let Some(at) = UNIX_EPOCH.checked_add(Duration::from_secs(seconds)) {
+            assert!(local_time(at).is_none());
+        }
+        if let Some(at) = UNIX_EPOCH.checked_sub(Duration::from_secs(seconds)) {
+            assert!(local_time(at).is_none());
+        }
     }
 
     #[test]

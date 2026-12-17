@@ -476,8 +476,9 @@ pub fn head_file(
     if size > limit {
         return Err("The HEAD baseline exceeds the read-only pane's 4 MiB limit.".into());
     }
+    let output_limit = usize::try_from(limit).map_err(|_| "Cannot represent HEAD blob limit.")?;
     let text = git
-        .run_with_limit(directory, &["cat-file", "blob", blob], limit as usize)
+        .run_with_limit(directory, &["cat-file", "blob", blob], output_limit)
         .map_err(|e| e.to_string())?;
     if text.len() as u64 != size {
         return Err("Cannot read the complete HEAD baseline.".into());
