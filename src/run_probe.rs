@@ -1295,7 +1295,7 @@ pub fn run_stop_confirm_scenario(
             send_result.is_err() || !confirmed_after_death,
             match &send_result {
                 Err(err) => format!("abort write failed after process death: {err}"),
-                Ok(_) => format!(
+                Ok(()) => format!(
                     "abort write accepted but no confirmation observed \
                      (confirmed_after_death = {confirmed_after_death}); the probe \
                      must keep the run visible and allow retry rather than report \

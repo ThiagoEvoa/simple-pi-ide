@@ -438,7 +438,7 @@ impl Render for NameInput {
                             ));
                         });
                     },
-                    move |bounds, _, window, cx| {
+                    move |bounds, (), window, cx| {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, view), cx);
                         if focus.is_focused(window)
                             && selection.is_empty()

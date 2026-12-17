@@ -3116,7 +3116,7 @@ impl RootView {
                                         }
                                     });
                                 },
-                                move |bounds, _, window, cx| {
+                                move |bounds, (), window, cx| {
                                     window.handle_input(
                                         &focus,
                                         ElementInputHandler::new(bounds, view),

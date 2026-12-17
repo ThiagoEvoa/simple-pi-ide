@@ -566,7 +566,7 @@ impl PiSession {
     pub(crate) fn tree(&mut self) -> Result<SessionTree, TreeFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let data = self.tree_command("get_tree", json!({}), deadline)?;
-        tree::parse_tree(&data).map_err(|_| TreeFailure::Unavailable)
+        tree::parse_tree(&data).map_err(|()| TreeFailure::Unavailable)
     }
 
     /// SPI-044: confirm a tree selection through Pi's supported operation.
@@ -763,7 +763,7 @@ impl PiSession {
             .map_err(|_| ForkFailure::Unconfirmed)?;
         let history = self
             .resume_messages(deadline)
-            .map_err(|_| ForkFailure::Unconfirmed)?;
+            .map_err(|()| ForkFailure::Unconfirmed)?;
         // Identity/history validation can outlive a folder move. Never bind a
         // newly forked runtime to a replacement at the advertised effective cwd.
         if !self.working_folder_is_current() {
