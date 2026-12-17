@@ -45,11 +45,13 @@ impl Composer {
         }
     }
 
+    #[must_use]
     pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
     /// Current draft text. Read by the scripted checks.
+    #[must_use]
     pub fn draft(&self) -> &str {
         &self.draft
     }
@@ -138,20 +140,24 @@ impl Transcript {
         }
     }
 
+    #[must_use]
     pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
+    #[must_use]
     pub const fn scroll_handle(&self) -> &ScrollHandle {
         &self.scroll_handle
     }
 
     /// Number of received events (read by the scripted checks).
+    #[must_use]
     pub const fn line_count(&self) -> usize {
         self.lines.len()
     }
 
     /// Currently selected line index (set by clicking a line).
+    #[must_use]
     pub const fn selected_line(&self) -> Option<usize> {
         self.selected_line
     }
@@ -262,19 +268,23 @@ impl DiffPanel {
         }
     }
 
+    #[must_use]
     pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
+    #[must_use]
     pub const fn old_scroll_handle(&self) -> &ScrollHandle {
         &self.old_scroll
     }
 
+    #[must_use]
     pub const fn new_scroll_handle(&self) -> &ScrollHandle {
         &self.new_scroll
     }
 
     /// Number of fixture lines per side (read by the scripted checks).
+    #[must_use]
     pub const fn line_count(&self) -> usize {
         self.old_lines.len()
     }
@@ -422,14 +432,17 @@ impl SpikeWorkspace {
         }
     }
 
+    #[must_use]
     pub const fn composer(&self) -> &Entity<Composer> {
         &self.composer
     }
 
+    #[must_use]
     pub const fn transcript(&self) -> &Entity<Transcript> {
         &self.transcript
     }
 
+    #[must_use]
     pub const fn diff(&self) -> &Entity<DiffPanel> {
         &self.diff
     }

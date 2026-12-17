@@ -108,6 +108,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -118,6 +119,7 @@ impl ScenarioReport {
 // ---------------------------------------------------------------------------
 
 /// Builds the harmless prompt for turn `n` (marker: `SPI-007 TURN <n> OK`).
+#[must_use]
 pub fn turn_prompt(n: u32) -> String {
     format!("Reply with exactly this line and nothing else: {TURN_PROMPT_PREFIX} TURN {n} OK")
 }

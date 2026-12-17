@@ -44,6 +44,7 @@ const PROMPT_COMMAND_ID: &str = "probe-prompt-1";
 ///
 /// Returns `None` when Pi is unavailable — the same externally observable
 /// condition the IDE would face.
+#[must_use]
 pub fn discover_pi() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)

@@ -250,11 +250,13 @@ pub struct Project {
 
 impl Project {
     /// The project's directory.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// The project's display name (the directory's basename).
+    #[must_use]
     pub const fn name(&self) -> &SharedString {
         &self.name
     }
@@ -264,6 +266,7 @@ impl Project {
     /// This is checked against the filesystem whenever the view renders so a
     /// directory moved while the app is open cannot remain launchable based
     /// on stale availability state.
+    #[must_use]
     pub fn is_available(&self) -> bool {
         self.path.is_absolute() && self.path.is_dir()
     }
@@ -1548,11 +1551,13 @@ impl RootView {
     }
     /// The projects added through the folder picker, in the order they were
     /// added.
+    #[must_use]
     pub fn projects(&self) -> &[Project] {
         &self.projects
     }
 
     /// The selected user project, or `None` for standalone Chat/no selection.
+    #[must_use]
     pub fn selected_project(&self) -> Option<&Project> {
         match self.selected {
             Some(SidebarGroup::Project(ix)) => self.projects.get(ix),

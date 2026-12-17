@@ -155,6 +155,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -180,6 +181,7 @@ pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
 ///
 /// It asks for a `sleep`-backed bash call so the run stays active long enough
 /// to be stopped, with a text-list fallback if the model does not use tools.
+#[must_use]
 pub fn long_run_prompt(marker: &str) -> String {
     format!(
         "Use the bash tool to run exactly this command: sleep 30 && echo {marker}. \
@@ -191,6 +193,7 @@ pub fn long_run_prompt(marker: &str) -> String {
 
 /// Builds the harmless prompt for the event-coverage scenario: one bash tool
 /// call plus a final marker line.
+#[must_use]
 pub fn events_prompt() -> String {
     format!(
         "Use the bash tool to run exactly this command: echo {EVENTS_MARKER}. \
@@ -471,6 +474,7 @@ impl RunDriver {
     }
 
     /// True once an `agent_settled` record has been observed.
+    #[must_use]
     pub const fn settled(&self) -> bool {
         self.settled_at.is_some()
     }
@@ -479,12 +483,14 @@ impl RunDriver {
     /// streamed text or tool execution records. Unlike [`Self::activity_observed`]
     /// this excludes a bare `message_start`, so a stop requested after this
     /// predicate holds is guaranteed to have partial output to retain.
+    #[must_use]
     pub const fn user_output(&self) -> bool {
         !self.streamed_text.is_empty() || !self.tool_records.is_empty()
     }
 
     /// True when the first activity of the run was observed (streamed text,
     /// tool activity, or any assistant message).
+    #[must_use]
     pub fn activity_observed(&self) -> bool {
         !self.streamed_text.is_empty()
             || !self.tool_records.is_empty()
@@ -517,6 +523,7 @@ impl RunDriver {
     }
 
     /// The OS process id of the spawned Pi process.
+    #[must_use]
     pub fn pid(&self) -> u32 {
         self.process.child.id()
     }

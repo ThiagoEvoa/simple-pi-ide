@@ -81,6 +81,7 @@ pub struct PiLaunch {
 
 impl PiLaunch {
     /// A completely isolated environment, with no inherited credentials.
+    #[must_use]
     pub const fn isolated(environment: Vec<(OsString, OsString)>) -> Self {
         Self {
             environment: Some(environment),

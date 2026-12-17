@@ -90,6 +90,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -139,6 +140,7 @@ pub fn list_flat_session_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// True when `name` matches the observed flat session file naming scheme
 /// `<timestamp>_<uuid>.jsonl` (a `<uuid>.jsonl` suffix after any prefix).
+#[must_use]
 pub fn looks_like_session_file_name(name: &str) -> bool {
     let stem = name.strip_suffix(".jsonl").unwrap_or(name);
     let Some((_, tail)) = stem.split_once('_') else {
@@ -148,6 +150,7 @@ pub fn looks_like_session_file_name(name: &str) -> bool {
 }
 
 /// Builds the harmless prompt for turn `n` (marker: `SPI-004 TURN <n> OK`).
+#[must_use]
 pub fn turn_prompt(n: u32) -> String {
     format!("Reply with exactly this line and nothing else: SPI-004 TURN {n} OK")
 }
@@ -169,6 +172,7 @@ pub struct RpcCommand {
 
 impl RpcCommand {
     /// A command with no extra fields.
+    #[must_use]
     pub fn new(id: &str, kind: &'static str) -> Self {
         Self {
             id: id.to_string(),
@@ -178,6 +182,7 @@ impl RpcCommand {
     }
 
     /// A command carrying extra JSON fields.
+    #[must_use]
     pub fn with_fields(id: &str, kind: &'static str, fields: Value) -> Self {
         Self {
             id: id.to_string(),
@@ -470,6 +475,7 @@ pub fn pick_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
 ///
 /// Level entries are read tolerantly (bare strings or objects keyed by `level`,
 /// `value`, `id`, or `name`).
+#[must_use]
 pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Option<String> {
     let candidates = candidates_from_data(levels_response.get("data"));
     if candidates.is_empty() {
