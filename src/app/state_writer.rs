@@ -93,6 +93,8 @@ impl<T: PartialEq + Send + Sync + 'static> StateWriter<T> {
             .detach();
     }
 
+    // The guard protects persisted state, waiter notifications, and the running transition as one transaction.
+    #[allow(clippy::significant_drop_tightening)]
     async fn drain(&self) {
         loop {
             let (revision, rows) = {
@@ -144,6 +146,8 @@ impl<T: PartialEq + Send + Sync + 'static> StateWriter<T> {
 
     /// Success acknowledges at least target, not merely a completed job.
     /// Cancellation drops only this acknowledgment, never the owned writer.
+    // Keep the state lock through waiter registration and writer startup to avoid a lost acknowledgment.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) async fn flush(self: &Arc<Self>, target: u64) -> Result<u64, ()> {
         let receive = {
             let mut state = self.state.lock().unwrap();
