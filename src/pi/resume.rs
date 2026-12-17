@@ -1,5 +1,8 @@
 //! Explicit close-one-before-opening handoff. Pi alone interprets/writes history.
-use super::*;
+use super::{
+    AtomicBool, Duration, HistoryMessage, Instant, Ordering, Path, PiChecks, PiLaunch, PiSession,
+    SavedSession, ToolAction, ToolStatus, TranscriptEntry, Value, json, tool_content,
+};
 
 pub struct ResumedSession {
     pub session: PiSession,

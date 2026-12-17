@@ -1,5 +1,8 @@
 //! Bounded, read-only session discovery through the installed Pi SDK.
-use super::*;
+use super::{
+    AtomicBool, Command, Duration, Instant, Ordering, Path, PathBuf, PiChecks, PiLaunch, PiModel,
+    Read, Stdio, Value, Write, json, set_nonblocking,
+};
 
 #[derive(Clone)]
 pub struct SavedSession {
@@ -220,6 +223,7 @@ impl PiLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_association::SessionIdentity;
 
     #[test]
     fn discovery_accepts_pi_cli_ids_without_widening_saved_ide_identities() {

@@ -4,7 +4,7 @@
 //! reader/request from competing on its pipes. This is not a multiplexer: idle
 //! feature requests ignore unrelated IDs/events, as before, under ONE deadline.
 //! Streaming retains its event loop and stop polling through `read_inner`.
-use super::*;
+use super::{Duration, Instant, MAX_RECORD, PiSession, Read, TurnError, Value, Write, json};
 
 pub(super) enum RequestReply {
     Accepted(Value),

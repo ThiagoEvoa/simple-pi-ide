@@ -1,5 +1,8 @@
 //! Window-owned child lifecycle. Only the reaper performs OS cleanup.
-use super::*;
+use super::{
+    Arc, AtomicBool, Command, Duration, HashMap, Instant, Mutex, Ordering, Path, PathBuf, PiRun,
+    Readiness,
+};
 use std::process::{Child, ExitStatus};
 use std::sync::{Condvar, MutexGuard};
 
@@ -327,6 +330,8 @@ impl Drop for PiProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+    use std::sync::atomic::AtomicU64;
 
     struct Fixture(PathBuf);
     impl Fixture {
