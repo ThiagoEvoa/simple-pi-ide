@@ -52,12 +52,12 @@ pub(crate) const TREE_EXTENSION: &str = include_str!("../extensions/ide-tree-nav
 /// the file cannot be prepared; the tree selector then reports the missing
 /// supported operation honestly instead of emulating it.
 fn tree_extension_path() -> Option<PathBuf> {
-    let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
-    std::fs::create_dir_all(&directory).ok()?;
-    let path = directory.join("ide-tree-navigate.js");
     // Launches run concurrently within one process. A PID-only staging path
     // lets one launch rename another's file and silently lose its extension.
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join("ide-tree-navigate.js");
     let temporary = directory.join(format!(
         "ide-tree-navigate-{}-{}.tmp",
         std::process::id(),

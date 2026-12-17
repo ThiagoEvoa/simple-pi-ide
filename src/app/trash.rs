@@ -561,7 +561,7 @@ fn move_history_to_trash(path: &Path, id: &str) -> Result<(), ()> {
 }
 
 fn validate_history(path: &Path, id: &str) -> Result<(), ()> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     // Fail closed on missing/replaced histories, directories and symlinks.
     // Parent stores may be symlinked: history_key is already canonicalized.
     if !path.is_absolute()
@@ -574,7 +574,6 @@ fn validate_history(path: &Path, id: &str) -> Result<(), ()> {
     }
     let file = std::fs::File::open(path).map_err(|_| ())?;
     let mut line = String::new();
-    use std::io::Read;
     std::io::BufReader::new(file)
         .take(64 * 1024)
         .read_line(&mut line)

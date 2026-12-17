@@ -209,6 +209,8 @@ mod tests {
 
     #[test]
     fn legacy_projects_migrate_only_on_save_preserving_order_names_and_missing_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
         let f = Fixture::new();
         let missing = f.0.join("missing/never-create");
         let path = f.put(
@@ -231,7 +233,6 @@ mod tests {
         assert_eq!(saved["records"].as_array().unwrap().len(), 2);
         assert_eq!(load_projects(&path).records, loaded.records);
         assert!(!missing.exists());
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600

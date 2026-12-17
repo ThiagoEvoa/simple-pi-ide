@@ -1380,13 +1380,14 @@ async fn spi045_fork_keeps_existing_effective_cwd_different_from_project(cx: &mu
 async fn spi045_long_fork_selector_keeps_keyboard_selection_and_cancel_visible(
     cx: &mut TestAppContext,
 ) {
+    use std::io::Write;
+
     let fixture = DisposableFixture::create();
     let history = install_spi045_history(&fixture);
     let mut extra = std::fs::OpenOptions::new()
         .append(true)
         .open(&history)
         .unwrap();
-    use std::io::Write;
     for index in 2..80 {
         writeln!(
             extra,
