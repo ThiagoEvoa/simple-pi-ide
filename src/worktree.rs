@@ -88,6 +88,8 @@ impl WorkingContext {
 
     // Worktree isolation sequence (root, state, Git steps) kept whole. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
+    // `HEAD^{commit}` is Git revision syntax, not a Rust formatting placeholder.
+    #[allow(clippy::literal_string_with_formatting_args)]
     fn isolate(
         project: &Path,
         repository: &Path,
@@ -286,6 +288,8 @@ impl<'a> Git<'a> {
         self.run_with_limit(project, args, 64 * 1024)
     }
 
+    // Collect environment keys before mutating `command`; its iterator borrows the command.
+    #[allow(clippy::needless_collect)]
     fn run_with_limit(
         &self,
         project: &Path,

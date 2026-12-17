@@ -1333,7 +1333,6 @@ pub fn run_stop_confirm_scenario(
                 ),
             },
         );
-        let _ = dying.shutdown();
     } else {
         report.environment_blocked = true;
         report.notes.push(
@@ -1341,8 +1340,8 @@ pub fn run_stop_confirm_scenario(
              run activity"
                 .into(),
         );
-        let _ = dying.shutdown();
     }
+    let _ = dying.shutdown();
 
     // 4. Termination: SIGTERM on an idle Pi process ends it (docs/rpc.md:
     //    SIGTERM and SIGHUP start an orderly shutdown).

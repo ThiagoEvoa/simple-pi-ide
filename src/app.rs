@@ -344,6 +344,9 @@ impl std::fmt::Display for SidebarGroup {
 /// (`state_dir`) and restored on launch (SPI-010). The selection is runtime
 /// state: a restored list is shown with nothing selected, and launching
 /// never reopens a selected chat.
+// These flags track independent UI, restore, and shutdown conditions; collapsing them into
+// a single state machine would change established lifecycle behavior.
+#[allow(clippy::struct_excessive_bools)]
 pub struct RootView {
     projects: Vec<Project>,
     // Latch failed/incompatible startup loads until restart; a repaired file
@@ -404,6 +407,9 @@ pub struct RootView {
 /// id, `turn_serial`), so navigation only changes which transcript is rendered.
 /// Isolated context metadata is durable; saved sessions and chat restoration
 /// remain separate responsibilities.
+// Independent chat capabilities and outcomes can coexist; `chat_runtime` names the
+// authoritative activity contract distinctly from the surrounding transcript state.
+#[allow(clippy::struct_excessive_bools, clippy::struct_field_names)]
 struct Chat {
     id: u64,
     message: String,
@@ -1578,7 +1584,6 @@ impl RootView {
             .sidebar_groups()
             .filter(|(_, p)| p.is_available())
             .map(|(_, p)| p.path.clone())
-            .collect::<Vec<_>>()
         {
             view.discover_sidebar_sessions(project, cx);
         }

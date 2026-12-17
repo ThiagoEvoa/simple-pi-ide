@@ -58,6 +58,8 @@ fn rows(bytes: &[u8]) -> io::Result<Vec<Value>> {
     Ok(envelope.records)
 }
 
+// Keep quoted, escaped paths in existing storage warnings, including unusual filenames.
+#[allow(clippy::unnecessary_debug_formatting)]
 pub fn load_projects(path: &Path) -> ProjectLoad {
     let mut result = ProjectLoad {
         records: vec![],

@@ -47,6 +47,8 @@ impl RootView {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
+    // Debug path formatting preserves quoting and escapes in existing failure diagnostics.
+    #[allow(clippy::unnecessary_debug_formatting)]
     pub(super) fn restore_drafts(&mut self, cx: &Context<Self>) {
         let file = self.state_dir.join("drafts.json");
         let rows = match local_state::load_drafts(&file) {

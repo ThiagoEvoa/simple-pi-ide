@@ -95,6 +95,8 @@ impl<T: PartialEq + Send + Sync + 'static> StateWriter<T> {
 
     // The guard protects persisted state, waiter notifications, and the running transition as one transaction.
     #[allow(clippy::significant_drop_tightening)]
+    // Preserve quoted and escaped paths in existing write-failure diagnostics.
+    #[allow(clippy::unnecessary_debug_formatting)]
     // The future must stay deferred on the background executor; tests also await a gate.
     #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn drain(&self) {

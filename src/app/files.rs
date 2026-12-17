@@ -489,6 +489,8 @@ impl RootView {
                 })).into_any_element()
     }
 
+    // The underscore marks the retained cancellation handle, which is intentionally assigned.
+    #[allow(clippy::used_underscore_binding)]
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some((owner, id)) = self.selected_chat.clone() else {
             return;
