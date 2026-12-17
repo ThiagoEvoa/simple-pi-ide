@@ -63,15 +63,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           VERSION: ${{ steps.package.outputs.version }}
-          BUILD_NUMBER: ${{ github.run_number }}
-          BUILD_ATTEMPT: ${{ github.run_attempt }}
         run: |
+          # Releases are named with the app version only (vX.Y.Z). An existing
+          # tag means the version was not bumped; stop instead of renaming.
           TAG="v${VERSION}"
-          # Preserve the first release of a version; subsequent main pushes
-          # remain downloadable snapshots without moving an existing tag.
           EXISTING_TAG=$(git ls-remote --tags origin "refs/tags/${TAG}")
           if [[ -n "$EXISTING_TAG" ]]; then
-            TAG="v${VERSION}-build.${BUILD_NUMBER}.${BUILD_ATTEMPT}"
+            echo "Tag ${TAG} already exists. Bump the version in Cargo.toml before pushing to main to publish a new release." >&2
+            exit 1
           fi
           cat > "$RUNNER_TEMP/release-notes.md" <<EOF
           Simple Pi IDE v${VERSION}. Automated main-branch build from commit ${GITHUB_SHA}.
