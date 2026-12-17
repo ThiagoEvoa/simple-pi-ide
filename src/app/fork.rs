@@ -173,6 +173,8 @@ impl RootView {
     /// before confirmation never creates a session. A reservation for the
     /// working folder precedes the fork so an active run in the same folder
     /// surfaces the concurrency warning instead of racing it.
+    // Fork confirmation sequence (reservation, concurrency warning, session creation) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn confirm_fork(&mut self, approved: bool, cx: &mut Context<Self>) {
         let Some((project, id, entry_id, cloning)) = self.fork_dialog.as_ref().and_then(|dialog| {
             if dialog.confirming {
@@ -339,6 +341,8 @@ impl RootView {
         }
     }
 
+    // GPUI element tree for the fork dialog; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_fork(
         &self,
         window: &mut Window,

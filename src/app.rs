@@ -830,6 +830,8 @@ impl RootView {
             }))
     }
 
+    // GPUI element tree for the model picker popup; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn render_model_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let choices = chat.pi_selections.as_ref();
         let models = choices.map(|c| c.models.clone()).unwrap_or_default();
@@ -2318,6 +2320,8 @@ impl RootView {
         }
     }
 
+    // Send-submission sequence (pending-send, worktree, run handoff) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn submit_send(&mut self, approved: Option<PendingSend>, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
@@ -2778,6 +2782,8 @@ impl RootView {
         cx.open_with_system(&context.path);
     }
 
+    // GPUI element tree for the workspace view; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.discover_file_links(cx);
         let Some(project) = self.selected_context() else {
@@ -3320,6 +3326,8 @@ impl RootView {
     /// opens the project-and-sessions deletion confirmation. Available projects additionally
     /// show a plus icon beside the bin that opens a fresh chat (session) in
     /// that project.
+    // GPUI element tree for the sidebar entries; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn sidebar_entries(&self, standalone: bool, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
         self.sidebar_groups()
             .filter(|(group, _)| (*group == SidebarGroup::Chat) == standalone)
@@ -3834,6 +3842,8 @@ impl RootView {
 }
 
 impl Render for RootView {
+    // GPUI root render; splitting would fragment the element tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.quit_dialog.is_some() {
             if !self.quit_focus.contains_focused(window, cx) {
@@ -4221,6 +4231,8 @@ pub fn open_main_window_with_state_dir(
 
 /// Production open path with an explicit child environment for isolated Pi
 /// and Git integration fixtures. Normal windows inherit configuration unchanged.
+// Window-open launch sequence with isolated fixtures, kept whole. (strict-lint policy: [lints] in Cargo.toml).
+#[allow(clippy::too_many_lines)]
 pub fn open_main_window_with_pi(
     state_dir: &Path,
     pi_launch: PiLaunch,

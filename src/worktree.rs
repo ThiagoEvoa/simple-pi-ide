@@ -86,6 +86,8 @@ impl WorkingContext {
         )
     }
 
+    // Worktree isolation sequence (root, state, Git steps) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn isolate(
         project: &Path,
         repository: &Path,

@@ -314,6 +314,8 @@ impl RootView {
         cx.notify();
     }
 
+    // GPUI element tree for the delete confirmation; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_delete(
         &self,
         window: &mut Window,

@@ -108,3 +108,36 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 # activation smoke) for test builds only. Production builds do not compile
 # dev-dependencies, so the shipped dependency graph is unchanged.
 gpui = { version = "0.3", features = ["test-support"] }
+
+# ---------------------------------------------------------------------------
+# Strict lint policy
+# ---------------------------------------------------------------------------
+# Every Clippy lint group is denied: the default groups (correctness,
+# suspicious, style, complexity, perf via `all`), plus `pedantic`, `nursery`,
+# and `cargo`. Any violation is a hard error for `cargo clippy`, `cargo
+# build`, and `cargo test`, so scripts/fast-checks.sh fails the gate on the
+# first lint instead of silently warning. rustc's `unused` group is denied as
+# well. The `restriction` group is deliberately NOT enabled: it is a
+# collection of highly opinionated style lints (measured: ~10k violations in
+# this tree, e.g. implicit_return, unwrap_used, absolute_paths) that would
+# require hundreds of blanket allows rather than real fixes.
+#
+# Lints that cannot be satisfied in this tree are allowed above with the
+# reason; test-harness-only lints are allowed per file where they fire
+# (see the `#![cfg_attr(test, ...)]` in src/lib.rs and the headers of
+# tests/behavior/*.rs) so production code stays fully checked.
+[lints.rust]
+unused = "deny"
+
+[lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "deny", priority = -1 }
+nursery = { level = "deny", priority = -1 }
+cargo = { level = "deny", priority = -1 }
+# Transitive dependencies of the GPUI tree resolve multiple versions of the
+# same crate; this is not controllable from this manifest and is not a code
+# quality signal.
+multiple_crate_versions = { level = "allow", priority = 0 }
+# Package metadata (license, registry categories/keywords) has not been
+# chosen yet; re-enable once publishing metadata is decided.
+cargo_common_metadata = { level = "allow", priority = 0 }

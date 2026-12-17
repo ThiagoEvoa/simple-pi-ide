@@ -414,6 +414,8 @@ impl RootView {
         cx.notify();
     }
 
+    // GPUI element tree for the resume view; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_resume(
         &self,
         window: &mut Window,

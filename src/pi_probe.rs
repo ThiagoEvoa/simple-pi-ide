@@ -12,6 +12,10 @@
 //! Nothing here is wired into the production app (`src/main.rs`); it is a
 //! spike, not a product feature. See issue #4 (SPI-003).
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

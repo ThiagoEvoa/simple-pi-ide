@@ -28,6 +28,10 @@
 //! are reused from the SPI-003 probe ([`crate::pi_probe`]) and the
 //! SPI-004 probe ([`crate::session_probe`]).
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 

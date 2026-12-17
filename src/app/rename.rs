@@ -346,6 +346,8 @@ impl NameInput {
 }
 
 impl Render for NameInput {
+    // GPUI element tree for the name input; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.selection();
         let text = gpui::StyledText::new(self.text.clone()).with_highlights(

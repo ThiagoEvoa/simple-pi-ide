@@ -223,6 +223,8 @@ impl RootView {
         }
     }
 
+    // GPUI element tree for the file tree; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_tree(
         &self,
         window: &mut Window,

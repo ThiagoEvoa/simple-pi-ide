@@ -44,6 +44,8 @@ impl PiLaunch {
         self.catalog(project, state_dir, checks, cancelled, None, false)
     }
 
+    // Session catalog read (state, sessions, checks) kept as one sequence. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn catalog(
         &self,
         project: &Path,

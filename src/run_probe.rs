@@ -24,6 +24,10 @@
 //! fixtures) are reused from the SPI-003 probe in [`crate::pi_probe`] and
 //! the SPI-004 probe in [`crate::session_probe`].
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;

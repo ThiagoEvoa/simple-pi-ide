@@ -955,6 +955,8 @@ impl PiSession {
     /// SPI-062: retained. A batched three-request readiness probe with fixed
     /// ids, interleaved response collection and identity validation; the
     /// request primitive correlates one request at a time.
+    // Batched readiness probe kept as one request sequence. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn read_selections(&mut self, deadline: Instant) -> Result<PiSelections, Readiness> {
         for (id, command) in [
             ("ide-state", "get_state"),
@@ -1111,6 +1113,8 @@ impl PiSession {
         result
     }
 
+    // Prompt-run sequence (request, streaming, error mapping) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn run_inner(
         &mut self,
         prompt: &str,

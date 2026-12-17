@@ -14,6 +14,10 @@
 //! - `--agent-dir <fixture>`: unusable provider (isolated agent dir whose
 //!   configured provider points at an unreachable endpoint)
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::Duration;

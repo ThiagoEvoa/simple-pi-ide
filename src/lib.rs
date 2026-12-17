@@ -18,6 +18,13 @@
 //! cargo test --locked --features dev-probes --lib --test behavior
 //! ```
 
+// Test-harness lint exceptions (strict-lint policy: see the [lints] table
+// in Cargo.toml). gpui's TestAppContext is single-threaded (`Rc`-based), so
+// `#[gpui::test]` futures are never `Send`, and long scenario tests are the
+// norm in this crate's test modules. Both lints stay fully denied in
+// production builds; the exceptions apply only under `cfg(test)`.
+#![cfg_attr(test, allow(clippy::future_not_send, clippy::too_many_lines))]
+
 // The `app` module is the production app shell (SPI-008): the root view and
 // the window open path. The `simple-pi-ide` binary uses it to launch, and
 // the behavior-test runner (`tests/behavior.rs`) drives the same path.

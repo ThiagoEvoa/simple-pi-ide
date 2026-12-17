@@ -180,6 +180,8 @@ impl RootView {
         cx.notify();
     }
 
+    // Quit sequence that stops active runs before confirming, kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn stop_runs_and_quit(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.quit_dialog else {
             return;
@@ -337,6 +339,8 @@ impl RootView {
         format!("Chat {} in {project} ({})", id + 1, path.display())
     }
 
+    // GPUI element tree for the quit dialog; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         if self.pi_checks.is_closed() {
             return div()

@@ -65,6 +65,12 @@
 //!   on every insert, not on quit; a full process kill/relaunch of the
 //!   shipped binary is not exercised by these tests.
 
+// Test-harness lint exceptions (strict-lint policy: see the [lints] table
+// in Cargo.toml). This crate is tests only: gpui's TestAppContext is
+// single-threaded (`Rc`-based), so `#[gpui::test]` futures are never `Send`,
+// and behavior scenarios are long by nature.
+#![allow(clippy::future_not_send, clippy::too_many_lines)]
+
 mod support;
 
 #[path = "behavior/shared.rs"]

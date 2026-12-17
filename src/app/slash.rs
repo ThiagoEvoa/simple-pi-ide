@@ -108,6 +108,8 @@ impl RootView {
         cx.notify();
     }
 
+    // Slash activation revalidates chat/context/run state before acting, kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn activate_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
