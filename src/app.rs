@@ -541,7 +541,7 @@ impl Chat {
         })
     }
 
-    fn empty(id: u64, cx: &mut Context<RootView>) -> Self {
+    fn empty(id: u64, cx: &Context<RootView>) -> Self {
         Self {
             id,
             message: String::new(),
@@ -1261,7 +1261,7 @@ impl RootView {
 
     /// One preview at a time per chat; rapid model choices coalesce to the
     /// latest intent. Results never overwrite thinking intent or active labels.
-    fn inspect_next_thinking(&mut self, cx: &mut Context<Self>) {
+    fn inspect_next_thinking(&mut self, cx: &Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
         };
@@ -1342,7 +1342,7 @@ impl RootView {
         .detach();
     }
 
-    fn render_composer_controls(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let model_label = chat
             .selected_model()
             .map_or_else(|| "Model…".to_owned(), super::pi::PiModel::label);
@@ -1648,7 +1648,7 @@ impl RootView {
             .map(|(group, _)| group)
     }
 
-    fn prepare_working_context(&mut self, path: PathBuf, id: u64, cx: &mut Context<Self>) {
+    fn prepare_working_context(&self, path: PathBuf, id: u64, cx: &Context<Self>) {
         let owner = path.clone();
         let state_dir = self.state_dir.clone();
         let launch = self.pi_launch.clone();
@@ -1745,7 +1745,7 @@ impl RootView {
         }
     }
 
-    fn scroll_pi_choices(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn scroll_pi_choices(&self, key: &str, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -2136,7 +2136,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn copy_draft(&self, cx: &mut Context<Self>) {
+    fn copy_draft(&self, cx: &Context<Self>) {
         if !self.composer_selection.is_empty()
             && let Some(message) = self.active_message()
             && let Some(selected) = message.get(self.composer_selection.clone())
@@ -2780,7 +2780,7 @@ impl RootView {
         }
     }
 
-    fn scroll_tool(&mut self, index: usize, key: &str, cx: &mut Context<Self>) {
+    fn scroll_tool(&self, index: usize, key: &str, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -2813,7 +2813,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn open_working_folder(&self, cx: &mut Context<Self>) {
+    fn open_working_folder(&self, cx: &Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };

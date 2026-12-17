@@ -264,7 +264,7 @@ impl NameInput {
     fn new(text: String, cx: &mut Context<Self>) -> Self {
         Self::with_label(text, "Session name", cx)
     }
-    pub(super) fn with_label(text: String, label: &'static str, cx: &mut Context<Self>) -> Self {
+    pub(super) fn with_label(text: String, label: &'static str, cx: &Context<Self>) -> Self {
         Self {
             label,
             head: text.len(),

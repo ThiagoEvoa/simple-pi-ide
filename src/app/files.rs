@@ -334,7 +334,7 @@ impl RootView {
     /// A single coalesced discovery task per chat. Text updates during a scan
     /// leave dirty set, so the next render scans the latest snapshot. Render
     /// itself never stats files (including external/network-mounted paths).
-    pub(super) fn discover_file_links(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn discover_file_links(&mut self, cx: &Context<Self>) {
         let Some((owner, id)) = self.selected_chat.clone() else {
             return;
         };
@@ -616,7 +616,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn scroll_file(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn scroll_file(&self, key: &str, cx: &mut Context<Self>) {
         if let Some(pane) = self
             .selected_chat
             .as_ref()

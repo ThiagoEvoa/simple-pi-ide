@@ -120,7 +120,7 @@ impl RootView {
         self.draft_bytes.writer.submit(self.draft_snapshot())
     }
 
-    pub(super) fn discover_sidebar_sessions(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn discover_sidebar_sessions(&self, project: PathBuf, cx: &Context<Self>) {
         let launch = self.pi_launch.clone();
         let state = self.state_dir.clone();
         let checks = self.pi_checks.clone();
