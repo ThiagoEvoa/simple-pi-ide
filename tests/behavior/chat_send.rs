@@ -1789,7 +1789,11 @@ async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
         vctx.debug_bounds("message-expand-2").is_none(),
         "short bubble must never grow a toggle"
     );
-    let collapsed = vctx.debug_bounds("transcript-message-0").unwrap().size.height;
+    let collapsed = vctx
+        .debug_bounds("transcript-message-0")
+        .unwrap()
+        .size
+        .height;
     let toggle = vctx.debug_bounds("message-expand-0").unwrap();
     vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
@@ -1798,7 +1802,11 @@ async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
         visible.iter().any(|text| text == "Show less"),
         "{visible:?}"
     );
-    let expanded = vctx.debug_bounds("transcript-message-0").unwrap().size.height;
+    let expanded = vctx
+        .debug_bounds("transcript-message-0")
+        .unwrap()
+        .size
+        .height;
     assert!(
         expanded > collapsed,
         "expanded {expanded} must exceed collapsed {collapsed}"
@@ -1807,7 +1815,10 @@ async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
     vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     assert_eq!(
-        vctx.debug_bounds("transcript-message-0").unwrap().size.height,
+        vctx.debug_bounds("transcript-message-0")
+            .unwrap()
+            .size
+            .height,
         collapsed,
         "collapsing again must restore the capped height"
     );

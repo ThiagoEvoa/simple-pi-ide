@@ -734,9 +734,7 @@ impl PiSession {
     /// A fork replaces Pi's runtime. Refresh its distinct identity, effective
     /// model/thinking and visible transcript together, never displaying the
     /// source's later turns as if they belonged to the fork.
-    pub(crate) fn refresh_forked_identity(
-        &mut self,
-    ) -> Result<Vec<HistoryMessage>, ForkFailure> {
+    pub(crate) fn refresh_forked_identity(&mut self) -> Result<Vec<HistoryMessage>, ForkFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let state = self
             .fork_command("get_state", json!({}), deadline)

@@ -142,13 +142,14 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<HistoryMessage>, ()> {
             .map(str::to_owned);
         if role == "toolResult" {
             let id = message["toolCallId"].as_str().ok_or(())?;
-            if let Some(tool) = history
-                .iter_mut()
-                .rev()
-                .find_map(|record| match &mut record.entry {
-                    TranscriptEntry::Tool(tool) if tool.id == id => Some(tool),
-                    _ => None,
-                })
+            if let Some(tool) =
+                history
+                    .iter_mut()
+                    .rev()
+                    .find_map(|record| match &mut record.entry {
+                        TranscriptEntry::Tool(tool) if tool.id == id => Some(tool),
+                        _ => None,
+                    })
             {
                 if message["toolName"].as_str() != Some(tool.name.as_str()) {
                     return Err(());
@@ -225,10 +226,7 @@ impl PiSession {
     /// SPI-062: retained outside the request primitive. A fixed-id
     /// `get_messages` used for resume/fork identity refresh; its `()` error
     /// is the feature's own outcome, not the transport primitive's.
-    pub(super) fn resume_messages(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Vec<HistoryMessage>, ()> {
+    pub(super) fn resume_messages(&mut self, deadline: Instant) -> Result<Vec<HistoryMessage>, ()> {
         self.write(
             json!({"id":"ide-resume-messages", "type":"get_messages"}),
             deadline,
