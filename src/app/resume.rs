@@ -77,7 +77,7 @@ impl RootView {
         let opening = cx.background_spawn(async move {
             launch.resume(&project, &state, &row, &checks, &cancelled)
         });
-        self.finish_resume(opening, token, true, window, cx);
+        Self::finish_resume(opening, token, true, window, cx);
         cx.notify();
     }
 
@@ -208,7 +208,7 @@ impl RootView {
         let opening = cx.background_spawn(async move {
             launch.resume(&project, &state, &row, &checks, &cancelled)
         });
-        self.finish_resume(opening, token, false, window, cx);
+        Self::finish_resume(opening, token, false, window, cx);
         cx.notify();
     }
 
@@ -216,7 +216,6 @@ impl RootView {
     /// Keep ownership outside the foreground closure so window/entity loss
     /// cannot implicitly drop a writer and advertise completion before reap.
     fn finish_resume(
-        &self,
         opening: gpui::Task<Result<ResumeOutcome, ()>>,
         token: Arc<AtomicBool>,
         sidebar: bool,
@@ -642,7 +641,7 @@ mod tests {
                             });
                         }
                         root.resume_pending = true;
-                        root.finish_resume(
+                        RootView::finish_resume(
                             gpui::Task::ready(Ok(ResumeOutcome::Session(Box::new(
                                 crate::pi::ResumedSession {
                                     session,

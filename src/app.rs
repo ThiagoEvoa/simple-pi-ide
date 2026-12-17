@@ -792,7 +792,6 @@ impl RootView {
     /// Send control at the card's bottom-right. Stop mouse propagation so
     /// clicking it never moves the caret in the text area.
     fn render_composer_footer(
-        &self,
         cx: &Context<Self>,
         can_send: bool,
         send_label: &'static str,
@@ -840,12 +839,7 @@ impl RootView {
                     }))))
     }
 
-    fn render_model_trigger(
-        &self,
-        chat: &Chat,
-        cx: &Context<Self>,
-        label: &str,
-    ) -> impl IntoElement {
+    fn render_model_trigger(chat: &Chat, cx: &Context<Self>, label: &str) -> impl IntoElement {
         let expanded = chat.model_picker_expanded;
         div()
             .id("choose-next-model")
@@ -1080,12 +1074,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn render_thinking_trigger(
-        &self,
-        chat: &Chat,
-        cx: &Context<Self>,
-        label: &str,
-    ) -> impl IntoElement {
+    fn render_thinking_trigger(chat: &Chat, cx: &Context<Self>, label: &str) -> impl IntoElement {
         let expanded = chat.thinking_picker_expanded;
         div()
             .id("choose-next-thinking")
@@ -1373,7 +1362,7 @@ impl RootView {
                         gpui::MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
-                    .child(self.render_model_trigger(chat, cx, &model_label))
+                    .child(Self::render_model_trigger(chat, cx, &model_label))
                     .when(chat.model_picker_expanded, |view| {
                         view.child(self.render_model_picker_popup(chat, cx))
                     }),
@@ -1390,14 +1379,14 @@ impl RootView {
                         gpui::MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
-                    .child(self.render_thinking_trigger(chat, cx, &thinking_label))
+                    .child(Self::render_thinking_trigger(chat, cx, &thinking_label))
                     .when(chat.thinking_picker_expanded, |view| {
                         view.child(self.render_thinking_picker_popup(chat, cx))
                     }),
             )
     }
 
-    fn render_pi_selections(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
+    fn render_pi_selections(chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
         if let Some(error) = chat.pi_selection_error {
@@ -2975,8 +2964,8 @@ impl RootView {
                                     this.open_working_folder(cx); cx.stop_propagation();
                                 }
                             })))
-                        .child(self.rename_control(chat, cx))
-                        .child(self.delete_control(chat, cx)),
+                        .child(Self::rename_control(chat, cx))
+                        .child(Self::delete_control(chat, cx)),
                 )
                 // The folder icon opens Finder instead of expanding routine
                 // metadata. Actionable context failures remain visible.
@@ -3029,8 +3018,8 @@ impl RootView {
                         .when(!has_messages, |view| view.child(div().h(px(0.)).overflow_hidden().child(text!("New chat · not sent"))))
                         .children(self.render_transcript(chat, cx)),
                 )
-                .child(self.render_pi_selections(chat, cx))
-                .when(slash::is_command_draft(&chat.message), |view| view.child(self.render_slash(chat, cx)))
+                .child(Self::render_pi_selections(chat, cx))
+                .when(slash::is_command_draft(&chat.message), |view| view.child(Self::render_slash(chat, cx)))
                 .child(
                     div()
                         .relative()
@@ -3175,7 +3164,7 @@ impl RootView {
                         )
                         // Footer controls sit above the canvas so their clicks
                         // are hit before the card's caret-placement listener.
-                        .child(self.render_composer_footer(
+                        .child(Self::render_composer_footer(
                             cx,
                             can_send,
                             send_label,

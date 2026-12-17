@@ -427,7 +427,7 @@ impl RootView {
                 if !displayed.insert(candidate.clone()) {
                     return None;
                 }
-                Some(self.file_link(candidate, path, message, cx))
+                Some(Self::file_link(candidate, path, message, cx))
             })
             .collect()
     }
@@ -463,11 +463,10 @@ impl RootView {
         }
         // An explicitly reported target remains actionable even if removed
         // before rendering; the existing pane explains errors on activation.
-        vec![self.file_link(candidate.to_owned(), path, message, cx)]
+        vec![Self::file_link(candidate.to_owned(), path, message, cx)]
     }
 
     fn file_link(
-        &self,
         candidate: String,
         path: PathBuf,
         message: usize,
