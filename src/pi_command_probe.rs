@@ -190,7 +190,7 @@ pub const CONTRACT: &[CommandContract] = &[
 
 /// The twelve TUI command names paired with the RPC `type` string that a
 /// naive client would send. Used by the `gaps` scenario.
-const TUI_NAME_PROBES: [(&str, &'static str); 12] = [
+const TUI_NAME_PROBES: [(&str, &str); 12] = [
     ("/model", "model"),
     ("/thinking", "thinking"),
     ("/new", "new"),

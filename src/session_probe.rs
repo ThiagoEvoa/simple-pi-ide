@@ -1079,7 +1079,7 @@ pub fn run_roundtrip_scenario(
     report.check(
         "run 3: CLI --continue reopened the same session",
         cli_session_id.is_some() && cli_session_id == session_id.as_deref(),
-        format!("CLI session header id = {cli_session_id:?} (probe session: {session_id:?})",),
+        format!("CLI session header id = {cli_session_id:?} (probe session: {session_id:?})"),
     );
     let cli_final = cli.final_text.clone().unwrap_or_default();
     report.check(

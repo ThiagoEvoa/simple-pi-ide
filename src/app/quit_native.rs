@@ -53,7 +53,7 @@ pub fn install(cx: &App) {
         >(should_terminate);
         assert!(
             objc2::ffi::class_addMethod(
-                class as *const _ as *mut _,
+                std::ptr::from_ref(class).cast_mut(),
                 sel!(applicationShouldTerminate:),
                 implementation,
                 c"Q@:@".as_ptr()

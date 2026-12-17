@@ -47,10 +47,9 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     } else {
         let (sign, digits) = if let Some(digits) = offset.strip_prefix('-') {
             (-1i64, digits)
-        } else if let Some(digits) = offset.strip_prefix('+') {
-            (1i64, digits)
         } else {
-            return None;
+            let digits = offset.strip_prefix('+')?;
+            (1i64, digits)
         };
         let (hours, minutes) = if let Some((hours, minutes)) = digits.split_once(':') {
             (hours, minutes)

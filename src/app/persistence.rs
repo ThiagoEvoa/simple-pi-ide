@@ -67,7 +67,7 @@ impl RootView {
             self.next_chat_id += 1;
             let mut chat = Chat::empty(id, cx);
             chat.preview_pending = false;
-            chat.message = row.message.into();
+            chat.message = row.message;
             chat.title = row.title;
             if let Some(path) = row.cwd.map(PathBuf::from) {
                 chat.working_context = Some(Ok(WorkingContext {
