@@ -457,10 +457,9 @@ mod tests {
         );
         draft_release.send(()).unwrap();
         cx.run_until_parked();
-        assert!(
-            crate::local_state::load_drafts(&state.join("drafts.json"))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            crate::local_state::load_drafts(&state.join("drafts.json")).unwrap(),
+            [] as [crate::local_state::StoredDraft; 0]
         );
         window
             .update(cx, |root, _, cx| root.add_project(cx))

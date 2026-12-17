@@ -223,7 +223,7 @@ mod tests {
         let original = std::fs::read(&path).unwrap();
         let loaded = load_projects(&path);
         assert!(loaded.writable);
-        assert!(loaded.warnings.is_empty());
+        assert_eq!(loaded.warnings, [] as [String; 0]);
         assert_eq!(loaded.records[0].name, "漢🙂\nfirst");
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(!missing.exists());
@@ -242,13 +242,19 @@ mod tests {
     #[test]
     fn legacy_and_versioned_empty_state_and_absent_files_are_supported() {
         let f = Fixture::new();
-        assert!(load_projects(&f.0.join("absent")).records.is_empty());
-        assert!(load_drafts(&f.0.join("absent")).unwrap().is_empty());
+        assert_eq!(
+            load_projects(&f.0.join("absent")).records,
+            [] as [StoredProject; 0]
+        );
+        assert_eq!(
+            load_drafts(&f.0.join("absent")).unwrap(),
+            [] as [StoredDraft; 0]
+        );
         for value in [json!([]), json!({"version":1,"records":[]})] {
             let path = f.put("state.json", value);
-            assert!(load_projects(&path).records.is_empty());
+            assert_eq!(load_projects(&path).records, [] as [StoredProject; 0]);
             assert!(load_projects(&path).writable);
-            assert!(load_drafts(&path).unwrap().is_empty());
+            assert_eq!(load_drafts(&path).unwrap(), [] as [StoredDraft; 0]);
             save_projects(&path, &[]).unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
@@ -321,7 +327,7 @@ mod tests {
             let original = std::fs::read(&path).unwrap();
             let loaded = load_projects(&path);
             assert!(!loaded.writable);
-            assert!(!loaded.warnings.is_empty());
+            assert_ne!(loaded.warnings, [] as [String; 0]);
             assert!(save_projects(&path, &[]).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }

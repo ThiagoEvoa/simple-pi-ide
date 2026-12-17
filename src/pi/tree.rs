@@ -263,7 +263,7 @@ mod tests {
         // A null leafId is a valid empty session position.
         let empty = parse_tree(&json!({"leafId": null, "tree": []})).expect("empty parses");
         assert_eq!(empty.leaf_id, None);
-        assert!(empty.nodes.is_empty());
+        assert_eq!(empty.nodes, [] as [TreeNode; 0]);
         // A missing tree or a broken node is not guessed into a view.
         assert!(parse_tree(&json!({"leafId": "a1"})).is_err());
         assert!(parse_tree(&json!({"tree": [{"children": []}]})).is_err());
