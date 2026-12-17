@@ -119,8 +119,11 @@ async fn spi057_first_connection_retry_waits_for_discarded_writer(cx: &mut TestA
                 ),
             );
         }
-        script.push_str(&format!(
-            r"
+        {
+            use std::fmt::Write as _;
+            write!(
+                &mut script,
+                r"
 import socket
 with socket.socket() as barrier:
     barrier.settimeout(5)
@@ -129,8 +132,10 @@ with socket.socket() as barrier:
     assert barrier.recv(1) == b'G'
     barrier.sendall(b'X')
 ",
-            port = listener.local_addr().unwrap().port()
-        ));
+                port = listener.local_addr().unwrap().port()
+            )
+            .expect("writing to a String cannot fail");
+        }
         std::fs::write(&executable, script).unwrap();
         // Queue Send without automatically draining its background tasks.
         vctx.update(|window, cx| {

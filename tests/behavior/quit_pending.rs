@@ -28,7 +28,7 @@ struct Spi053PendingRead {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-fn spi053_click_quit(cx: &mut TestAppContext, vctx: &mut VisualTestContext, label: &str) {
+fn spi053_click_quit(cx: &TestAppContext, vctx: &mut VisualTestContext, label: &str) {
     vctx.simulate_keystrokes(if label == "Stay Open" {
         "tab enter"
     } else {
@@ -38,11 +38,7 @@ fn spi053_click_quit(cx: &mut TestAppContext, vctx: &mut VisualTestContext, labe
 }
 
 impl Spi053PendingRead {
-    fn start(
-        cx: &mut TestAppContext,
-        vctx: &mut VisualTestContext,
-        socket: &std::path::Path,
-    ) -> Self {
+    fn start(cx: &TestAppContext, vctx: &mut VisualTestContext, socket: &std::path::Path) -> Self {
         use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         std::fs::write(socket, listener.local_addr().unwrap().port().to_string()).unwrap();
@@ -88,7 +84,7 @@ impl Spi053PendingRead {
         }
     }
 
-    fn release(&mut self, cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+    fn release(&mut self, cx: &TestAppContext, vctx: &mut VisualTestContext) {
         use std::io::Write;
         self.stream.write_all(b"G").unwrap();
         self.worker.take().unwrap().join().unwrap();
@@ -315,7 +311,7 @@ async fn spi053_pending_copy_failure_preserves_draft_selection_clipboard_and_qui
 #[gpui::test]
 async fn spi049_quit_command_consumes_draft_and_routes_without_sending(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     // Replace the seeded draft with the /quit command draft.
@@ -724,14 +720,7 @@ async fn spi054_late_tree_listing_does_not_replace_another_chats_dialog(cx: &mut
     entries[0]["id"] = serde_json::json!("00000000-0000-4000-8000-000000000032");
     entries[0]["name"] = serde_json::json!("SPI054 second session");
     let second = history.with_file_name("00000000-0000-4000-8000-000000000032.jsonl");
-    std::fs::write(
-        &second,
-        entries
-            .iter()
-            .map(|entry| format!("{entry}\n"))
-            .collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&second, crate::shared::fixture_jsonl(&entries)).unwrap();
     spi030_click(cx, &mut vctx, "chat-composer");
     vctx.simulate_input("/tree");
     settle_for_a11y(cx, &mut vctx);
@@ -960,11 +949,7 @@ async fn spi055_shared_effective_cwd_requires_explicit_approval_for_each_mutatio
             .map(|line| serde_json::from_str(line).unwrap())
             .collect();
         entries[0]["cwd"] = serde_json::json!(cwd);
-        std::fs::write(
-            &history,
-            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-        )
-        .unwrap();
+        std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
         let bindings = fixture.root().join("state/session-associations");
         std::fs::create_dir_all(&bindings).unwrap();
         let bind = |path: &std::path::Path, id: &str| {
@@ -993,11 +978,7 @@ async fn spi055_shared_effective_cwd_requires_explicit_approval_for_each_mutatio
         let second_id = "00000000-0000-4000-8000-000000000032";
         entries[0]["id"] = serde_json::json!(second_id);
         let second = history.with_file_name(format!("{second_id}.jsonl"));
-        std::fs::write(
-            &second,
-            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-        )
-        .unwrap();
+        std::fs::write(&second, crate::shared::fixture_jsonl(&entries)).unwrap();
         bind(&second, second_id);
         let second_original = std::fs::read(&second).unwrap();
         spi045_slash(cx, &mut vctx, "/fork");

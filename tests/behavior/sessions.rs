@@ -783,8 +783,11 @@ async fn spi057_resume_retry_waits_for_discarded_writer(cx: &mut TestAppContext)
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let mut script = include_str!("../support/spi031_rpc.py").to_owned();
-        script.push_str(&format!(
-            r"
+        {
+            use std::fmt::Write as _;
+            write!(
+                &mut script,
+                r"
 if file:
     import socket
     with socket.socket() as barrier:
@@ -794,8 +797,10 @@ if file:
         assert barrier.recv(1) == b'G'
         barrier.sendall(b'X')
 ",
-            port = listener.local_addr().unwrap().port()
-        ));
+                port = listener.local_addr().unwrap().port()
+            )
+            .expect("writing to a String cannot fail");
+        }
         match blocker {
             "identity" => {
                 std::fs::write(fixture.root().join("resume-wrong-id"), "").unwrap();
@@ -1280,11 +1285,7 @@ async fn spi032_deleted_worktree_history_stays_inspectable_and_cannot_send(
         serde_json::json!({"type":"custom_message", "content":"SPI032 visible notice", "display":true}),
         serde_json::json!({"type":"custom_message", "content":"SPI032 hidden state", "display":false}),
     ];
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
     let records = fixture.root().join("state/session-associations");
     std::fs::create_dir_all(&records).unwrap();
     std::fs::write(

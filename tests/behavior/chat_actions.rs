@@ -208,11 +208,7 @@ async fn spi046_clone_keeps_existing_effective_cwd_different_from_project(cx: &m
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     entries[0]["cwd"] = serde_json::json!(cwd);
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
     let id = entries[0]["id"].as_str().unwrap();
     let bindings = fixture.root().join("state/session-associations");
     std::fs::create_dir_all(&bindings).unwrap();
@@ -406,7 +402,7 @@ fn spi047_actual_pi_native_compaction_error_and_cli_reopen() {
 #[gpui::test]
 async fn spi053_copy_without_session_keeps_chat_available(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     let sentinel = "SPI053 unchanged clipboard";

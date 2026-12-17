@@ -18,7 +18,7 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
     cx: &mut TestAppContext,
 ) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     let initial = read_a11y_texts(cx, *window);
@@ -48,7 +48,7 @@ async fn spi026_new_chat_inspects_pi_defaults_and_send_shows_actual_revalidated_
     let mut profile = spi026_profile();
     profile["state"]["model"]["id"] = serde_json::json!("other-option");
     profile["state"]["thinkingLevel"] = serde_json::json!("off");
-    install_spi026_profile(&fixture, profile.clone());
+    install_spi026_profile(&fixture, &profile);
     let send = vctx.debug_bounds("send-message").unwrap();
     vctx.simulate_click(send.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
@@ -90,7 +90,7 @@ async fn spi026_missing_model_or_thinking_never_substitutes_or_delivers_the_draf
                 profile["broken"] = serde_json::json!(true);
             }
         }
-        install_spi026_profile(&fixture, profile);
+        install_spi026_profile(&fixture, &profile);
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
         let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
         let initial = read_a11y_texts(cx, *window);
@@ -142,7 +142,7 @@ async fn spi026_choices_are_keyboard_inspectable_without_changing_defaults(
             serde_json::json!({"provider":"profile-provider", "id":format!("extra-{index}")}),
         );
     }
-    install_spi026_profile(&fixture, profile);
+    install_spi026_profile(&fixture, &profile);
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     // Read-only diagnostics remain available without a footer disclosure.
@@ -305,7 +305,7 @@ async fn spi027_keyboard_browses_long_pi_catalog_and_only_confirm_changes_next_m
             serde_json::json!({"provider":"profile-provider", "id":format!("extra-{index}")}),
         );
     }
-    install_spi026_profile(&fixture, profile);
+    install_spi026_profile(&fixture, &profile);
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     vctx.simulate_keystrokes("shift-tab shift-tab space tab end");
