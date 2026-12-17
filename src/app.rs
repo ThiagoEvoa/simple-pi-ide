@@ -2929,6 +2929,9 @@ impl RootView {
                 .child(
                     div().id("chat-transcript").role(gpui::Role::Group).aria_label("Chat transcript").debug_selector(|| "chat-transcript".to_string())
                         .flex_1().min_h_0().when(has_messages, |view| view.min_h(px(80.)))
+                        // Bottom padding so the last bubble can scroll clear of
+                        // the composer edge instead of ending flush against it.
+                        .pb_4()
                         .overflow_y_scroll().track_scroll(&chat.transcript_scroll).flex().flex_col()
                         .text_sm().text_color(rgb(TEXT_PRIMARY))
                         // Same collapse as the context block: the unsent
