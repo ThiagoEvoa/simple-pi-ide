@@ -138,7 +138,7 @@ pub fn create_probe_root() -> std::io::Result<PathBuf> {
 /// and subdirectories), sorted for deterministic reporting.
 fn list_entry_names(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut names: Vec<String> = std::fs::read_dir(dir)?
-        .filter_map(|entry| entry.ok())
+        .filter_map(std::result::Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .collect();
     names.sort();
@@ -162,7 +162,7 @@ fn model_count(models_response: &Value) -> usize {
         Some(Value::Object(map)) => map
             .get("models")
             .and_then(Value::as_array)
-            .map(|items| items.len())
+            .map(std::vec::Vec::len)
             .unwrap_or(0),
         _ => 0,
     }

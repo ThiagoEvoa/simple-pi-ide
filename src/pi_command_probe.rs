@@ -363,7 +363,7 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("models"))
         .and_then(Value::as_array)
-        .map(|items| items.len())
+        .map(std::vec::Vec::len)
         .unwrap_or(0);
     report.check(
         "/model: get_available_models lists models",
@@ -499,7 +499,7 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("tree"))
         .and_then(Value::as_array)
-        .map(|items| items.len())
+        .map(std::vec::Vec::len)
         .unwrap_or(0);
     let tree_leaf = data_str(&tree, "leafId");
     let entries = session.send(&RpcCommand::new("entries", "get_entries"))?;
@@ -507,7 +507,7 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("entries"))
         .and_then(Value::as_array)
-        .map(|items| items.len())
+        .map(std::vec::Vec::len)
         .unwrap_or(0);
     let entries_leaf = data_str(&entries, "leafId");
     report.check(

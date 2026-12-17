@@ -614,7 +614,7 @@ pub fn run_events_scenario(
     let deadline = Instant::now() + timeout;
     let mut rpc = RunDriver::spawn(pi_bin, &work, &launch)?;
     rpc.send_prompt("events-prompt", &events_prompt())?;
-    let rpc_active = rpc.wait_until(deadline, |driver| driver.settled())?;
+    let rpc_active = rpc.wait_until(deadline, RunDriver::settled)?;
 
     report.notes.push(format!(
         "RPC launch args: --mode rpc {}; elapsed budget {}s",
@@ -1036,7 +1036,7 @@ pub fn run_isolation_scenario(
             truncate(
                 &start
                     .get("args")
-                    .map(|args| args.to_string())
+                    .map(std::string::ToString::to_string)
                     .unwrap_or_else(|| "<none>".to_string()),
                 300
             )
@@ -1063,7 +1063,7 @@ pub fn run_isolation_scenario(
     // B must have continued: it settles on its own, un-aborted, after A's
     // stop was requested (wall-clock ordering is externally observable).
     let b_deadline = Instant::now() + timeout;
-    let b_settled = run_b.wait_until(b_deadline, |driver| driver.settled())?;
+    let b_settled = run_b.wait_until(b_deadline, RunDriver::settled)?;
     // Growth across the post-abort barrier = records emitted after A's stop
     // was requested (pre-abort buffered records were drained into the
     // barrier before counting).

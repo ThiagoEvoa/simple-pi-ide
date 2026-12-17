@@ -1257,7 +1257,7 @@ impl PiSession {
                 // Both records must belong to this run, in either order. Until
                 // then keep reading/polling so Stopping, timeout and retry stay
                 // active; normal completion must not unlock draft sending.
-                if stop.is_some_and(|stop| stop.accept_abort_settle()) {
+                if stop.is_some_and(StopControl::accept_abort_settle) {
                     result.stopped = true;
                     result.finish_incomplete_tools();
                     return Ok(());

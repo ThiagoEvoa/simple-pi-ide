@@ -1385,12 +1385,12 @@ fn list_store_subdirs(store: &Path) -> Vec<String> {
     std::fs::read_dir(store)
         .map(|entries| {
             entries
-                .filter_map(|entry| entry.ok())
+                .filter_map(std::result::Result::ok)
                 .filter_map(|entry| {
                     entry
                         .file_type()
                         .ok()
-                        .filter(|kind| kind.is_dir())
+                        .filter(std::fs::FileType::is_dir)
                         .map(|_| entry.file_name().to_string_lossy().to_string())
                 })
                 .collect()

@@ -1178,7 +1178,7 @@ impl RootView {
         else {
             return;
         };
-        let count = chat.thinking_levels().map_or(0, |levels| levels.len());
+        let count = chat.thinking_levels().map_or(0, <[std::string::String]>::len);
         match key {
             "enter" | "space" if count > 0 => {
                 let index = chat.thinking_cursor.min(count - 1);
@@ -1294,7 +1294,7 @@ impl RootView {
     fn render_composer_controls(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let model_label = chat
             .selected_model()
-            .map(|model| model.label())
+            .map(super::pi::PiModel::label)
             .unwrap_or_else(|| "Model…".to_owned());
         // Keep the full status text: native tests assert this exact string.
         let thinking_label = chat.thinking_label();
@@ -1378,7 +1378,7 @@ impl RootView {
             Some(choices) => {
                 let selected = chat.next_model.as_ref().or(choices.model.as_ref());
                 let model = selected
-                    .map(|m| m.label())
+                    .map(super::pi::PiModel::label)
                     .unwrap_or_else(|| "none reported by Pi".to_owned());
                 lines.push(if chat.pi_selection_error.is_some() {
                     format!("Next prompt model unverified: {model}")
@@ -1391,13 +1391,13 @@ impl RootView {
                     options.push("Pi's reported selection is not offered. No replacement was selected by the IDE. Configure an available model/thinking level in Pi, then open a new chat or retry Send. Your draft is unchanged.".to_owned());
                 }
                 options.push("Available models (Pi)".to_owned());
-                options.extend(choices.models.iter().map(|m| m.label()));
+                options.extend(choices.models.iter().map(super::pi::PiModel::label));
                 if choices.models.is_empty() {
                     options.push("No models offered by Pi".to_owned());
                 }
                 options.push("Available thinking levels (Pi)".to_owned());
                 options.extend(chat.thinking_levels().unwrap_or_default().iter().cloned());
-                if chat.thinking_levels().is_none_or(|l| l.is_empty()) {
+                if chat.thinking_levels().is_none_or(<[std::string::String]>::is_empty) {
                     options.push("No thinking levels offered by Pi".to_owned());
                 }
             }
@@ -1406,7 +1406,7 @@ impl RootView {
         div().id("composer-pi-selections").role(gpui::Role::Group)
             .aria_label("Composer Pi selections").flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
             .when(!expanded && chat.pi_selection_error.is_none() && chat.thinking_error.is_none()
-                && chat.pi_selections.as_ref().is_some_and(|choices| choices.available())
+                && chat.pi_selections.as_ref().is_some_and(super::pi::PiSelections::available)
                 && chat.thinking_levels().is_some_and(|levels| levels.iter().any(|level| Some(level.as_str()) == chat.selected_thinking())),
                 |view| view.h(px(0.)).overflow_hidden())
             .child(div().flex().flex_wrap().gap_1().items_center()
@@ -2924,7 +2924,7 @@ impl RootView {
                             .aria_label("Open working folder in Finder")
                             .aria_description(if context_ready && !context_missing { format!("Open this session’s effective working folder in Finder: {effective_path}") } else { "Unavailable: the session working folder is not ready or is missing".to_owned() })
                             .tab_index(0).tab_stop(context_ready && !context_missing)
-                            .when(context_ready && !context_missing, |view| view.cursor_pointer())
+                            .when(context_ready && !context_missing, gpui::Styled::cursor_pointer)
                             .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(gpui::svg().data(FOLDER_ICON_SVG).size(px(16.)).text_color(rgb(if context_ready && !context_missing { TEXT_SECONDARY } else { TEXT_DISABLED })))
                             .debug_selector(|| "open-working-folder".to_owned())
@@ -3676,7 +3676,7 @@ impl RootView {
             .mt(margin)
             .flex()
             .flex_col()
-            .when(outgoing, |row| row.items_end());
+            .when(outgoing, gpui::Styled::items_end);
         match &message.entry {
             TranscriptEntry::Text(value) => {
                 let role_label = if message.role.starts_with("Pi · ") {
@@ -4341,7 +4341,7 @@ pub fn open_main_window_with_pi(
             let root = cx.new(|cx| RootView::new(state_dir, pi_launch, window, cx));
             let weak = root.downgrade();
             cx.on_action(move |_: &Quit, cx| {
-                let _ = weak.update(cx, |this, cx| this.request_quit(cx));
+                let _ = weak.update(cx, RootView::request_quit);
             });
             let weak = root.downgrade();
             window.on_window_should_close(cx, move |_, cx| {
