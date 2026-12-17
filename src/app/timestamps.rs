@@ -67,12 +67,12 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
         if hours > 23 || minutes > 59 {
             return None;
         }
-        sign * (hours as i64 * 3_600 + minutes as i64 * 60)
+        sign * (i64::from(hours) * 3_600 + i64::from(minutes) * 60)
     };
 
-    let days = days_from_civil(year as i64, month as i64, day as i64);
-    let secs =
-        days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64 - offset_secs;
+    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
+        - offset_secs;
     if secs < 0 {
         return None;
     }
@@ -96,8 +96,7 @@ const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year_of_era = year - era * 400;
     let month_position = (month + 9) % 12;
     let day_of_year = (153 * month_position + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
 
