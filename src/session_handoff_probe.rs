@@ -594,8 +594,8 @@ pub fn run_handoff_scenario(
         turn2.get("success") == Some(&Value::Bool(true)) && successor.settled,
         format!("prompt-2 success = {:?}", turn2.get("success")),
     );
-    let state_r2_resp = successor.send(&RpcCommand::new("state-r2", "get_state"))?;
-    let message_count_2 = state_r2_resp
+    let post_handoff_state_response = successor.send(&RpcCommand::new("state-r2", "get_state"))?;
+    let message_count_2 = post_handoff_state_response
         .get("data")
         .and_then(|data| data.get("messageCount"))
         .and_then(Value::as_i64);

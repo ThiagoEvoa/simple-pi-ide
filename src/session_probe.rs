@@ -519,10 +519,10 @@ pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Op
 /// Runs the `settings` scenario: in one RPC session inside a disposable working
 /// directory with `--session-dir`,
 ///
-/// list the available models and thinking levels, change model + thinking level
-/// + session name, then assert the changes are visible in `get_state` and in
-/// the flat JSONL session entries (`model_change`, `thinking_level_change`,
-/// `session_info`).
+/// list the available models and thinking levels, change the model, thinking
+/// level, and session name, then assert the changes are visible in `get_state`
+/// and in the flat JSONL session entries (`model_change`,
+/// `thinking_level_change`, `session_info`).
 ///
 /// # Errors
 /// A filesystem operation, Pi process operation, or bounded command wait fails.
@@ -1032,11 +1032,13 @@ pub fn run_roundtrip_scenario(
         turn2.get("success") == Some(&Value::Bool(true)) && second.settled,
         format!("prompt-2 success = {:?}", turn2.get("success")),
     );
-    let state_2_resp = second.send(&RpcCommand::new("state-2", "get_state"))?;
-    let state_2 = response_data(&state_2_resp).cloned().unwrap_or(Value::Null);
+    let post_turn_state_response = second.send(&RpcCommand::new("state-2", "get_state"))?;
+    let state_2 = response_data(&post_turn_state_response)
+        .cloned()
+        .unwrap_or(Value::Null);
     report.notes.push(format!(
         "run 2 post-turn get_state: {}",
-        truncate(&state_2_resp.to_string(), 2000)
+        truncate(&post_turn_state_response.to_string(), 2000)
     ));
     let message_count_2 = state_2.get("messageCount").and_then(Value::as_i64);
     report.check(
@@ -1485,9 +1487,8 @@ pub fn run_json_cli_once(
             error_notes.push("bounded wait expired while reading cli stdout".into());
             break;
         }
-        let line = match process.stdout_lines.recv_timeout(remaining) {
-            Ok(line) => line,
-            Err(_) => break,
+        let Ok(line) = process.stdout_lines.recv_timeout(remaining) else {
+            break;
         };
         let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
             error_notes.push(format!("unparseable record: {line}"));

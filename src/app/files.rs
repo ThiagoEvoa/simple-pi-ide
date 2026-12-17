@@ -702,7 +702,7 @@ impl RootView {
                 .on_action(cx.listener(|this, _: &ToolEnd, _, cx| this.scroll_file("end", cx)))
                 .child(changes.map_or_else(
                     || div().id("file-contents").child(text!(content)),
-                    |changes| changes.render(),
+                    WorkingChanges::render,
                 ).flex_none().debug_selector(|| "file-pane-text".to_owned()))))
     }
 }

@@ -300,9 +300,8 @@ pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeRepo
         if remaining.is_zero() {
             break;
         }
-        let line = match process.stdout_lines.recv_timeout(remaining) {
-            Ok(line) => line,
-            Err(_) => break,
+        let Ok(line) = process.stdout_lines.recv_timeout(remaining) else {
+            break;
         };
         let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
             report
