@@ -402,7 +402,7 @@ impl ChatRuntime {
 
     /// Settle the active run. The chat returns to idle, or Closed when the
     /// connection was reaped. Returns false for a stale/foreign settlement.
-    pub(super) fn settle_run(&mut self, generation: u64, connection_lost: bool) -> bool {
+    pub(super) const fn settle_run(&mut self, generation: u64, connection_lost: bool) -> bool {
         if !self.activity.is_run() || self.generation != generation {
             return false;
         }

@@ -445,7 +445,7 @@ struct ChatMessage {
 }
 
 impl ChatMessage {
-    /// WhatsApp alignment: user-authored messages — including one whose
+    /// `WhatsApp` alignment: user-authored messages — including one whose
     /// acceptance never confirmed — render on the right; Pi renders left.
     fn is_outgoing(&self) -> bool {
         self.role == "You" || self.role.starts_with("Not sent")
@@ -542,7 +542,7 @@ impl Chat {
     /// SPI-056: the authoritative activity contract is the only busy source.
     /// Preparing/Running/Stopping/Operation/Deleting/ProjectClosing are busy;
     /// Idle and Closed are not.
-    fn is_busy(&self) -> bool {
+    const fn is_busy(&self) -> bool {
         self.chat_runtime.activity().is_active()
     }
 
@@ -3655,8 +3655,9 @@ impl RootView {
     /// bottom-right corner. Long text bubbles also grow a Show more/Show less
     /// toggle that shrinks or restores the collapsed height cap. The sender's
     /// role label stays in the accessibility tree but is not painted, so the
-    /// WhatsApp bubbles carry the visual identity while screen readers keep
+    /// `WhatsApp` bubbles carry the visual identity while screen readers keep
     /// the bare role.
+    #[allow(clippy::too_many_lines)] // 171-line transcript row renderer; splitting it would fragment a single cohesive render path.
     fn render_message_row(
         &self,
         chat: &Chat,
@@ -3694,13 +3695,13 @@ impl RootView {
                     .gap_1();
                 bubble = if outgoing {
                     bubble
-                        .bg(rgb(0x365782))
+                        .bg(rgb(0x0036_5782))
                         .rounded_lg()
                         .rounded_br_sm()
                         .self_end()
                 } else {
                     bubble
-                        .bg(rgb(0x2f3138))
+                        .bg(rgb(0x002f_3138))
                         .rounded_lg()
                         .rounded_bl_sm()
                         .self_start()
@@ -3740,7 +3741,7 @@ impl RootView {
                                     .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                                     .child(text!(if expanded { "Show less" } else { "Show more" }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.toggle_message_expansion(index, cx)
+                                        this.toggle_message_expansion(index, cx);
                                     })),
                             ))
                             .when_some(
@@ -3773,8 +3774,8 @@ impl RootView {
                     tool.id
                 );
                 row.border_1()
-                    .border_color(rgb(0x44464d))
-                    .bg(rgb(0x2f3138))
+                    .border_color(rgb(0x0044_464d))
+                    .bg(rgb(0x002f_3138))
                     .rounded_lg()
                     .p_2()
                     .gap_1()

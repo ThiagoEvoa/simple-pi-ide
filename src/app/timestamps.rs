@@ -90,7 +90,7 @@ pub(super) fn clock_label(at: SystemTime) -> Option<String> {
 
 /// Howard Hinnant's `days_from_civil`: the continuous civil-day count from
 /// the Unix epoch, so day ordering never depends on month lengths.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
