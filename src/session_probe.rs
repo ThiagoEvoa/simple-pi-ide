@@ -233,11 +233,11 @@ impl RpcSession {
     /// until `agent_settled` (bounded) before returning.
     pub fn send(&mut self, cmd: &RpcCommand) -> std::io::Result<Value> {
         let mut request = json!({"id": cmd.id, "type": cmd.kind});
-        if let Some(Value::Object(fields)) = &cmd.fields {
-            if let Some(target) = request.as_object_mut() {
-                for (key, value) in fields {
-                    target.insert(key.clone(), value.clone());
-                }
+        if let Some(Value::Object(fields)) = &cmd.fields
+            && let Some(target) = request.as_object_mut()
+        {
+            for (key, value) in fields {
+                target.insert(key.clone(), value.clone());
             }
         }
         if let Some(stdin) = self.process.child.stdin.as_mut() {
@@ -300,18 +300,18 @@ impl RpcSession {
                     }
                 }
                 Some("message_end") => {
-                    if let Some(message) = value.get("message") {
-                        if message.get("stopReason").and_then(Value::as_str) == Some("error") {
-                            let fallback = pi_probe::message_text(message);
-                            let detail = message
-                                .get("errorMessage")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .or(fallback)
-                                .unwrap_or_else(|| "<no error detail>".to_string());
-                            self.error_notes
-                                .push(format!("assistant message ended with error: {detail}"));
-                        }
+                    if let Some(message) = value.get("message")
+                        && message.get("stopReason").and_then(Value::as_str) == Some("error")
+                    {
+                        let fallback = pi_probe::message_text(message);
+                        let detail = message
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .or(fallback)
+                            .unwrap_or_else(|| "<no error detail>".to_string());
+                        self.error_notes
+                            .push(format!("assistant message ended with error: {detail}"));
                     }
                 }
                 Some("auto_retry_start") => {
@@ -454,14 +454,13 @@ pub fn pick_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
         Some((provider.to_string(), id.to_string()))
     };
 
-    if let (Some(cp), Some(ci)) = (current_provider, current_id) {
-        if let Some(pair) = candidates
+    if let (Some(cp), Some(ci)) = (current_provider, current_id)
+        && let Some(pair) = candidates
             .iter()
             .filter_map(extract)
             .find(|(provider, id)| !(provider == cp && id == ci))
-        {
-            return Some(pair);
-        }
+    {
+        return Some(pair);
     }
     candidates.iter().filter_map(extract).next()
 }
@@ -488,10 +487,10 @@ pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Op
         None
     };
     let levels: Vec<String> = candidates.iter().filter_map(extract).collect();
-    if let Some(current) = current {
-        if let Some(level) = levels.iter().find(|level| level.as_str() != current) {
-            return Some(level.clone());
-        }
+    if let Some(current) = current
+        && let Some(level) = levels.iter().find(|level| level.as_str() != current)
+    {
+        return Some(level.clone());
     }
     levels.into_iter().next()
 }
@@ -1491,20 +1490,19 @@ pub fn run_json_cli_once(
         match value.get("type").and_then(Value::as_str) {
             Some("session") => session_header = Some(value),
             Some("message_end") => {
-                if let Some(message) = value.get("message") {
-                    if message.get("role").and_then(Value::as_str) == Some("assistant") {
-                        final_text = pi_probe::message_text(message);
-                        if message.get("stopReason").and_then(Value::as_str) == Some("error") {
-                            let fallback = pi_probe::message_text(message);
-                            let detail = message
-                                .get("errorMessage")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .or(fallback)
-                                .unwrap_or_else(|| "<no error detail>".to_string());
-                            error_notes
-                                .push(format!("assistant message ended with error: {detail}"));
-                        }
+                if let Some(message) = value.get("message")
+                    && message.get("role").and_then(Value::as_str) == Some("assistant")
+                {
+                    final_text = pi_probe::message_text(message);
+                    if message.get("stopReason").and_then(Value::as_str) == Some("error") {
+                        let fallback = pi_probe::message_text(message);
+                        let detail = message
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .or(fallback)
+                            .unwrap_or_else(|| "<no error detail>".to_string());
+                        error_notes.push(format!("assistant message ended with error: {detail}"));
                     }
                 }
             }

@@ -126,10 +126,8 @@ pub(crate) fn spawn_jsonl(
                     let trimmed = String::from_utf8_lossy(&line)
                         .trim_end_matches('\n')
                         .to_string();
-                    if !trimmed.is_empty() {
-                        if stdout_tx.send(trimmed).is_err() {
-                            break;
-                        }
+                    if !trimmed.is_empty() && stdout_tx.send(trimmed).is_err() {
+                        break;
                     }
                 }
             }
@@ -172,10 +170,10 @@ pub fn message_text(message: &Value) -> Option<String> {
         Value::Array(blocks) => {
             let mut text = String::new();
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(part) = block.get("text").and_then(Value::as_str) {
-                        text.push_str(part);
-                    }
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(part) = block.get("text").and_then(Value::as_str)
+                {
+                    text.push_str(part);
                 }
             }
             Some(text)
@@ -359,13 +357,12 @@ pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeRepo
                     .and_then(|update| update.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("<missing>");
-                if nested == "text_delta" {
-                    if let Some(delta) = update
+                if nested == "text_delta"
+                    && let Some(delta) = update
                         .and_then(|update| update.get("delta"))
                         .and_then(Value::as_str)
-                    {
-                        report.streamed_text.push_str(delta);
-                    }
+                {
+                    report.streamed_text.push_str(delta);
                 }
                 if nested == "error" {
                     report.error_notes.push(format!(

@@ -374,14 +374,13 @@ impl RunDriver {
                     .and_then(|update| update.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("<missing>");
-                if nested == "text_delta" {
-                    if let Some(delta) = value
+                if nested == "text_delta"
+                    && let Some(delta) = value
                         .get("assistantMessageEvent")
                         .and_then(|update| update.get("delta"))
                         .and_then(Value::as_str)
-                    {
-                        self.streamed_text.push_str(delta);
-                    }
+                {
+                    self.streamed_text.push_str(delta);
                 }
                 if nested == "error" {
                     self.error_notes.push(format!(

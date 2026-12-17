@@ -259,14 +259,13 @@ fn pick_alt_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
         Some((provider.to_string(), id.to_string()))
     };
     let all: Vec<(String, String)> = candidates.iter().filter_map(extract).collect();
-    if let (Some(cp), Some(ci)) = (current_provider, current_id) {
-        if let Some(pair) = all
+    if let (Some(cp), Some(ci)) = (current_provider, current_id)
+        && let Some(pair) = all
             .iter()
             .find(|(provider, id)| provider == cp && id != ci)
             .cloned()
-        {
-            return Some(pair);
-        }
+    {
+        return Some(pair);
     }
     all.first().cloned()
 }
@@ -282,10 +281,10 @@ fn pick_alt_level(levels_response: &Value, current: Option<&str>) -> Option<Stri
         .filter_map(Value::as_str)
         .map(String::from)
         .collect();
-    if let Some(current) = current {
-        if let Some(level) = names.iter().find(|l| l.as_str() != current) {
-            return Some(level.clone());
-        }
+    if let Some(current) = current
+        && let Some(level) = names.iter().find(|l| l.as_str() != current)
+    {
+        return Some(level.clone());
     }
     names.into_iter().next()
 }
