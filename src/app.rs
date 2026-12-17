@@ -3016,7 +3016,7 @@ impl RootView {
                         // marker stays in the accessibility tree but is not
                         // painted on an otherwise clean chat pane.
                         .when(!has_messages, |view| view.child(div().h(px(0.)).overflow_hidden().child(text!("New chat · not sent"))))
-                        .children(self.render_transcript(chat, cx)),
+                        .children(Self::render_transcript(chat, cx)),
                 )
                 .child(Self::render_pi_selections(chat, cx))
                 .when(slash::is_command_draft(&chat.message), |view| view.child(Self::render_slash(chat, cx)))
@@ -3661,7 +3661,7 @@ impl RootView {
     /// Consecutive messages from the same sender sit closer together than a
     /// sender switch. Messages whose timestamp is unusable get no clock and
     /// keep the plain sender-switch spacing — never an invented time.
-    fn render_transcript(&self, chat: &Chat, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+    fn render_transcript(chat: &Chat, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
         let mut items: Vec<gpui::AnyElement> = Vec::new();
         let mut previous_sender: Option<bool> = None;
         for (index, message) in chat.messages.iter().enumerate() {
@@ -3673,7 +3673,7 @@ impl RootView {
             };
             previous_sender = Some(outgoing);
             items.push(
-                self.render_message_row(chat, message, index, outgoing, margin, cx)
+                Self::render_message_row(chat, message, index, outgoing, margin, cx)
                     .into_any_element(),
             );
         }
@@ -3689,7 +3689,6 @@ impl RootView {
     /// the bare role.
     #[allow(clippy::too_many_lines)] // 171-line transcript row renderer; splitting it would fragment a single cohesive render path.
     fn render_message_row(
-        &self,
         chat: &Chat,
         message: &ChatMessage,
         index: usize,
@@ -3754,7 +3753,7 @@ impl RootView {
                                 })
                                 .child(text!(value.clone())),
                         )
-                        .children(self.text_file_links(chat, value, index, cx))
+                        .children(Self::text_file_links(chat, value, index, cx))
                         .when(collapsible, |bubble| {
                             bubble.child(
                                 div()
@@ -3832,7 +3831,7 @@ impl RootView {
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
                     .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
                         .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
-                    .children(self.tool_file_links(chat, tool, index, cx))
+                    .children(Self::tool_file_links(chat, tool, index, cx))
                     .when_some(
                         message.sent_at.and_then(timestamps::clock_label),
                         |row, clock| {

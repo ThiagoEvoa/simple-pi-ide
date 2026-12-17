@@ -38,7 +38,7 @@ pub(crate) use resume::HistoryOnly;
 pub(crate) use resume::ResumeOutcome;
 #[cfg(test)]
 pub(crate) use resume::ResumedSession;
-pub(crate) use tree::{SessionTree, TreeFailure};
+pub(crate) use tree::{SessionTree, TreeFailure, TreeNode};
 
 /// SPI-044: the IDE's internal navigation extension, bundled with the app.
 /// Pi's RPC surface has no tree-navigation command; the supported operation

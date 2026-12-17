@@ -456,6 +456,8 @@ impl SpikeWorkspace {
     /// Tab: move keyboard focus to the next tab stop (transcript -> diff ->
     /// composer -> ...). Bound to the `TabNext` action in the spike binary and
     /// in the scripted checks.
+    // GPUI action listeners require the entity receiver even when focus is managed by the window.
+    #[allow(clippy::unused_self)]
     fn on_tab_next(&mut self, _: &TabNext, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_next(cx);
     }

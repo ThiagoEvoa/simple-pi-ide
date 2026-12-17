@@ -407,7 +407,6 @@ impl RootView {
     }
 
     pub(super) fn text_file_links(
-        &self,
         chat: &Chat,
         text: &str,
         message: usize,
@@ -433,7 +432,6 @@ impl RootView {
     }
 
     pub(super) fn tool_file_links(
-        &self,
         chat: &Chat,
         tool: &crate::pi::ToolAction,
         message: usize,

@@ -360,5 +360,5 @@ impl RootView {
 }
 
 fn is_branch(tree: &SessionTree) -> bool {
-    tree.nodes.iter().any(|node| tree.is_branch(node))
+    tree.nodes.iter().any(crate::pi::TreeNode::is_branch)
 }

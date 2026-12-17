@@ -59,10 +59,12 @@ impl SessionTree {
         flatten(&self.nodes, 0, &mut rows);
         rows
     }
+}
 
-    /// Whether a node forks the history into more than one child branch.
-    pub(crate) const fn is_branch(&self, node: &TreeNode) -> bool {
-        node.children.len() > 1
+impl TreeNode {
+    /// Whether this node forks the history into more than one child branch.
+    pub(crate) const fn is_branch(&self) -> bool {
+        self.children.len() > 1
     }
 }
 
@@ -245,17 +247,14 @@ mod tests {
         let root = &tree.nodes[0];
         assert_eq!(root.id, "a1");
         assert_eq!(root.parent_id, None);
-        assert!(
-            tree.is_branch(root),
-            "a node forking two children is a branch"
-        );
+        assert!(root.is_branch(), "a node forking two children is a branch");
         assert_eq!(root.summary, "user: first question");
         let rows = tree.rows();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].0, 1);
         assert_eq!(rows[2].0, 1);
         assert_eq!(rows[2].1.summary, "user: branched question");
-        assert!(!tree.is_branch(rows[1].1), "a single child is not a fork");
+        assert!(!rows[1].1.is_branch(), "a single child is not a fork");
     }
 
     #[test]
