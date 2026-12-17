@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 pub(super) mod support;
 use support::DisposableFixture;
 
-fn settle(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+fn settle(cx: &TestAppContext, vctx: &mut VisualTestContext) {
     cx.run_until_parked();
     vctx.simulate_accessibility_activation();
     cx.run_until_parked();

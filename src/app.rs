@@ -1489,12 +1489,7 @@ impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
-    fn new(
-        state_dir: PathBuf,
-        pi_launch: PiLaunch,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(state_dir: PathBuf, pi_launch: PiLaunch, window: &Window, cx: &Context<Self>) -> Self {
         let (projects, project_restore_failed, project_load_warning) = load_projects(&state_dir);
         // Resolve only the app-state directory here. A missing Chat working
         // folder must not be recreated by merely reopening saved drafts.
@@ -1699,13 +1694,7 @@ impl RootView {
         .detach();
     }
 
-    fn inspect_pi_defaults(
-        &mut self,
-        path: PathBuf,
-        id: u64,
-        cwd: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn inspect_pi_defaults(&self, path: PathBuf, id: u64, cwd: PathBuf, cx: &Context<Self>) {
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
         let inspect = cx.background_spawn(async move { launch.inspect(&cwd, &checks) });
@@ -2106,7 +2095,7 @@ impl RootView {
         &mut self,
         right: bool,
         extend: bool,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(message) = self.active_message() else {
@@ -2149,7 +2138,7 @@ impl RootView {
         &mut self,
         down: bool,
         extend: bool,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
@@ -2225,7 +2214,7 @@ impl RootView {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn select_all_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_all_composer(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(message) = self.active_message() {
             self.composer_selection = 0..message.len();
             self.composer_selection_reversed = false;
@@ -2240,7 +2229,7 @@ impl RootView {
     /// visible: shape the text the same way `composer_index_for_point` does,
     /// then convert the caret from content space into the scroll-adjusted
     /// viewport that `composer_scroll` tracks.
-    fn ensure_composer_caret_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn ensure_composer_caret_visible(&self, window: &Window, cx: &mut Context<Self>) {
         let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
             return;
         };
@@ -2835,7 +2824,7 @@ impl RootView {
 
     // GPUI element tree for the workspace view; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
-    fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn workspace(&mut self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         self.discover_file_links(cx);
         let Some(project) = self.selected_context() else {
             return div()
@@ -4078,7 +4067,7 @@ fn composer_index_for_point(
     message: &str,
     layout: Option<&(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
     point: gpui::Point<gpui::Pixels>,
-    window: &mut Window,
+    window: &Window,
 ) -> Option<usize> {
     let (bounds, font, font_size, line_height) = layout?;
     let text_width = (bounds.size.width - px(24.)).max(px(1.));

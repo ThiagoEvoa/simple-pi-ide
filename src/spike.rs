@@ -462,7 +462,7 @@ impl SpikeWorkspace {
 
     /// Send path: moves the composer draft into the transcript. Also used by
     /// the scripted checks through the Send button's click handler.
-    fn on_send_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_send_draft(&self, _window: &mut Window, cx: &mut Context<Self>) {
         let draft = self
             .composer
             .update(cx, |composer, _| composer.take_draft());
@@ -614,14 +614,14 @@ mod tests {
 
     /// Reads observable state through the same public accessors the checks
     /// document, so the assertions exercise the user-facing API surface.
-    fn draft_of(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> String {
+    fn draft_of(workspace: &Entity<SpikeWorkspace>, cx: &VisualTestContext) -> String {
         workspace.read_with(cx, |w, cx| {
             w.composer()
                 .read_with(cx, |composer, _| composer.draft().to_string())
         })
     }
 
-    fn transcript_lines(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> usize {
+    fn transcript_lines(workspace: &Entity<SpikeWorkspace>, cx: &VisualTestContext) -> usize {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
                 .read_with(cx, |transcript, _| transcript.line_count())
@@ -630,7 +630,7 @@ mod tests {
 
     fn transcript_selected(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> Option<usize> {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
@@ -640,7 +640,7 @@ mod tests {
 
     fn transcript_offset(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> gpui::Point<gpui::Pixels> {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
@@ -648,7 +648,7 @@ mod tests {
         })
     }
 
-    fn diff_lines(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> usize {
+    fn diff_lines(workspace: &Entity<SpikeWorkspace>, cx: &VisualTestContext) -> usize {
         workspace.read_with(cx, |w, cx| {
             w.diff().read_with(cx, |diff, _| diff.line_count())
         })
@@ -656,7 +656,7 @@ mod tests {
 
     fn diff_new_offset(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> gpui::Point<gpui::Pixels> {
         workspace.read_with(cx, |w, cx| {
             w.diff()
@@ -666,7 +666,7 @@ mod tests {
 
     fn pane_handles(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> (FocusHandle, FocusHandle, FocusHandle) {
         workspace.read_with(cx, |w, cx| {
             (

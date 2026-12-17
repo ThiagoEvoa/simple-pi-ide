@@ -216,12 +216,12 @@ impl RootView {
     /// Keep ownership outside the foreground closure so window/entity loss
     /// cannot implicitly drop a writer and advertise completion before reap.
     fn finish_resume(
-        &mut self,
+        &self,
         opening: gpui::Task<Result<ResumeOutcome, ()>>,
         token: Arc<AtomicBool>,
         sidebar: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, cx| {
             let mut result = Some(opening.await);

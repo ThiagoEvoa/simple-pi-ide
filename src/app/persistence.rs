@@ -47,7 +47,7 @@ impl RootView {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn restore_drafts(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn restore_drafts(&mut self, cx: &Context<Self>) {
         let file = self.state_dir.join("drafts.json");
         let rows = match local_state::load_drafts(&file) {
             Ok(rows) => rows,

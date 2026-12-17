@@ -215,7 +215,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     async fn burst_coalesces_before_encoding_and_duplicate_concurrent_flushes_do_not_rewrite(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let f = Fixture::new();
         let writer = f.writer(cx);
@@ -239,7 +239,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     async fn delayed_completion_cannot_acknowledge_newer_delete_or_resurrect_it(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let f = Fixture::new();
         let writer = f.writer(cx);
@@ -272,7 +272,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     async fn failures_propagate_without_acknowledgment_and_retry_keeps_latest_snapshot(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let f = Fixture::new();
         let writer = f.writer(cx);
@@ -298,9 +298,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    async fn canceled_flush_does_not_cancel_owned_save_and_final_flush_waits(
-        cx: &mut TestAppContext,
-    ) {
+    async fn canceled_flush_does_not_cancel_owned_save_and_final_flush_waits(cx: &TestAppContext) {
         let f = Fixture::new();
         let writer = f.writer(cx);
         let release = gate(&writer);
@@ -336,7 +334,7 @@ mod project_tests {
 
     #[gpui::test]
     async fn spi060_failed_project_publish_preserves_acknowledged_baseline_and_retries_latest(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let fixture = DisposableFixture::create();
         let path = fixture.root().join("projects.json");

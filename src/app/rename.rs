@@ -261,7 +261,7 @@ pub(super) struct NameInput {
 }
 
 impl NameInput {
-    fn new(text: String, cx: &mut Context<Self>) -> Self {
+    fn new(text: String, cx: &Context<Self>) -> Self {
         Self::with_label(text, "Session name", cx)
     }
     pub(super) fn with_label(text: String, label: &'static str, cx: &Context<Self>) -> Self {
@@ -279,17 +279,11 @@ impl NameInput {
     fn selection(&self) -> std::ops::Range<usize> {
         self.anchor.min(self.head)..self.anchor.max(self.head)
     }
-    fn change(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn change(&self, window: &Window, cx: &mut Context<Self>) {
         window.notify_text_input_changed(&self.focus);
         cx.notify();
     }
-    fn move_cursor(
-        &mut self,
-        right: bool,
-        extend: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn move_cursor(&mut self, right: bool, extend: bool, window: &Window, cx: &mut Context<Self>) {
         if !self.enabled {
             return;
         }

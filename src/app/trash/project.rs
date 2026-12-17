@@ -151,7 +151,7 @@ impl RootView {
         &mut self,
         project: PathBuf,
         rows: Result<Vec<SavedSession>, ()>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if !self.project_deletion_pending() {
@@ -244,7 +244,7 @@ impl RootView {
         project: PathBuf,
         keys: Vec<HistoryKey>,
         moved: Vec<HistoryKey>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if !self.project_deletion_pending() {
@@ -301,12 +301,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn save_project_removal(
-        &mut self,
-        project: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn save_project_removal(&mut self, project: PathBuf, window: &Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.delete_dialog {
             dialog.pending = true;
             dialog.error = None;
