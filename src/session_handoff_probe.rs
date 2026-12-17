@@ -126,6 +126,9 @@ pub fn turn_prompt(n: u32) -> String {
 
 /// Creates a disposable probe root under the system temp dir named
 /// `spi-007-<pid>-<nanos>`.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -218,6 +221,9 @@ fn truncate(text: &str, limit: usize) -> String {
 ///
 /// Together these answer whether the supported Pi interface gives the IDE a
 /// trustworthy indication that another process owns the session.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_owner_detection_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -442,6 +448,9 @@ pub fn run_owner_detection_scenario(
 /// new sequential turn succeeds, and the on-disk session file stays intact and
 /// valid. The owner is fully closed before the successor writes, so this is a
 /// sequential handoff, never a concurrent write.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_handoff_scenario(
     pi_bin: &Path,
     root: &Path,

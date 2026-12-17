@@ -167,6 +167,9 @@ impl ScenarioReport {
 
 /// Creates a disposable probe root directory under the system temp dir,
 /// named `spi-005-<prefix>-<pid>-<nanos>`.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -243,6 +246,9 @@ pub struct RunDriver {
 impl RunDriver {
     /// Spawns `pi` in RPC mode inside `cwd` with the given launch arguments
     /// (e.g. `--no-session`; tools stay enabled so tool events are exposed).
+    ///
+    /// # Errors
+    /// Starting the Pi process or setting up its pipes fails.
     pub fn spawn(pi_bin: &Path, cwd: &Path, launch_args: &[String]) -> std::io::Result<Self> {
         let mut args: Vec<String> = vec!["--mode".into(), "rpc".into()];
         for arg in launch_args {
@@ -269,6 +275,9 @@ impl RunDriver {
     }
 
     /// Writes one JSON command record to the process stdin.
+    ///
+    /// # Errors
+    /// The stdin pipe is closed, or writing or flushing the command fails.
     pub fn send(&mut self, request: &Value) -> std::io::Result<()> {
         if let Some(stdin) = self.process.child.stdin.as_mut() {
             writeln!(stdin, "{request}")?;
@@ -282,12 +291,18 @@ impl RunDriver {
     }
 
     /// Sends a `prompt` command.
+    ///
+    /// # Errors
+    /// The command cannot be written to Pi stdin.
     pub fn send_prompt(&mut self, id: &str, message: &str) -> std::io::Result<()> {
         self.send(&json!({"id": id, "type": "prompt", "message": message}))
     }
 
     /// Sends an `abort` command (docs/rpc-commands.md: aborts the current
     /// operation and waits for the session to become idle before responding).
+    ///
+    /// # Errors
+    /// The command cannot be written to Pi stdin.
     pub fn send_abort(&mut self, id: &str) -> std::io::Result<()> {
         self.send(&json!({"id": id, "type": "abort"}))
     }
@@ -295,6 +310,9 @@ impl RunDriver {
     /// Reads one record, updating the driver state. Returns `Ok(None)` when
     /// the stdout channel disconnects (process exited / pipe closed), and an
     /// IO error when the deadline expires first.
+    ///
+    /// # Errors
+    /// The deadline expires before a record arrives. A disconnected channel returns `Ok(None)`.
     pub fn recv(&mut self, deadline: Instant) -> std::io::Result<Option<Value>> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -339,6 +357,9 @@ impl RunDriver {
     /// — so growth across the barrier counts post-barrier emissions, not
     /// pre-abort buffered records. Returns true when the channel disconnected
     /// (process exited) during the drain.
+    ///
+    /// # Errors
+    /// This method currently returns no errors; the result type is retained for its existing callers.
     pub fn drain_quiet(&mut self, quiet_duration: Duration) -> std::io::Result<bool> {
         let mut deadline = Instant::now() + quiet_duration;
         loop {
@@ -457,6 +478,9 @@ impl RunDriver {
     /// Reads records until `predicate` holds or the deadline expires.
     /// Returns true when the predicate held, false when the stdout channel
     /// disconnected first (process exited). Propagates deadline expiry.
+    ///
+    /// # Errors
+    /// The record wait reaches its deadline before the predicate holds.
     pub fn wait_until<F>(&mut self, deadline: Instant, mut predicate: F) -> std::io::Result<bool>
     where
         F: FnMut(&Self) -> bool,
@@ -502,6 +526,9 @@ impl RunDriver {
     /// Orderly shutdown: closes stdin (docs/rpc.md: requests an orderly
     /// shutdown), waits up to 30s for exit, then collects a bounded stderr
     /// tail. If the process does not exit, it is killed (bounded probe).
+    ///
+    /// # Errors
+    /// Waiting for or terminating the Pi child process fails.
     pub fn shutdown(mut self) -> std::io::Result<ShutdownOutcome> {
         drop(self.process.child.stdin.take());
         let status =
@@ -530,6 +557,9 @@ impl RunDriver {
     /// Sends SIGKILL to the process (simulates a crashed/unreachable Pi for
     /// the unconfirmed-stop scenario). The stdout channel disconnects, which
     /// the driver reports as `recv -> Ok(None)`.
+    ///
+    /// # Errors
+    /// Sending the kill request to the child process fails.
     pub fn kill(&mut self) -> std::io::Result<()> {
         self.process.child.kill()?;
         Ok(())
@@ -602,6 +632,9 @@ fn labels_documented(labels: &[String]) -> (bool, Vec<String>) {
 /// json`). The probe captures every observed record label, verifies all labels
 /// are documented, and compares the user-visible detail (tool arguments,
 /// output, errors, status, progress) between the RPC stream and the CLI.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded record wait fails.
 pub fn run_events_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -919,6 +952,9 @@ fn run_cli_collect(
 ///
 /// stop one with `abort`, and observe that it retains partial output and
 /// terminates while the other continues to completion.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded record wait fails.
 pub fn run_isolation_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1140,6 +1176,9 @@ pub fn run_isolation_scenario(
 ///    (transport failure / no response), which the probe distinguishes;
 /// 4. termination: SIGTERM on an idle Pi process ends it (orderly shutdown
 ///    per docs/rpc.md), observed via process exit.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded record wait fails.
 pub fn run_stop_confirm_scenario(
     pi_bin: &Path,
     root: &Path,

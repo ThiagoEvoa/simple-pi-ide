@@ -70,6 +70,9 @@ fn is_executable(_metadata: &std::fs::Metadata) -> bool {
 }
 
 /// Run `<pi> --version` and return the trimmed version string.
+///
+/// # Errors
+/// Starting or waiting for the Pi process fails.
 pub fn pi_version(pi_bin: &Path) -> std::io::Result<String> {
     let output = Command::new(pi_bin).arg("--version").output()?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -238,6 +241,9 @@ pub struct RpcProbeReport {
 /// Launches Pi in RPC mode, sends `get_state` and one `prompt` command, and
 /// streams records until `agent_settled` (or the timeout). Closes stdin
 /// afterwards to request Pi's orderly shutdown.
+///
+/// # Errors
+/// Starting Pi, writing commands, or waiting for the child process fails.
 pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeReport> {
     let mut launch_args: Vec<String> = vec![
         "--mode".into(),
@@ -470,6 +476,9 @@ pub struct JsonCliReport {
 
 /// Runs the same harmless prompt through the one-shot JSON CLI mode for
 /// comparison with the RPC probe (`pi --mode json -- <prompt>`).
+///
+/// # Errors
+/// Starting or waiting for the Pi process fails.
 pub fn run_json_cli(
     pi_bin: &Path,
     cwd: &Path,
@@ -652,6 +661,9 @@ pub(crate) fn wait_child_with_timeout(
 /// Creates a disposable working directory containing a sentinel file, and
 /// returns its path. Used by the probe binary so both Pi runs share one
 /// observed working folder.
+///
+/// # Errors
+/// Creating the workspace directory or sentinel file fails.
 pub fn create_disposable_workspace() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

@@ -213,6 +213,9 @@ pub fn turn_prompt(n: u32) -> String {
 
 /// Creates a disposable probe root under the system temp dir named
 /// `spi-006-<pid>-<nanos>`.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -336,6 +339,9 @@ fn truncate_opt(text: Option<&str>, limit: usize) -> String {
 ///
 /// /copy (data path), /fork, /clone, /new, /resume, persistence on reopen, and
 /// /quit (orderly stdin close).
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_commands_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -748,6 +754,9 @@ pub fn run_commands_scenario(
 /// and the probe verifies that `new_session`, `switch_session`, `fork`, and
 /// `clone` all respond with `cancelled: true` — the programmatic cancel
 /// behavior the interactive pickers rely on.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_cancel_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -830,6 +839,9 @@ pub fn run_cancel_scenario(
 /// rejection, then builds a session with enough context for a real compaction
 /// and verifies the success response (summary, `firstKeptEntryId`,
 /// `tokensBefore`).
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_compact_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -970,6 +982,9 @@ pub fn run_compact_scenario(
 /// names (except where a same-named RPC command exists, e.g. `fork`, `clone`,
 /// `compact`), so the IDE must map each command to the operation recorded in
 /// [`CONTRACT`].
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_gaps_scenario(
     pi_bin: &Path,
     root: &Path,

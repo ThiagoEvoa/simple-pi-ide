@@ -103,6 +103,9 @@ impl ScenarioReport {
 /// Creates a disposable probe root directory under the system temp dir,
 /// named `spi-004-<prefix>-<pid>-<nanos>`. Callers create their own working
 /// directories and session stores beneath it.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -113,6 +116,9 @@ pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
 }
 
 /// Reads a JSONL file into one [`Value`] per non-empty line.
+///
+/// # Errors
+/// Reading the file or parsing a non-empty JSON line fails.
 pub fn read_jsonl_entries(path: &Path) -> std::io::Result<Vec<Value>> {
     let content = std::fs::read_to_string(path)?;
     let mut entries = Vec::new();
@@ -128,6 +134,9 @@ pub fn read_jsonl_entries(path: &Path) -> std::io::Result<Vec<Value>> {
 
 /// Lists the `*.jsonl` files directly inside `dir` (flat store layout),
 /// sorted by file name for deterministic reporting.
+///
+/// # Errors
+/// Opening the directory fails; individual unreadable entries are skipped.
 pub fn list_flat_session_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -210,6 +219,9 @@ impl RpcSession {
     /// Spawns `pi` in RPC mode inside `cwd` with the given launch arguments
     /// (e.g. `--mode rpc --no-tools --session-dir <dir>`; `--mode rpc` is
     /// added automatically when absent).
+    ///
+    /// # Errors
+    /// Starting the Pi process or setting up its pipes fails.
     pub fn spawn(
         pi_bin: &Path,
         cwd: &Path,
@@ -235,6 +247,9 @@ impl RpcSession {
     /// Sends one command and returns its response [`Value`] (with `success`,
     /// `data`, and on failure `error`). For `prompt` commands, keeps reading
     /// until `agent_settled` (bounded) before returning.
+    ///
+    /// # Errors
+    /// Writing to stdin fails, the pipe is closed, or the response/settlement wait fails.
     pub fn send(&mut self, cmd: &RpcCommand) -> std::io::Result<Value> {
         let mut request = json!({"id": cmd.id, "type": cmd.kind});
         if let Some(Value::Object(fields)) = &cmd.fields
@@ -378,6 +393,9 @@ impl RpcSession {
     /// Orderly shutdown: closes stdin (requests Pi's orderly shutdown per
     /// docs/rpc.md), waits up to 30s for exit, then collects a bounded
     /// stderr tail.
+    ///
+    /// # Errors
+    /// Waiting for or terminating the Pi child process fails.
     pub fn shutdown(mut self) -> std::io::Result<ShutdownOutcome> {
         drop(self.process.child.stdin.take());
         let status =
@@ -511,6 +529,9 @@ pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Op
 /// + session name, then assert the changes are visible in `get_state` and in
 /// the flat JSONL session entries (`model_change`, `thinking_level_change`,
 /// `session_info`).
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_settings_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -792,6 +813,9 @@ pub fn run_settings_scenario(
 /// assert persistence via `get_state`, add a second turn, then reopen through
 /// the user-facing CLI (`--mode json --continue`) and assert the same session
 /// continues.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_roundtrip_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1115,6 +1139,9 @@ pub fn run_roundtrip_scenario(
 /// asserts the session header's `cwd` is the canonicalized working folder, and
 /// then removes the probe-created encoded directory when it did not exist in a
 /// baseline listing taken before the run.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_isolation_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1434,6 +1461,9 @@ pub struct JsonCliRun {
 /// Runs `pi --mode json` with the given extra launch arguments (e.g.
 /// `--session-dir`, `--continue`) and one harmless prompt, reusing the
 /// SPI-003 JSONL process plumbing.
+///
+/// # Errors
+/// Starting or waiting for the Pi process fails.
 pub fn run_json_cli_once(
     pi_bin: &Path,
     cwd: &Path,
