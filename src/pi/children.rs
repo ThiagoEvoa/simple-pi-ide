@@ -4,7 +4,7 @@ use std::process::{Child, ExitStatus};
 use std::sync::{Condvar, MutexGuard};
 
 #[derive(Clone, Default)]
-pub(crate) struct PiChecks(Arc<Shared>);
+pub struct PiChecks(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {

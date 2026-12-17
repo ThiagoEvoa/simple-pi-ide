@@ -1,7 +1,7 @@
 //! Explicit close-one-before-opening handoff. Pi alone interprets/writes history.
 use super::*;
 
-pub(crate) struct ResumedSession {
+pub struct ResumedSession {
     pub session: PiSession,
     pub history: Vec<HistoryMessage>,
     pub saved: SavedSession,
@@ -12,12 +12,12 @@ pub(crate) struct ResumedSession {
 /// gone. The history-only variant uses only the in-memory SDK, never a Pi
 /// conversation, and never writes. Both
 /// payloads are boxed so neither variant dwarfs the other.
-pub(crate) enum ResumeOutcome {
+pub enum ResumeOutcome {
     Session(Box<ResumedSession>),
     HistoryOnly(Box<HistoryOnly>),
 }
 
-pub(crate) struct HistoryOnly {
+pub struct HistoryOnly {
     pub saved: SavedSession,
     pub history: Vec<HistoryMessage>,
 }

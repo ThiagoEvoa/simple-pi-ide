@@ -10,14 +10,14 @@ static WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StoredProject {
+pub struct StoredProject {
     pub path: String,
     pub name: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StoredDraft {
+pub struct StoredDraft {
     pub project: String,
     pub message: String,
     #[serde(default)]
@@ -37,7 +37,7 @@ struct Envelope<T> {
     records: T,
 }
 
-pub(crate) struct ProjectLoad {
+pub struct ProjectLoad {
     pub records: Vec<StoredProject>,
     pub warnings: Vec<String>,
     pub writable: bool,
@@ -58,7 +58,7 @@ fn rows(bytes: &[u8]) -> io::Result<Vec<Value>> {
     Ok(envelope.records)
 }
 
-pub(crate) fn load_projects(path: &Path) -> ProjectLoad {
+pub fn load_projects(path: &Path) -> ProjectLoad {
     let mut result = ProjectLoad {
         records: vec![],
         warnings: vec![],
@@ -109,7 +109,7 @@ pub(crate) fn load_projects(path: &Path) -> ProjectLoad {
     result
 }
 
-pub(crate) fn load_drafts(path: &Path) -> io::Result<Vec<StoredDraft>> {
+pub fn load_drafts(path: &Path) -> io::Result<Vec<StoredDraft>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -136,7 +136,7 @@ pub(crate) fn load_drafts(path: &Path) -> io::Result<Vec<StoredDraft>> {
         .collect()
 }
 
-pub(crate) fn encode<T: Serialize>(records: &[T]) -> io::Result<Vec<u8>> {
+pub fn encode<T: Serialize>(records: &[T]) -> io::Result<Vec<u8>> {
     serde_json::to_vec_pretty(&Envelope {
         version: VERSION,
         records,
@@ -144,7 +144,7 @@ pub(crate) fn encode<T: Serialize>(records: &[T]) -> io::Result<Vec<u8>> {
     .map_err(io::Error::other)
 }
 
-pub(crate) fn save_projects(path: &Path, records: &[StoredProject]) -> io::Result<()> {
+pub fn save_projects(path: &Path, records: &[StoredProject]) -> io::Result<()> {
     let loaded = load_projects(path);
     if !loaded.writable {
         return Err(io::Error::other(loaded.warnings.join("; ")));
@@ -154,7 +154,7 @@ pub(crate) fn save_projects(path: &Path, records: &[StoredProject]) -> io::Resul
 
 /// Private same-directory temporary file, synced before atomic replacement.
 /// No multi-process read/modify/write guarantee is implied.
-pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()

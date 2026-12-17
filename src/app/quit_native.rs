@@ -17,7 +17,7 @@ thread_local! {
 /// Install once on the main thread, after GPUI creates its application delegate.
 /// No delegate replacement or existing method swizzling. Fail closed if a newer
 /// GPUI adds its own hook; that version needs an explicit compatibility review.
-pub(crate) fn install(cx: &App) {
+pub fn install(cx: &App) {
     let async_app = cx.to_async();
     REQUEST.with(|request| {
         *request.borrow_mut() = Some(Box::new(move || {

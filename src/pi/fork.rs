@@ -8,7 +8,7 @@ use serde_json::Value;
 
 /// One user turn offered as a fork point, exactly as Pi reports it.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ForkMessage {
+pub struct ForkMessage {
     /// The entry Pi would fork from (a user message entry id).
     pub entry_id: String,
     /// The user message text Pi reported for this fork point.
@@ -19,7 +19,7 @@ pub(crate) struct ForkMessage {
 /// canceled at Pi's `session_before_fork` prompt; no session change occurs
 /// in that case and the source session is left exactly as it was.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ForkResult {
+pub struct ForkResult {
     pub cancelled: bool,
     /// The selected user message text Pi echoed for the fork.
     pub text: String,
@@ -28,7 +28,7 @@ pub(crate) struct ForkResult {
 /// SPI-045: honest outcomes for fork reads and confirmation. None of them
 /// change the source session or its history.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum ForkFailure {
+pub enum ForkFailure {
     /// A read-only RPC failed or answered with a shape that was not parsed.
     Unavailable,
     /// Pi may have created the fork, but its identity/history or the local
@@ -51,7 +51,7 @@ impl ForkFailure {
 
 /// Parse a verified `get_fork_messages` response payload. A malformed or
 /// missing shape is an honest failure, never a guessed fork point.
-pub(crate) fn parse_fork_messages(data: &Value) -> Result<Vec<ForkMessage>, ForkFailure> {
+pub fn parse_fork_messages(data: &Value) -> Result<Vec<ForkMessage>, ForkFailure> {
     let messages = data
         .get("messages")
         .and_then(Value::as_array)
@@ -76,7 +76,7 @@ pub(crate) fn parse_fork_messages(data: &Value) -> Result<Vec<ForkMessage>, Fork
 
 /// Parse a verified `fork` response payload. `cancelled` must be present and
 /// boolean; the echoed text is optional (a canceled fork carries none).
-pub(crate) fn parse_fork_result(data: &Value) -> Result<ForkResult, ForkFailure> {
+pub fn parse_fork_result(data: &Value) -> Result<ForkResult, ForkFailure> {
     let cancelled = data
         .get("cancelled")
         .and_then(Value::as_bool)

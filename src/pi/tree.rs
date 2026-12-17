@@ -6,7 +6,7 @@ use serde_json::Value;
 
 /// One node of Pi's validated session tree.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TreeNode {
+pub struct TreeNode {
     pub id: String,
     pub parent_id: Option<String>,
     /// The entry type as Pi reports it (`message`, `model_change`, ...).
@@ -19,7 +19,7 @@ pub(crate) struct TreeNode {
 
 /// The validated tree plus the live current position (`leafId`).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SessionTree {
+pub struct SessionTree {
     pub leaf_id: Option<String>,
     pub nodes: Vec<TreeNode>,
 }
@@ -27,7 +27,7 @@ pub(crate) struct SessionTree {
 /// SPI-044: honest outcomes for tree reads and navigation confirmation.
 /// None of them change the session or its history.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TreeFailure {
+pub enum TreeFailure {
     /// A read-only RPC failed or answered with a shape that was not parsed.
     Unavailable,
     /// The supported navigation operation was not available in this launch.
@@ -75,7 +75,7 @@ fn flatten<'a>(nodes: &'a [TreeNode], depth: usize, rows: &mut Vec<(usize, &'a T
 
 /// Parse a verified `get_tree` response payload. A malformed or missing shape
 /// is an honest failure, never a guessed tree.
-pub(crate) fn parse_tree(data: &Value) -> Result<SessionTree, ()> {
+pub fn parse_tree(data: &Value) -> Result<SessionTree, ()> {
     let leaf_id = data
         .get("leafId")
         .and_then(|leaf| leaf.as_str())

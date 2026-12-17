@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone)]
-pub(crate) struct SavedSession {
+pub struct SavedSession {
     pub id: String,
     pub path: PathBuf,
     pub launch_path: PathBuf,
@@ -31,7 +31,7 @@ fn valid_pi_session_id(id: &str) -> bool {
 }
 
 const LIMIT: usize = 4 * 1024 * 1024;
-pub(crate) const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9/1.10’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
+pub const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9/1.10’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
 
 impl PiLaunch {
     pub(crate) fn list_project_sessions(

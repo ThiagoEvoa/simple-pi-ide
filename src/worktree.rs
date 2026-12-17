@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ALLOCATION: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) struct WorkingContext {
+pub struct WorkingContext {
     pub path: PathBuf,
     pub isolated: bool,
     /// SPI-032: the saved working folder no longer exists. History stays
@@ -401,14 +401,14 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> std::io::R
 /// A pinned, applicable commit and its optional file contents. An absent file
 /// is new relative to HEAD, including an untracked file or a staged addition.
 /// No commit/repository/tool availability must never imply a new file.
-pub(crate) struct HeadFile {
+pub struct HeadFile {
     pub head: String,
     pub text: Option<String>,
 }
 
 /// Read an immutable HEAD blob from the resolved file's own checkout, not the
 /// app cwd, the parent project's HEAD, or either index diff.
-pub(crate) fn head_file(
+pub fn head_file(
     path: &Path,
     tools_base: &Path,
     launch: &PiLaunch,

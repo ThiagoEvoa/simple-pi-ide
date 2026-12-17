@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionIdentity {
+pub struct SessionIdentity {
     id: String,
     file: PathBuf,
 }
