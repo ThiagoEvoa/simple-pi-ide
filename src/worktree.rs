@@ -37,7 +37,7 @@ impl WorkingContext {
         let mut repository = None;
         for ancestor in project.ancestors() {
             match std::fs::symlink_metadata(ancestor.join(".git")) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(format!(
                         "Could not inspect this project's Git metadata. No prompt was sent; your draft is unchanged. Check folder permissions and retry working context.\n{error}"
@@ -168,7 +168,7 @@ impl WorkingContext {
             ));
             match std::fs::create_dir(&path) {
                 Ok(()) => break path,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.to_string()),
             }
         };
@@ -391,7 +391,7 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> std::io::R
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }

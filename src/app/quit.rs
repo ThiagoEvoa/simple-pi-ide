@@ -143,7 +143,7 @@ impl RootView {
                     Some(true)
                 }).ok().flatten();
                 match decision {
-                    Some(false) => continue,
+                    Some(false) => {},
                     Some(true) => break,
                     None => return,
                 }
