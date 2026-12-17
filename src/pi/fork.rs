@@ -37,7 +37,7 @@ pub(crate) enum ForkFailure {
 }
 
 impl ForkFailure {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::Unavailable => {
                 "Pi could not answer the fork request. Nothing about the session was changed; close and retry, or inspect the session in Pi."

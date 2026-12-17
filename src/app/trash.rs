@@ -373,10 +373,10 @@ impl RootView {
             .track_focus(&dialog.focus)
             .tab_group()
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                this.cycle_delete_focus(false, window, cx)
+                this.cycle_delete_focus(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
-                this.cycle_delete_focus(true, window, cx)
+                this.cycle_delete_focus(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &StopRun, window, cx| {
                 this.cancel_delete(window, cx);
@@ -420,7 +420,7 @@ impl RootView {
                             .when(!dialog.pending, |v| {
                                 v.cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_delete(window, cx)
+                                        this.cancel_delete(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -476,7 +476,7 @@ impl RootView {
                             .when(!dialog.pending, |v| {
                                 v.cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_delete(window, cx)
+                                        this.cancel_delete(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -516,7 +516,7 @@ impl RootView {
                             .when(can_delete, |v| {
                                 v.cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_delete(window, cx)
+                                        this.confirm_delete(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {

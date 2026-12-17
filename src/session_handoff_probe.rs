@@ -69,7 +69,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -93,7 +93,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),

@@ -79,7 +79,7 @@ pub struct PiLaunch {
 
 impl PiLaunch {
     /// A completely isolated environment, with no inherited credentials.
-    pub fn isolated(environment: Vec<(OsString, OsString)>) -> Self {
+    pub const fn isolated(environment: Vec<(OsString, OsString)>) -> Self {
         Self {
             environment: Some(environment),
         }
@@ -311,7 +311,7 @@ pub(crate) enum Readiness {
 }
 
 impl Readiness {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::WorkingFolderUnavailable => {
                 "Working folder unavailable. Choose an existing absolute project folder; the app never falls back to its own working directory. Your draft is unchanged."
@@ -853,7 +853,7 @@ impl PiSession {
         Ok(Some(id))
     }
 
-    pub(crate) fn selections(&self) -> &PiSelections {
+    pub(crate) const fn selections(&self) -> &PiSelections {
         self.selections
             .as_ref()
             .expect("validated session selections")
@@ -1424,7 +1424,7 @@ pub(crate) enum ToolStatus {
 }
 
 impl ToolStatus {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Running => "Running",
             Self::Completed => "Completed",
@@ -1643,7 +1643,7 @@ pub(crate) enum TurnError {
 }
 
 impl TurnError {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::WorkingFolderChanged => {
                 "The working folder moved or changed. No prompt was sent. Open New Chat in an existing project folder to retry; your unsent prompt and newer draft edits are retained."
@@ -1667,7 +1667,7 @@ impl TurnError {
     }
 }
 
-fn readiness_error(error: TurnError) -> Readiness {
+const fn readiness_error(error: TurnError) -> Readiness {
     if matches!(error, TurnError::TimedOut) {
         Readiness::TimedOut
     } else {

@@ -480,7 +480,7 @@ impl RootView {
                                     .bg(rgb(0x0045_4851))
                                     .on_click(
                                         cx.listener(|this, _, window, cx| {
-                                            this.stay_open(window, cx)
+                                            this.stay_open(window, cx);
                                         }),
                                     )
                                     .on_key_down(cx.listener(
@@ -511,7 +511,7 @@ impl RootView {
                                         button
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.stop_runs_and_quit(cx)
+                                                this.stop_runs_and_quit(cx);
                                             }))
                                             .on_key_down(cx.listener(
                                                 |this, event: &gpui::KeyDownEvent, _, cx| {

@@ -255,7 +255,7 @@ impl Project {
     }
 
     /// The project's display name (the directory's basename).
-    pub fn name(&self) -> &SharedString {
+    pub const fn name(&self) -> &SharedString {
         &self.name
     }
 
@@ -489,7 +489,7 @@ impl Chat {
     }
 
     fn empty(id: u64, cx: &mut Context<RootView>) -> Self {
-        Chat {
+        Self {
             id,
             message: String::new(),
             slash: slash::Chooser::default(),
@@ -884,27 +884,27 @@ impl RootView {
             )
             .key_context("SettingsPicker")
             .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| {
-                this.model_picker_key("enter", window, cx)
+                this.model_picker_key("enter", window, cx);
             }))
             .on_action(
                 cx.listener(|this, _: &PickerUp, window, cx| {
-                    this.model_picker_key("up", window, cx)
+                    this.model_picker_key("up", window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &PickerDown, window, cx| {
-                this.model_picker_key("down", window, cx)
+                this.model_picker_key("down", window, cx);
             }))
             .on_action(cx.listener(|this, _: &PickerHome, window, cx| {
-                this.model_picker_key("home", window, cx)
+                this.model_picker_key("home", window, cx);
             }))
             .on_action(cx.listener(|this, _: &PickerEnd, window, cx| {
-                this.model_picker_key("end", window, cx)
+                this.model_picker_key("end", window, cx);
             }))
             .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| {
-                this.finish_settings_picker(false, window, cx)
+                this.finish_settings_picker(false, window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                this.model_picker_key(&event.keystroke.key, window, cx)
+                this.model_picker_key(&event.keystroke.key, window, cx);
             }))
             .when(models.is_empty(), |view| {
                 view.child(text!(
@@ -1189,7 +1189,7 @@ impl RootView {
                 return;
             }
             "down" => {
-                chat.thinking_cursor = (chat.thinking_cursor + 1).min(count.saturating_sub(1))
+                chat.thinking_cursor = (chat.thinking_cursor + 1).min(count.saturating_sub(1));
             }
             "up" => chat.thinking_cursor = chat.thinking_cursor.saturating_sub(1),
             "home" => chat.thinking_cursor = 0,
@@ -1638,7 +1638,7 @@ impl RootView {
             });
             if let Some(effective) = effective {
                 let _ = this.update(cx, |this, cx| {
-                    this.inspect_pi_defaults(owner, id, effective, cx)
+                    this.inspect_pi_defaults(owner, id, effective, cx);
                 });
             }
         })
@@ -2023,7 +2023,7 @@ impl RootView {
         Some(replace.start..replace.start + replacement.len())
     }
 
-    fn composer_cursor(&self) -> usize {
+    const fn composer_cursor(&self) -> usize {
         if self.composer_selection_reversed {
             self.composer_selection.start
         } else {
@@ -2398,7 +2398,7 @@ impl RootView {
                                         prompt,
                                         model,
                                         thinking,
-                                    })
+                                    });
                                 }
                                 Err(error) => chat.readiness = Some(error),
                                 Ok(Some(_)) => unreachable!(),
@@ -2483,9 +2483,9 @@ impl RootView {
                         .chats
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
-                    chat.history_key = session.history_key.clone();
+                    chat.history_key.clone_from(&session.history_key);
                     if session.session_name.is_some() {
-                        chat.title = session.session_name.clone();
+                        chat.title.clone_from(&session.session_name);
                     }
                     this.cache_drafts();
                     let chat = this.chats.get_mut(&path)?.iter_mut().find(|c| c.id == id)?;
@@ -2512,8 +2512,8 @@ impl RootView {
                         cx.notify();
                         return None;
                     }
-                    chat.response_model = session.selections().model.clone();
-                    chat.response_thinking = session.selections().thinking.clone();
+                    chat.response_model.clone_from(&session.selections().model);
+                    chat.response_thinking.clone_from(&session.selections().thinking);
                     // Nothing can change the activity while Preparing, so this
                     // always succeeds; the generation identifies the run for
                     // stale-completion checks at settlement.
@@ -2661,7 +2661,7 @@ impl RootView {
                         // Acceptance was not confirmed. Retain the captured text
                         // even if the user has already started another draft.
                         if let Some(message) = chat.messages.get_mut(user_index) {
-                            message.role = "Not sent (acceptance unconfirmed)".to_owned();
+                            "Not sent (acceptance unconfirmed)".clone_into(&mut message.role);
                         }
                         if restored {
                             chat.message = prompt;
@@ -3050,25 +3050,25 @@ impl RootView {
                         .on_action(cx.listener(|this, _: &SelectUp, window, cx| this.move_composer_vertical(false, true, window, cx)))
                         .on_action(cx.listener(|this, _: &SelectDown, window, cx| this.move_composer_vertical(true, true, window, cx)))
                         .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                            this.delete_composer(false, window, cx)
+                            this.delete_composer(false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Delete, window, cx| {
-                            this.delete_composer(true, window, cx)
+                            this.delete_composer(true, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Left, window, cx| {
-                            this.move_composer(false, false, window, cx)
+                            this.move_composer(false, false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Right, window, cx| {
-                            this.move_composer(true, false, window, cx)
+                            this.move_composer(true, false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
-                            this.move_composer(false, true, window, cx)
+                            this.move_composer(false, true, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
-                            this.move_composer(true, true, window, cx)
+                            this.move_composer(true, true, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
-                            this.select_all_composer(window, cx)
+                            this.select_all_composer(window, cx);
                         }))
                         .id("chat-composer")
                         .role(gpui::Role::MultilineTextInput)

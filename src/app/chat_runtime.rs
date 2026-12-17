@@ -159,7 +159,7 @@ pub(super) enum OperationKind {
 
 impl OperationKind {
     /// Compatibility label retained by the UI for quit/recovery notices.
-    pub(super) fn label(self) -> &'static str {
+    pub(super) const fn label(self) -> &'static str {
         match self {
             Self::Copy => "copy",
             Self::Statistics => "statistics",
@@ -247,17 +247,17 @@ pub(super) enum Activity {
 impl Activity {
     /// True when this activity makes the chat busy for Send/Stop/session
     /// operations and lifecycle safety. `Idle` and `Closed` are not busy.
-    pub(super) fn is_active(self) -> bool {
+    pub(super) const fn is_active(self) -> bool {
         !matches!(self, Self::Idle | Self::Closed)
     }
 
     /// True while a run is active (Running or the Stopping interval).
-    pub(super) fn is_run(self) -> bool {
+    pub(super) const fn is_run(self) -> bool {
         matches!(self, Self::Running | Self::Stopping)
     }
 
     /// The run label rendered by the sidebar/composer, if this is run activity.
-    pub(super) fn run_label(self) -> Option<&'static str> {
+    pub(super) const fn run_label(self) -> Option<&'static str> {
         match self {
             Self::Running => Some("Running"),
             Self::Stopping => Some("Stopping"),
@@ -286,7 +286,7 @@ pub(super) struct ChatRuntime {
 
 impl ChatRuntime {
     /// Create a new idle runtime.
-    pub(super) fn new() -> Self {
+    pub(super) const fn new() -> Self {
         Self {
             activity: Activity::Idle,
             current_token: None,
@@ -297,7 +297,7 @@ impl ChatRuntime {
 
     /// The authoritative activity for this chat. Every Send/Stop/session and
     /// lifecycle-safety decision reads this, never a retired flag.
-    pub(super) fn activity(&self) -> Activity {
+    pub(super) const fn activity(&self) -> Activity {
         self.activity
     }
 
@@ -417,7 +417,7 @@ impl ChatRuntime {
     /// Begin a deletion. An idle or already-deleting chat may proceed, and a
     /// Closed chat (writer already reaped) may still be trashed; a run or
     /// session operation must settle first. Deletion is busy.
-    pub(super) fn begin_deleting(&mut self) -> bool {
+    pub(super) const fn begin_deleting(&mut self) -> bool {
         if !matches!(
             self.activity,
             Activity::Idle | Activity::Deleting | Activity::Closed
@@ -438,7 +438,7 @@ impl ChatRuntime {
     /// Begin a project cascade close. An idle chat may start, and a Closed
     /// chat (writer already reaped) may still join the cascade; the cascade
     /// closes idle writers. ProjectClosing is busy.
-    pub(super) fn begin_project_closing(&mut self) -> bool {
+    pub(super) const fn begin_project_closing(&mut self) -> bool {
         if !matches!(self.activity, Activity::Idle | Activity::Closed) {
             return false;
         }
@@ -454,19 +454,19 @@ impl ChatRuntime {
     }
 
     /// Mark the connection closed/reaped (recovery required). This is not busy.
-    pub(super) fn mark_closed(&mut self) {
+    pub(super) const fn mark_closed(&mut self) {
         self.activity = Activity::Closed;
     }
 
     /// Get the current activity (test accessor alias).
     #[cfg(test)]
-    pub(super) fn state(&self) -> Activity {
+    pub(super) const fn state(&self) -> Activity {
         self.activity
     }
 
     /// Get the current operation token, if any.
     #[cfg(test)]
-    pub(super) fn current_token(&self) -> Option<OperationToken> {
+    pub(super) const fn current_token(&self) -> Option<OperationToken> {
         self.current_token
     }
 
@@ -476,7 +476,7 @@ impl ChatRuntime {
     }
 
     /// Retain the typed identity after settlement for Quit/recovery notices.
-    pub(super) fn last_operation_kind(&self) -> Option<OperationKind> {
+    pub(super) const fn last_operation_kind(&self) -> Option<OperationKind> {
         self.last_kind
     }
 
@@ -489,7 +489,7 @@ impl ChatRuntime {
 
     /// True while this chat is being deleted; durable draft snapshots exclude
     /// it until the deletion settles or the chat is removed.
-    pub(super) fn is_deleting(&self) -> bool {
+    pub(super) const fn is_deleting(&self) -> bool {
         matches!(self.activity, Activity::Deleting)
     }
 }

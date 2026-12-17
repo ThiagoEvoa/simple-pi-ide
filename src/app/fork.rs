@@ -266,8 +266,8 @@ impl RootView {
                     chat.title = chat.session.as_ref().and_then(|s| s.session_name.clone());
                     if let Some(session) = &chat.session {
                         let selections = session.selections().clone();
-                        chat.next_model = selections.model.clone();
-                        chat.next_thinking = selections.thinking.clone();
+                        chat.next_model.clone_from(&selections.model);
+                        chat.next_thinking.clone_from(&selections.thinking);
                         chat.record_selections(selections);
                     }
                     chat.messages = history
@@ -298,7 +298,7 @@ impl RootView {
                     && dialog.token == Some(token)
                 {
                     dialog.confirming = false;
-                    dialog.notice = chat.session_notice.clone();
+                    dialog.notice.clone_from(&chat.session_notice);
                     if let ForkGuard::NeedsApproval(cwd) = guard {
                         dialog.warning = Some(cwd);
                     }

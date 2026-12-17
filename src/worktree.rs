@@ -69,7 +69,7 @@ impl WorkingContext {
         Self::isolate(&project, repository, state_dir, &git, root).map_err(Self::setup_error)
     }
 
-    fn shared(path: PathBuf, reason: &'static str) -> Self {
+    const fn shared(path: PathBuf, reason: &'static str) -> Self {
         Self {
             path,
             isolated: false,
@@ -359,7 +359,7 @@ impl<'a> Git<'a> {
                         return String::from_utf8(out).map_err(|e| GitError::Other(e.to_string()));
                     }
                     Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10))
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     result => {
                         return Err(GitError::Other(format!(

@@ -388,19 +388,19 @@ impl Render for NameInput {
             .on_action(cx.listener(|this, _: &Delete, window, cx| this.delete(true, window, cx)))
             .on_action(
                 cx.listener(|this, _: &Left, window, cx| {
-                    this.move_cursor(false, false, window, cx)
+                    this.move_cursor(false, false, window, cx);
                 }),
             )
             .on_action(
                 cx.listener(|this, _: &Right, window, cx| {
-                    this.move_cursor(true, false, window, cx)
+                    this.move_cursor(true, false, window, cx);
                 }),
             )
             .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
-                this.move_cursor(false, true, window, cx)
+                this.move_cursor(false, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
-                this.move_cursor(true, true, window, cx)
+                this.move_cursor(true, true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
                 this.anchor = 0;
@@ -438,7 +438,7 @@ impl Render for NameInput {
                                 style.font(),
                                 style.font_size.to_pixels(window.rem_size()),
                                 style.line_height_in_pixels(window.rem_size()),
-                            ))
+                            ));
                         });
                     },
                     move |bounds, _, window, cx| {

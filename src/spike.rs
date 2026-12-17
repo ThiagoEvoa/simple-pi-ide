@@ -45,7 +45,7 @@ impl Composer {
         }
     }
 
-    pub fn focus_handle(&self) -> &FocusHandle {
+    pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
@@ -136,21 +136,21 @@ impl Transcript {
         }
     }
 
-    pub fn focus_handle(&self) -> &FocusHandle {
+    pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
-    pub fn scroll_handle(&self) -> &ScrollHandle {
+    pub const fn scroll_handle(&self) -> &ScrollHandle {
         &self.scroll_handle
     }
 
     /// Number of received events (read by the scripted checks).
-    pub fn line_count(&self) -> usize {
+    pub const fn line_count(&self) -> usize {
         self.lines.len()
     }
 
     /// Currently selected line index (set by clicking a line).
-    pub fn selected_line(&self) -> Option<usize> {
+    pub const fn selected_line(&self) -> Option<usize> {
         self.selected_line
     }
 
@@ -260,20 +260,20 @@ impl DiffPanel {
         }
     }
 
-    pub fn focus_handle(&self) -> &FocusHandle {
+    pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
-    pub fn old_scroll_handle(&self) -> &ScrollHandle {
+    pub const fn old_scroll_handle(&self) -> &ScrollHandle {
         &self.old_scroll
     }
 
-    pub fn new_scroll_handle(&self) -> &ScrollHandle {
+    pub const fn new_scroll_handle(&self) -> &ScrollHandle {
         &self.new_scroll
     }
 
     /// Number of fixture lines per side (read by the scripted checks).
-    pub fn line_count(&self) -> usize {
+    pub const fn line_count(&self) -> usize {
         self.old_lines.len()
     }
 }
@@ -420,15 +420,15 @@ impl SpikeWorkspace {
         }
     }
 
-    pub fn composer(&self) -> &Entity<Composer> {
+    pub const fn composer(&self) -> &Entity<Composer> {
         &self.composer
     }
 
-    pub fn transcript(&self) -> &Entity<Transcript> {
+    pub const fn transcript(&self) -> &Entity<Transcript> {
         &self.transcript
     }
 
-    pub fn diff(&self) -> &Entity<DiffPanel> {
+    pub const fn diff(&self) -> &Entity<DiffPanel> {
         &self.diff
     }
 
@@ -547,7 +547,7 @@ fn with_debug_selector<T: StatefulInteractiveElement>(
 }
 
 #[cfg(not(test))]
-fn with_debug_selector<T: StatefulInteractiveElement>(
+const fn with_debug_selector<T: StatefulInteractiveElement>(
     element: T,
     _selector: Option<&'static str>,
 ) -> T {
@@ -556,7 +556,7 @@ fn with_debug_selector<T: StatefulInteractiveElement>(
 
 /// Stable debug selectors for the first lines of each region, so the scripted
 /// checks can click/scroll deterministic targets without depending on layout.
-fn line_debug_selector(index: usize) -> Option<&'static str> {
+const fn line_debug_selector(index: usize) -> Option<&'static str> {
     match index {
         0 => Some("spike.transcript.line.0"),
         1 => Some("spike.transcript.line.1"),

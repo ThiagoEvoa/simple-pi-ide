@@ -51,7 +51,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -75,7 +75,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),
@@ -170,7 +170,7 @@ pub struct RpcCommand {
 impl RpcCommand {
     /// A command with no extra fields.
     pub fn new(id: &str, kind: &'static str) -> Self {
-        RpcCommand {
+        Self {
             id: id.to_string(),
             kind,
             fields: None,
@@ -179,7 +179,7 @@ impl RpcCommand {
 
     /// A command carrying extra JSON fields.
     pub fn with_fields(id: &str, kind: &'static str, fields: Value) -> Self {
-        RpcCommand {
+        Self {
             id: id.to_string(),
             kind,
             fields: Some(fields),
@@ -219,7 +219,7 @@ impl RpcSession {
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let process = pi_probe::spawn_jsonl(pi_bin, cwd, &arg_refs, false)?;
-        Ok(RpcSession {
+        Ok(Self {
             process,
             command_timeout,
             error_notes: Vec::new(),

@@ -115,7 +115,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -139,7 +139,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),
@@ -247,7 +247,7 @@ impl RunDriver {
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let process = pi_probe::spawn_jsonl(pi_bin, cwd, &arg_refs, false)?;
-        Ok(RunDriver {
+        Ok(Self {
             process,
             event_labels: Vec::new(),
             records: Vec::new(),
@@ -469,7 +469,7 @@ impl RunDriver {
     }
 
     /// True once an `agent_settled` record has been observed.
-    pub fn settled(&self) -> bool {
+    pub const fn settled(&self) -> bool {
         self.settled_at.is_some()
     }
 
@@ -477,7 +477,7 @@ impl RunDriver {
     /// streamed text or tool execution records. Unlike [`Self::activity_observed`]
     /// this excludes a bare `message_start`, so a stop requested after this
     /// predicate holds is guaranteed to have partial output to retain.
-    pub fn user_output(&self) -> bool {
+    pub const fn user_output(&self) -> bool {
         !self.streamed_text.is_empty() || !self.tool_records.is_empty()
     }
 

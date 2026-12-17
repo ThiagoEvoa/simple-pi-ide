@@ -14,7 +14,7 @@ pub(crate) struct TreeNode {
     /// An honest human-readable line for the entry, derived only from the
     /// entry data Pi reported.
     pub summary: String,
-    pub children: Vec<TreeNode>,
+    pub children: Vec<Self>,
 }
 
 /// The validated tree plus the live current position (`leafId`).
@@ -37,7 +37,7 @@ pub(crate) enum TreeFailure {
 }
 
 impl TreeFailure {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::Unavailable => {
                 "Pi could not answer the read-only session-tree request. Nothing about the session was changed; close and retry, or inspect the session in Pi."
@@ -61,7 +61,7 @@ impl SessionTree {
     }
 
     /// Whether a node forks the history into more than one child branch.
-    pub(crate) fn is_branch(&self, node: &TreeNode) -> bool {
+    pub(crate) const fn is_branch(&self, node: &TreeNode) -> bool {
         node.children.len() > 1
     }
 }

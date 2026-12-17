@@ -141,7 +141,7 @@ impl RootView {
                     dialog.pending = false;
                     dialog.finished = !approval;
                     dialog.warning = approval;
-                    dialog.notice = chat.session_notice.clone();
+                    dialog.notice.clone_from(&chat.session_notice);
                     dialog.input.update(cx, |input, cx| {
                         input.enabled = approval;
                         cx.notify();
