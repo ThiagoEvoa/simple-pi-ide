@@ -106,8 +106,7 @@ impl ScenarioReport {
 pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-004-{prefix}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -711,8 +710,7 @@ pub fn run_settings_scenario(
     let naming_ok = files.len() == 1
         && file_names
             .first()
-            .map(|name| looks_like_session_file_name(name))
-            .unwrap_or(false);
+            .is_some_and(|name| looks_like_session_file_name(name));
     report.check(
         "flat session file stored in --session-dir",
         naming_ok,
@@ -734,18 +732,16 @@ pub fn run_settings_scenario(
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("model_change"));
         report.check(
             "jsonl records model_change",
-            model_change
-                .map(|entry| {
-                    entry.get("provider").and_then(Value::as_str) == Some(provider.as_str())
-                        && entry
-                            .get("modelId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| id == model_id)
-                })
-                .unwrap_or(false),
+            model_change.is_some_and(|entry| {
+                entry.get("provider").and_then(Value::as_str) == Some(provider.as_str())
+                    && entry
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id == model_id)
+            }),
             format!(
                 "model_change entry: {}",
-                truncate(&model_change.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&model_change.map_or_default(Value::to_string), 300)
             ),
         );
         let level_change = entries.iter().rev().find(|entry| {
@@ -753,17 +749,15 @@ pub fn run_settings_scenario(
         });
         report.check(
             "jsonl records thinking_level_change",
-            level_change
-                .map(|entry| {
-                    entry
-                        .get("thinkingLevel")
-                        .and_then(Value::as_str)
-                        .is_some_and(|observed| observed == level)
-                })
-                .unwrap_or(false),
+            level_change.is_some_and(|entry| {
+                entry
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .is_some_and(|observed| observed == level)
+            }),
             format!(
                 "thinking_level_change entry: {}",
-                truncate(&level_change.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&level_change.map_or_default(Value::to_string), 300)
             ),
         );
         // Read the LAST session_info entry, consistent with the adjacent
@@ -775,12 +769,12 @@ pub fn run_settings_scenario(
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("session_info"));
         report.check(
             "jsonl records session_info name",
-            session_info
-                .map(|entry| entry.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                .unwrap_or(false),
+            session_info.is_some_and(|entry| {
+                entry.get("name").and_then(Value::as_str) == Some(name.as_str())
+            }),
             format!(
                 "session_info entry: {}",
-                truncate(&session_info.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&session_info.map_or_default(Value::to_string), 300)
             ),
         );
     }
@@ -836,8 +830,7 @@ pub fn run_roundtrip_scenario(
         "run 1: session created with sessionFile under --session-dir",
         session_file
             .as_ref()
-            .map(|path| path.starts_with(&sessions))
-            .unwrap_or(false),
+            .is_some_and(|path| path.starts_with(&sessions)),
         format!("sessionFile = {session_file:?}, sessionId = {session_id:?}"),
     );
 
@@ -885,8 +878,7 @@ pub fn run_roundtrip_scenario(
                 && set_name.get("success") == Some(&Value::Bool(true))
                 && set_level
                     .as_ref()
-                    .map(|response| response.get("success") == Some(&Value::Bool(true)))
-                    .unwrap_or(false),
+                    .is_some_and(|response| response.get("success") == Some(&Value::Bool(true))),
             format!(
                 "set_model({provider}, {model_id}), set_thinking_level({level:?}), set_session_name({name:?})"
             ),
@@ -962,8 +954,7 @@ pub fn run_roundtrip_scenario(
         "run 2: model persisted across restart",
         model_after
             .as_ref()
-            .map(|expected| state_r.get("model") == Some(expected))
-            .unwrap_or(false),
+            .is_some_and(|expected| state_r.get("model") == Some(expected)),
         format!(
             "run 1 model = {model_after:?}; resumed model = {:?}",
             state_r.get("model")
@@ -971,12 +962,9 @@ pub fn run_roundtrip_scenario(
     );
     report.check(
         "run 2: thinking level persisted across restart",
-        level_after
-            .as_ref()
-            .map(|expected| {
-                state_r.get("thinkingLevel").and_then(Value::as_str) == Some(expected.as_str())
-            })
-            .unwrap_or(false),
+        level_after.as_ref().is_some_and(|expected| {
+            state_r.get("thinkingLevel").and_then(Value::as_str) == Some(expected.as_str())
+        }),
         format!(
             "run 1 level = {level_after:?}; resumed level = {:?}",
             state_r.get("thinkingLevel")
@@ -1176,8 +1164,7 @@ pub fn run_isolation_scenario(
         "A: session stored in the default store",
         session_file
             .as_ref()
-            .map(|path| path.starts_with(&store))
-            .unwrap_or(false),
+            .is_some_and(|path| path.starts_with(&store)),
         format!(
             "sessionFile = {session_file:?}, store = {}",
             store.display()
@@ -1192,8 +1179,7 @@ pub fn run_isolation_scenario(
         "A: default store uses --<encoded-cwd>-- directory naming",
         encoded_name
             .as_deref()
-            .map(|name| name.starts_with("--") && name.ends_with("--"))
-            .unwrap_or(false),
+            .is_some_and(|name| name.starts_with("--") && name.ends_with("--")),
         format!(
             "encoded store dir = {encoded_name:?} (working folder {})",
             work.display()
@@ -1227,8 +1213,7 @@ pub fn run_isolation_scenario(
                 "A: session header cwd is the canonicalized working folder",
                 header_cwd
                     .zip(canonical_work.as_ref())
-                    .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
-                    .unwrap_or(false),
+                    .is_some_and(|(cwd, canonical)| Path::new(cwd) == canonical.as_path()),
                 format!("header cwd = {header_cwd:?}; canonical work = {canonical_work:?}"),
             );
         } else {
@@ -1249,8 +1234,7 @@ pub fn run_isolation_scenario(
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(&repo_root)
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|output| output.status.success());
     if !git_ok {
         report.environment_blocked = true;
         report.notes.push(
@@ -1306,20 +1290,18 @@ pub fn run_isolation_scenario(
         "B: worktree run stores its session in the default store",
         session_file_wt
             .as_ref()
-            .map(|path| path.starts_with(&store))
-            .unwrap_or(false),
+            .is_some_and(|path| path.starts_with(&store)),
         format!("sessionFile = {session_file_wt:?}"),
     );
     report.check(
         "B: worktree gets its own --<encoded-cwd>-- store directory, distinct from the shared folder",
         encoded_wt
             .as_deref()
-            .map(|name| {
+            .is_some_and(|name| {
                 name.starts_with("--")
                     && name.ends_with("--")
                     && Some(name) != encoded_name.as_deref()
-            })
-            .unwrap_or(false),
+            }),
         format!(
             "worktree store dir = {encoded_wt:?}; shared-folder store dir = {encoded_name:?}"
         ),
@@ -1352,8 +1334,7 @@ pub fn run_isolation_scenario(
                 "B: worktree session header cwd is the canonicalized worktree",
                 header_cwd
                     .zip(canonical_worktree.as_ref())
-                    .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
-                    .unwrap_or(false),
+                    .is_some_and(|(cwd, canonical)| Path::new(cwd) == canonical.as_path()),
                 format!("header cwd = {header_cwd:?}; canonical worktree = {canonical_worktree:?}"),
             );
         } else {
@@ -1387,20 +1368,18 @@ pub fn run_isolation_scenario(
 /// Lists the subdirectory names of the session store (best-effort; empty
 /// when the store cannot be read).
 fn list_store_subdirs(store: &Path) -> Vec<String> {
-    std::fs::read_dir(store)
-        .map(|entries| {
-            entries
-                .filter_map(std::result::Result::ok)
-                .filter_map(|entry| {
-                    entry
-                        .file_type()
-                        .ok()
-                        .filter(std::fs::FileType::is_dir)
-                        .map(|_| entry.file_name().to_string_lossy().to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    std::fs::read_dir(store).map_or_default(|entries| {
+        entries
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| {
+                entry
+                    .file_type()
+                    .ok()
+                    .filter(std::fs::FileType::is_dir)
+                    .map(|_| entry.file_name().to_string_lossy().to_string())
+            })
+            .collect()
+    })
 }
 
 /// Removes the probe-created encoded store directory when the baseline

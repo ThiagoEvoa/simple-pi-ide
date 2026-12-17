@@ -129,8 +129,7 @@ pub fn turn_prompt(n: u32) -> String {
 pub fn create_probe_root() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-007-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -164,8 +163,7 @@ fn model_count(models_response: &Value) -> usize {
         Some(Value::Object(map)) => map
             .get("models")
             .and_then(Value::as_array)
-            .map(std::vec::Vec::len)
-            .unwrap_or(0),
+            .map_or(0, std::vec::Vec::len),
         _ => 0,
     }
 }
@@ -339,8 +337,7 @@ pub fn run_owner_detection_scenario(
     let owner_fields = owner_like_fields(&state);
     let state_keys: Vec<String> = state
         .as_object()
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|map| map.keys().cloned().collect());
     report.check(
         "owner-open: get_state exposes no owner/pid/lock field",
         owner_fields.is_empty(),

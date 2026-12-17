@@ -170,8 +170,7 @@ impl ScenarioReport {
 pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-005-{prefix}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -584,9 +583,7 @@ fn labels_documented(labels: &[String]) -> (bool, Vec<String>) {
             None => (label.as_str(), None),
         };
         let top_ok = DOCUMENTED_RPC_RECORDS.contains(&top);
-        let nested_ok = nested
-            .map(|nested| DOCUMENTED_NESTED_EVENTS.contains(&nested))
-            .unwrap_or(true);
+        let nested_ok = nested.map_or(true, |nested| DOCUMENTED_NESTED_EVENTS.contains(&nested));
         if !top_ok || !nested_ok {
             unknown.push(label.clone());
         }
@@ -683,7 +680,7 @@ pub fn run_events_scenario(
                 format!(
                     "toolName = {:?}, args = {}",
                     start.get("toolName").and_then(Value::as_str),
-                    truncate(&args.map(Value::to_string).unwrap_or_default(), 300)
+                    truncate(&args.map_or_default(Value::to_string), 300)
                 ),
             );
         }
@@ -705,7 +702,7 @@ pub fn run_events_scenario(
             format!(
                 "isError = {:?}, result = {}",
                 end.get("isError"),
-                truncate(&result.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&result.map_or_default(Value::to_string), 300)
             ),
         );
     }
@@ -1042,8 +1039,7 @@ pub fn run_isolation_scenario(
             truncate(
                 &start
                     .get("args")
-                    .map(std::string::ToString::to_string)
-                    .unwrap_or_else(|| "<none>".to_string()),
+                    .map_or_else(|| "<none>".to_string(), std::string::ToString::to_string),
                 300
             )
         ));
@@ -1115,8 +1111,7 @@ pub fn run_isolation_scenario(
         "B settled {:.1}s after A's abort was sent",
         run_b
             .settled_at
-            .map(|at| at.duration_since(abort_sent_at).as_secs_f64())
-            .unwrap_or(-1.0)
+            .map_or(-1.0, |at| at.duration_since(abort_sent_at).as_secs_f64())
     ));
 
     let outcome_b = run_b.shutdown()?;
@@ -1252,8 +1247,7 @@ pub fn run_stop_confirm_scenario(
              answers the command",
             truncate(
                 &idle_abort_response
-                    .map(|response| response.to_string())
-                    .unwrap_or_else(|| "<none>".to_string()),
+                    .map_or_else(|| "<none>".to_string(), |response| response.to_string()),
                 200
             ),
             run.settled_count
@@ -1327,10 +1321,7 @@ pub fn run_stop_confirm_scenario(
     let term = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .output();
-    let term_ok = term
-        .as_ref()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+    let term_ok = term.as_ref().is_ok_and(|output| output.status.success());
     let mut exited = false;
     let mut exit_signal = None;
     if term_ok {

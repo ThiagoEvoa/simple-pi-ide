@@ -328,11 +328,12 @@ impl NameInput {
         if !self.enabled {
             return None;
         }
-        let range = range
-            .map(|r| {
+        let range = range.map_or_else(
+            || self.marked.clone().unwrap_or_else(|| self.selection()),
+            |r| {
                 byte_offset_for_utf16(&self.text, r.start)..byte_offset_for_utf16(&self.text, r.end)
-            })
-            .unwrap_or_else(|| self.marked.clone().unwrap_or_else(|| self.selection()));
+            },
+        );
         if range.start > range.end || self.text.get(range.clone()).is_none() {
             return None;
         }

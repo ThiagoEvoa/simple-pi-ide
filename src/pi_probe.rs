@@ -52,8 +52,7 @@ pub fn discover_pi() -> Option<PathBuf> {
         .find(|candidate| {
             candidate
                 .metadata()
-                .map(|m| m.is_file() && is_executable(&m))
-                .unwrap_or(false)
+                .is_ok_and(|m| m.is_file() && is_executable(&m))
         })
 }
 
@@ -656,8 +655,7 @@ pub(crate) fn wait_child_with_timeout(
 pub fn create_disposable_workspace() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-003-probe-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     std::fs::write(

@@ -334,8 +334,7 @@ impl RootView {
             .projects
             .iter()
             .find(|p| p.path == path)
-            .map(|p| p.name.as_str())
-            .unwrap_or("Unavailable project");
+            .map_or("Unavailable project", |p| p.name.as_str());
         format!("Chat {} in {project} ({})", id + 1, path.display())
     }
 
@@ -362,8 +361,7 @@ impl RootView {
                             self.quit_dialog
                                 .as_ref()
                                 .and_then(|dialog| dialog.rejected_project_change.as_deref())
-                                .map(|notice| format!("\n{notice}"))
-                                .unwrap_or_default()
+                                .map_or_default(|notice| format!("\n{notice}"))
                         ))),
                 )
                 .into_any_element();

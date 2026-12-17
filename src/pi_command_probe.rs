@@ -216,8 +216,7 @@ pub fn turn_prompt(n: u32) -> String {
 pub fn create_probe_root() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-006-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -364,8 +363,7 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("models"))
         .and_then(Value::as_array)
-        .map(std::vec::Vec::len)
-        .unwrap_or(0);
+        .map_or(0, std::vec::Vec::len);
     report.check(
         "/model: get_available_models lists models",
         models.get("success") == Some(&Value::Bool(true)) && model_count > 0,
@@ -500,16 +498,14 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("tree"))
         .and_then(Value::as_array)
-        .map(std::vec::Vec::len)
-        .unwrap_or(0);
+        .map_or(0, std::vec::Vec::len);
     let tree_leaf = data_str(&tree, "leafId");
     let entries = session.send(&RpcCommand::new("entries", "get_entries"))?;
     let entry_count = entries
         .get("data")
         .and_then(|d| d.get("entries"))
         .and_then(Value::as_array)
-        .map(std::vec::Vec::len)
-        .unwrap_or(0);
+        .map_or(0, std::vec::Vec::len);
     let entries_leaf = data_str(&entries, "leafId");
     report.check(
         "/tree: get_tree + get_entries read the session tree (navigation is the extension API operation, SPI-044)",
@@ -938,7 +934,7 @@ pub fn run_compact_scenario(
             tokens_before.unwrap_or(0) > 0 && first_kept.is_some() && summary.is_some(),
             format!(
                 "tokensBefore = {tokens_before:?}, firstKeptEntryId = {first_kept:?}, summary chars = {}",
-                summary.as_ref().map(|s| s.chars().count()).unwrap_or(0)
+                summary.as_ref().map_or(0, |s| s.chars().count())
             ),
         );
     } else if compact_error.contains("Nothing to compact") {

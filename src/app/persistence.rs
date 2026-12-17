@@ -143,11 +143,7 @@ impl RootView {
             .saved_sidebar
             .get(project)
             .and_then(|rows| rows.as_ref().ok());
-        let chats = self
-            .chats
-            .get(project)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let chats = self.chats.get(project).map_or_default(Vec::as_slice);
         // Newly created chats stay above saved history, even after a refresh
         // discovers their new Pi history. Imported chats replace catalog rows
         // in place, rather than being promoted into that leading group.

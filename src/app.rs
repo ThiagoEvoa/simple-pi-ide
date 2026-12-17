@@ -202,14 +202,15 @@ const TEXT_QUIET: u32 = 0x006b_7078;
 /// When the home directory cannot be determined, state falls back to a
 /// subdirectory of the system temp directory so the app keeps working.
 fn app_state_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|home| {
+    std::env::var_os("HOME").map_or_else(
+        || std::env::temp_dir().join("simple-pi-ide"),
+        |home| {
             PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
                 .join("simple-pi-ide")
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("simple-pi-ide"))
+        },
+    )
 }
 
 /// The path of the persisted project list inside `state_dir`.
@@ -837,7 +838,7 @@ impl RootView {
     #[allow(clippy::too_many_lines)]
     fn render_model_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let choices = chat.pi_selections.as_ref();
-        let models = choices.map(|c| c.models.clone()).unwrap_or_default();
+        let models = choices.map_or_default(|c| c.models.clone());
         let selected = chat.selected_model();
         // Block wheel hit-testing through the overlay, including at list edges.
         div()
@@ -1181,7 +1182,9 @@ impl RootView {
         else {
             return;
         };
-        let count = chat.thinking_levels().map_or(0, <[std::string::String]>::len);
+        let count = chat
+            .thinking_levels()
+            .map_or(0, <[std::string::String]>::len);
         match key {
             "enter" | "space" if count > 0 => {
                 let index = chat.thinking_cursor.min(count - 1);
@@ -1297,8 +1300,7 @@ impl RootView {
     fn render_composer_controls(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
         let model_label = chat
             .selected_model()
-            .map(super::pi::PiModel::label)
-            .unwrap_or_else(|| "Model…".to_owned());
+            .map_or_else(|| "Model…".to_owned(), super::pi::PiModel::label);
         // Keep the full status text: native tests assert this exact string.
         let thinking_label = chat.thinking_label();
         // Render before the input for keyboard traversal, but align visually
@@ -1380,9 +1382,10 @@ impl RootView {
             ),
             Some(choices) => {
                 let selected = chat.next_model.as_ref().or(choices.model.as_ref());
-                let model = selected
-                    .map(super::pi::PiModel::label)
-                    .unwrap_or_else(|| "none reported by Pi".to_owned());
+                let model = selected.map_or_else(
+                    || "none reported by Pi".to_owned(),
+                    super::pi::PiModel::label,
+                );
                 lines.push(if chat.pi_selection_error.is_some() {
                     format!("Next prompt model unverified: {model}")
                 } else if selected.is_some_and(|m| choices.models.contains(m)) {
@@ -1400,7 +1403,10 @@ impl RootView {
                 }
                 options.push("Available thinking levels (Pi)".to_owned());
                 options.extend(chat.thinking_levels().unwrap_or_default().iter().cloned());
-                if chat.thinking_levels().is_none_or(<[std::string::String]>::is_empty) {
+                if chat
+                    .thinking_levels()
+                    .is_none_or(<[std::string::String]>::is_empty)
+                {
                     options.push("No thinking levels offered by Pi".to_owned());
                 }
             }
@@ -1874,10 +1880,10 @@ impl RootView {
             self.select_group(SidebarGroup::Project(ix), cx);
             return;
         } else {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
+            let name = path.file_name().map_or_else(
+                || path.display().to_string(),
+                |name| name.to_string_lossy().into_owned(),
+            );
             self.discover_sidebar_sessions(path.clone(), cx);
             self.projects.push(Project {
                 path,
@@ -2006,12 +2012,9 @@ impl RootView {
             .clone()
             .unwrap_or_else(|| self.composer_selection.clone());
         let message = self.active_message_mut()?;
-        let replace = range
-            .map(|range| {
-                byte_offset_for_utf16(message, range.start)
-                    ..byte_offset_for_utf16(message, range.end)
-            })
-            .unwrap_or(fallback);
+        let replace = range.map_or(fallback, |range| {
+            byte_offset_for_utf16(message, range.start)..byte_offset_for_utf16(message, range.end)
+        });
         if replace.start > replace.end
             || replace.end > message.len()
             || !message.is_char_boundary(replace.start)
@@ -3711,24 +3714,27 @@ impl RootView {
                         .rounded_bl_sm()
                         .self_start()
                 };
-                row
-                    .child(
-                        div()
-                            .h(px(0.))
-                            .overflow_hidden()
-                            .text_color(rgb(TEXT_SECONDARY))
-                            .child(text!(role_label)),
-                    )
-                    .child(
-                        bubble
-                            .child(div().w_full().min_w_0()
+                row.child(
+                    div()
+                        .h(px(0.))
+                        .overflow_hidden()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!(role_label)),
+                )
+                .child(
+                    bubble
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
                                 .when(collapsible && !expanded, |text| {
-                                    text.max_h(px(COLLAPSE_MAX_TEXT_HEIGHT))
-                                        .overflow_hidden()
+                                    text.max_h(px(COLLAPSE_MAX_TEXT_HEIGHT)).overflow_hidden()
                                 })
-                                .child(text!(value.clone())))
-                            .children(self.text_file_links(chat, value, index, cx))
-                            .when(collapsible, |bubble| bubble.child(
+                                .child(text!(value.clone())),
+                        )
+                        .children(self.text_file_links(chat, value, index, cx))
+                        .when(collapsible, |bubble| {
+                            bubble.child(
                                 div()
                                     .id(format!("message-expand-{index}"))
                                     .debug_selector(move || format!("message-expand-{index}"))
@@ -3740,37 +3746,47 @@ impl RootView {
                                         "Expand message"
                                     })
                                     .aria_expanded(expanded)
-                                    .cursor_pointer().px_1().rounded_sm()
-                                    .text_sm().text_color(rgb(ACCENT_BLUE))
-                                    .tab_index(0).tab_stop(true)
-                                    .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_sm()
+                                    .text_color(rgb(ACCENT_BLUE))
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .focus_visible(|style| {
+                                        style.border_1().border_color(rgb(TEXT_PRIMARY))
+                                    })
                                     .child(text!(if expanded { "Show less" } else { "Show more" }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.toggle_message_expansion(index, cx);
                                     })),
-                            ))
-                            .when_some(
-                                message.sent_at.and_then(timestamps::clock_label),
-                                |bubble, clock| {
-                                    bubble.child(
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .justify_end()
-                                            .text_sm()
-                                            .text_color(rgb(if outgoing {
-                                                TEXT_SECONDARY
-                                            } else {
-                                                TEXT_QUIET
-                                            }))
-                                            .child(text!(clock)),
-                                    )
-                                },
-                            ),
-                    )
+                            )
+                        })
+                        .when_some(
+                            message.sent_at.and_then(timestamps::clock_label),
+                            |bubble, clock| {
+                                bubble.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .justify_end()
+                                        .text_sm()
+                                        .text_color(rgb(if outgoing {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_QUIET
+                                        }))
+                                        .child(text!(clock)),
+                                )
+                            },
+                        ),
+                )
             }
             TranscriptEntry::Tool(tool) => {
-                let details = chat.tool_details.get(&index).filter(|details| details.expanded);
+                let details = chat
+                    .tool_details
+                    .get(&index)
+                    .filter(|details| details.expanded);
                 let expanded = details.is_some();
                 let label = format!(
                     "{} {} tool {}",

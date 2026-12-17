@@ -350,9 +350,9 @@ impl RootView {
                 .and_then(|chats| chats.iter().find(|chat| chat.id == dialog.id))
                 .and_then(|chat| chat.session_notice.as_deref())
                 .filter(|notice| notice.starts_with("Could not save draft deletion."));
-            failure.map(str::to_owned).unwrap_or_else(|| format!(
+            failure.map_or_else(|| format!(
                 "This permanently deletes the unsent draft “{}”. Project files, working folders and saved Pi sessions are not deleted.", dialog.name
-            ))
+            ), str::to_owned)
         };
         let popup = div()
             .w(px(550.))

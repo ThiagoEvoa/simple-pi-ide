@@ -151,7 +151,7 @@ fn summarize(entry: &Value, kind: &str) -> Option<String> {
                 "user" | "assistant" | "custom" => {
                     let body = message
                         .get("content")
-                        .map(|content| match content {
+                        .map_or_default(|content| match content {
                             Value::String(body) => body.clone(),
                             Value::Array(blocks) => blocks
                                 .iter()
@@ -162,8 +162,7 @@ fn summarize(entry: &Value, kind: &str) -> Option<String> {
                                 .collect::<Vec<_>>()
                                 .join(" "),
                             _ => String::new(),
-                        })
-                        .unwrap_or_default();
+                        });
                     let body = body.trim();
                     if body.is_empty() {
                         format!("{role} message")
