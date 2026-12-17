@@ -95,10 +95,10 @@ impl RootView {
         }
         self.chats.iter().any(|(project, chats)| {
             chats.iter().any(|chat| {
-                let matches = match &dialog.key {
-                    Some(key) => chat.history_key.as_ref() == Some(key),
-                    None => project == &dialog.project && chat.id == dialog.id,
-                };
+                let matches = dialog.key.as_ref().map_or_else(
+                    || project == &dialog.project && chat.id == dialog.id,
+                    |key| chat.history_key.as_ref() == Some(key),
+                );
                 matches && chat.is_busy()
             })
         })

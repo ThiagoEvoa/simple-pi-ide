@@ -17,10 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// anything malformed so the transcript simply omits the time.
 pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     let (date, rest) = raw.split_once('T')?;
-    let (time, offset) = match rest.find(['Z', 'z', '+', '-']) {
-        Some(index) => rest.split_at(index),
-        None => (rest, ""),
-    };
+    let (time, offset) = rest
+        .find(['Z', 'z', '+', '-'])
+        .map_or((rest, ""), |index| rest.split_at(index));
 
     let mut date_parts = date.split('-');
     let year: i32 = date_parts.next()?.parse().ok()?;

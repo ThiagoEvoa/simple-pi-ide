@@ -97,13 +97,14 @@ impl PiLaunch {
     }
 
     pub(crate) fn search_path(&self) -> Option<OsString> {
-        match &self.environment {
-            Some(env) => env
-                .iter()
-                .find(|(key, _)| key == "PATH")
-                .map(|(_, value)| value.clone()),
-            None => std::env::var_os("PATH"),
-        }
+        self.environment.as_ref().map_or_else(
+            || std::env::var_os("PATH"),
+            |env| {
+                env.iter()
+                    .find(|(key, _)| key == "PATH")
+                    .map(|(_, value)| value.clone())
+            },
+        )
     }
 
     fn executable(&self) -> Option<PathBuf> {

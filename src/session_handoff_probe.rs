@@ -176,10 +176,8 @@ fn model_count(models_response: &Value) -> usize {
 /// `process`, `owned`). An empty result means `get_state` exposes no
 /// ownership field.
 fn owner_like_fields(state: &Value) -> Vec<String> {
-    match state.as_object() {
-        None => Vec::new(),
-        Some(map) => map
-            .keys()
+    state.as_object().map_or_else(Vec::new, |map| {
+        map.keys()
             .filter(|key| {
                 let lower = key.to_lowercase();
                 lower.contains("owner")
@@ -190,8 +188,8 @@ fn owner_like_fields(state: &Value) -> Vec<String> {
                     || lower.contains("owned")
             })
             .cloned()
-            .collect(),
-    }
+            .collect()
+    })
 }
 
 /// Truncates `text` to `limit` characters for report details.

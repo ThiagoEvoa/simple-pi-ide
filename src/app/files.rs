@@ -703,9 +703,9 @@ impl RootView {
                 .on_action(cx.listener(|this, _: &ToolPageDown, _, cx| this.scroll_file("pagedown", cx)))
                 .on_action(cx.listener(|this, _: &ToolHome, _, cx| this.scroll_file("home", cx)))
                 .on_action(cx.listener(|this, _: &ToolEnd, _, cx| this.scroll_file("end", cx)))
-                .child(match changes {
-                    Some(changes) => changes.render(),
-                    None => div().id("file-contents").child(text!(content)),
-                }.flex_none().debug_selector(|| "file-pane-text".to_owned()))))
+                .child(changes.map_or_else(
+                    || div().id("file-contents").child(text!(content)),
+                    |changes| changes.render(),
+                ).flex_none().debug_selector(|| "file-pane-text".to_owned()))))
     }
 }

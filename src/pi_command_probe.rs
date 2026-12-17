@@ -317,17 +317,17 @@ fn data_bool(response: &Value, key: &str) -> Option<bool> {
 
 /// Truncates `text` to `limit` characters for report details.
 fn truncate_opt(text: Option<&str>, limit: usize) -> String {
-    match text {
-        None => "<none>".to_string(),
-        Some(value) => {
+    text.map_or_else(
+        || "<none>".to_string(),
+        |value| {
             if value.chars().count() <= limit {
                 value.to_string()
             } else {
                 let truncated: String = value.chars().take(limit).collect();
                 format!("{truncated}…")
             }
-        }
-    }
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------

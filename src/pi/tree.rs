@@ -200,14 +200,14 @@ fn summarize(entry: &Value, kind: &str) -> Option<String> {
             Some(name) if !name.is_empty() => truncate(format!("session name: {name}")),
             _ => "session information".to_owned(),
         },
-        "custom" => match entry.get("customType").and_then(Value::as_str) {
-            Some(custom) => truncate(format!("custom entry: {custom}")),
-            None => "custom entry".to_owned(),
-        },
-        "usage" => match entry.get("kind").and_then(Value::as_str) {
-            Some(category) => truncate(format!("usage: {category}")),
-            None => "usage record".to_owned(),
-        },
+        "custom" => entry.get("customType").and_then(Value::as_str).map_or_else(
+            || "custom entry".to_owned(),
+            |custom| truncate(format!("custom entry: {custom}")),
+        ),
+        "usage" => entry.get("kind").and_then(Value::as_str).map_or_else(
+            || "usage record".to_owned(),
+            |category| truncate(format!("usage: {category}")),
+        ),
         other => other.to_owned(),
     })
 }
