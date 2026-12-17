@@ -107,7 +107,7 @@ fn local_time(at: SystemTime) -> Option<libc::tm> {
     };
     let raw = secs as libc::time_t;
     let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    let pointer = unsafe { libc::localtime_r(&raw, &mut local) };
+    let pointer = unsafe { libc::localtime_r(&raw const raw, &raw mut local) };
     (!pointer.is_null()).then_some(local)
 }
 
