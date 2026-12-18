@@ -8,6 +8,7 @@
 //! agent can still read them from disk. The transcript bubble carries only the
 //! compact path summary, never file contents.
 
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 /// Text attachments at most this size are inlined into the sent prompt.
@@ -54,9 +55,24 @@ fn inline_body(path: &Path) -> String {
     if metadata.len() > INLINE_LIMIT_BYTES as u64 {
         return not_included("larger than the inline limit");
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    // Read through a cap: at most one byte past the limit is ever buffered,
+    // so a file growing between this stat and the read can neither be
+    // inlined past the limit nor buffer without bound. Reading the extra
+    // byte makes the growth detectable below.
+    let Ok(mut file) = std::fs::File::open(path) else {
         return not_included("unreadable on disk");
     };
+    let mut bytes = Vec::new();
+    if (&mut file)
+        .take(INLINE_LIMIT_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return not_included("unreadable on disk");
+    }
+    if bytes.len() > INLINE_LIMIT_BYTES {
+        return not_included("larger than the inline limit");
+    }
     String::from_utf8(bytes).map_or_else(
         |_| not_included("binary file"),
         |text| {
@@ -134,6 +150,22 @@ mod tests {
         assert!(prompt.contains("(not included inline: binary file;"));
         assert!(prompt.contains("(not included inline: unreadable or missing on disk;"));
         assert!(!prompt.contains("gone.txt ---\n(not included inline: larger"));
+    }
+
+    #[test]
+    fn a_file_exactly_at_the_inline_limit_is_inlined() {
+        let fixture = Fixture::new();
+        let file = fixture.put("limit.txt", &vec![b'x'; INLINE_LIMIT_BYTES]);
+        let prompt = sent_prompt("", std::slice::from_ref(&file));
+        let header = format!("--- {} ---\n", file.display());
+        assert!(prompt.contains(&header), "the boundary file is inlined");
+        assert!(!prompt.contains("(not included inline:"));
+        // The capped read must not truncate a file that fits the limit; the
+        // body is the full file plus the trailing-newline guard.
+        assert_eq!(
+            prompt.split_once(&header).unwrap().1.len(),
+            INLINE_LIMIT_BYTES + 1
+        );
     }
 
     #[test]

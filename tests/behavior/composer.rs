@@ -1584,6 +1584,32 @@ async fn composer_attach_control_lists_attached_names_and_inlines_content(cx: &m
         "dismissing the list keeps the file attached"
     );
 
+    // The dismissing press must not be consumed: pressing another control —
+    // the editor — both dismisses the list and still reaches that control,
+    // exactly like the settings pickers' outside handler.
+    vctx.simulate_click(indicator.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let editor = vctx.debug_bounds("composer-text-area").unwrap();
+    vctx.simulate_click(editor.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("attached-files-list").is_none(),
+        "a press on the editor dismisses the pinned list"
+    );
+    vctx.simulate_input("x");
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        read_a11y_texts(cx, entity)
+            .iter()
+            .any(|text| text.contains('x') && text.contains("Keep this retry")),
+        "outside dismissal does not consume the click; the editor still receives it"
+    );
+    // Restore the exact draft for the phases below.
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("Keep this retry draft");
+    settle_for_a11y(cx, &mut vctx);
+    assert_composer_text_and_caret(cx, &mut vctx, &window, "Keep this retry draft", 21);
+
     // The row's close control removes the attachment from the next prompt;
     // with the last file gone the indicator disappears too.
     vctx.simulate_mouse_move(indicator.center(), None, gpui::Modifiers::none());
@@ -1643,6 +1669,54 @@ async fn composer_attach_control_lists_attached_names_and_inlines_content(cx: &m
     assert!(
         vctx.debug_bounds("attached-files-indicator").is_none(),
         "the dispatched turn consumes its attachments"
+    );
+
+    // Tab order survives attachments (SPI-014): with a file attached, one
+    // Tab from the focused editor reaches Send — not the attach control,
+    // which stays a later tab stop — and Space dispatches that keyboard
+    // turn with its attachment inlined.
+    let editor = vctx.debug_bounds("composer-text-area").unwrap();
+    vctx.simulate_click(editor.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("cmd-a");
+    vctx.simulate_input("Keyboard tab turn");
+    settle_for_a11y(cx, &mut vctx);
+    let attach_control = vctx
+        .debug_bounds("attach-files")
+        .expect("the attach control persists");
+    vctx.simulate_click(attach_control.center(), gpui::Modifiers::none());
+    cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("attached-files-indicator").is_some(),
+        "the file is attached before the keyboard turn"
+    );
+    // Focus the editor itself so the Tab below starts from the composer.
+    vctx.simulate_click(editor.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    vctx.simulate_keystrokes("tab space");
+    settle_for_a11y(cx, &mut vctx);
+    let second_inbox: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("inbox.json"))
+            .expect("the keyboard turn delivers the prompt"),
+    )
+    .unwrap();
+    let second_message = second_inbox["message"].as_str().unwrap();
+    assert!(
+        second_message.starts_with("Keyboard tab turn\n\n[Attached files]\n"),
+        "one Tab from the composer reaches Send while a file is attached: {second_message:?}"
+    );
+    assert!(
+        second_message.contains(&format!("--- {} ---\n", file.display())),
+        "the keyboard-initiated turn inlines its attachment: {second_message:?}"
+    );
+    assert!(
+        second_message.ends_with("attachment marker 漢\n"),
+        "the keyboard-initiated turn keeps readable content: {second_message:?}"
+    );
+    assert!(
+        vctx.debug_bounds("attached-files-indicator").is_none(),
+        "the keyboard turn consumes its attachments"
     );
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }

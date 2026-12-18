@@ -2870,9 +2870,9 @@ impl RootView {
                         }
                         // Re-offer the attachments this turn consumed unless a
                         // newer attachment already occupies their slots.
-                        for path in attachments {
-                            if !chat.attachments.contains(&path) {
-                                chat.attachments.push(path);
+                        for attachment_path in attachments {
+                            if !chat.attachments.contains(&attachment_path) {
+                                chat.attachments.push(attachment_path);
                             }
                         }
                         if restored {
