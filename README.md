@@ -8,7 +8,7 @@ A lightweight desktop interface for <a href="https://pi.dev">Pi</a>, built with
 · <a href="#build-from-source"><b>Build from source</b></a><br>
 <sub>Choose how to install. Both options use your existing Pi setup.</sub></p>
 
-<p align="center"><img src="docs/app.png" width="960" alt="Simple Pi IDE on macOS, showing the project and chat sidebar, a new chat workspace, and the message composer with model and thinking controls."></p>
+<p align="center"><img src="docs/app.png" width="960" alt="Simple Pi IDE on macOS, showing the Chat and Projects sidebar, a conversation with a streamed reply, and the message composer with model and thinking controls."></p>
 
 Simple Pi IDE brings your projects and Pi conversations into one native macOS
 window. Add a project, start a chat, and work with Pi without switching between
