@@ -210,9 +210,7 @@ impl RootView {
         if count == 0 {
             return;
         }
-        dialog.cursor = (dialog.cursor as isize)
-            .saturating_add(delta)
-            .clamp(0, count as isize - 1) as usize;
+        dialog.cursor = dialog.cursor.saturating_add_signed(delta).min(count - 1);
         cx.notify();
     }
 
@@ -223,6 +221,10 @@ impl RootView {
         }
     }
 
+    // GPUI element tree for the file tree; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
+    // GPUI indentation is in f32 pixels; extreme tree depths may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     pub(super) fn render_tree(
         &self,
         window: &mut Window,
@@ -289,12 +291,12 @@ impl RootView {
                             .pr_2()
                             .py_1()
                             .bg(if selected {
-                                rgb(0x33465e)
+                                rgb(0x0033_465e)
                             } else {
-                                rgb(0x26272b)
+                                rgb(0x0026_272b)
                             })
                             .when(selected, |d| {
-                                d.border_l_2().border_color(rgb(0x6c8cff))
+                                d.border_l_2().border_color(rgb(0x006c_8cff))
                             })
                             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(text!(format!("{prefix}{}", node.summary)))
@@ -325,7 +327,7 @@ impl RootView {
             }
         };
         div().size_full().flex().flex_col().justify_center().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("tree-dialog").role(gpui::Role::Dialog).aria_label("History tree")
             .aria_description("Mapped to Pi's validated session tree. Distinguishes the current position from branches; confirming uses Pi's supported navigation operation.")
             .track_focus(&dialog.focus).tab_group()
@@ -346,7 +348,7 @@ impl RootView {
             .child(text!("History tree"))
             .child(body)
             .child(div().id("close-tree").role(gpui::Role::Button).aria_label("Close history tree")
-                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x454851))
+                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x0045_4851))
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .child(text!("Close")).debug_selector(|| "close-tree".to_owned())
                 .cursor_pointer()
@@ -358,5 +360,5 @@ impl RootView {
 }
 
 fn is_branch(tree: &SessionTree) -> bool {
-    tree.nodes.iter().any(|node| tree.is_branch(node))
+    tree.nodes.iter().any(crate::pi::TreeNode::is_branch)
 }

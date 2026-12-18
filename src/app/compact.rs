@@ -100,7 +100,7 @@ impl RootView {
         });
         let checks = self.pi_checks.clone();
         let task = cx.background_spawn(async move {
-            chat_runtime::compact_session(session, &instructions, checks, approved, &cwd)
+            chat_runtime::compact_session(session, &instructions, &checks, approved, &cwd)
         });
         cx.spawn(async move |this, cx| {
             let (mut session, outcome) = task.await;
@@ -129,8 +129,8 @@ impl RootView {
                     )),
                     CompactOutcome::Failed(failure) => {
                         let notice = match failure {
-                            CompactFailure::Rejected(notice) => notice,
-                            CompactFailure::Unconfirmed(notice) => notice,
+                            CompactFailure::Rejected(notice)
+                            | CompactFailure::Unconfirmed(notice) => notice,
                         };
                         Some(notice.to_owned())
                     }
@@ -141,7 +141,7 @@ impl RootView {
                     dialog.pending = false;
                     dialog.finished = !approval;
                     dialog.warning = approval;
-                    dialog.notice = chat.session_notice.clone();
+                    dialog.notice.clone_from(&chat.session_notice);
                     dialog.input.update(cx, |input, cx| {
                         input.enabled = approval;
                         cx.notify();
@@ -172,7 +172,7 @@ impl RootView {
         }
         let can_confirm = !dialog.pending && !dialog.finished && !dialog.warning;
         div().id("compact-dialog").role(gpui::Role::Dialog).aria_label("Compact Pi session")
-            .size_full().flex().flex_col().justify_center().gap_3().p_4().bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .size_full().flex().flex_col().justify_center().gap_3().p_4().bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .track_focus(&dialog.focus).tab_group()
             .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
             .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
@@ -198,14 +198,14 @@ impl RootView {
                     })))))
             .child(div().flex().gap_3()
                 .when(can_confirm, |d| d.child(div().id("confirm-compact").debug_selector(|| "confirm-compact".to_owned()).role(gpui::Role::Button).aria_label("Compact session now")
-                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x454851)).focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x0045_4851)).focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                     .child(text!("Compact session now"))
                     .on_click(cx.listener(|this, _, _, cx| this.confirm_compact(false, cx)))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
                         if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.confirm_compact(false, cx); cx.stop_propagation(); }
                     }))))
                 .when(!dialog.pending, |d| d.child(div().id("close-compact").debug_selector(|| "close-compact".to_owned()).role(gpui::Role::Button).aria_label("Close compaction")
-                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x454851)).focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
+                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x0045_4851)).focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                     .child(text!("Close compaction"))
                     .on_click(cx.listener(|this, _, window, cx| this.close_compact(window, cx)))
                     .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {

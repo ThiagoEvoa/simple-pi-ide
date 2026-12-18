@@ -31,7 +31,7 @@ use simple_pi_ide::app;
 #[gpui::test]
 async fn spi040_slash_keyboard_cancel_reopen_activate_once_without_prompt(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     vctx.simulate_keystrokes("cmd-a");
@@ -100,7 +100,7 @@ async fn spi040_filter_unavailable_unsupported_and_dismissed_commands_never_send
     cx: &mut TestAppContext,
 ) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     for input in ["/resume", "/new extra", "/unsupported", "/", "/new"] {
@@ -164,7 +164,7 @@ async fn spi040_filter_unavailable_unsupported_and_dismissed_commands_never_send
 #[gpui::test]
 async fn spi040_browsing_wraps_scrolls_and_dismissal_stays_with_its_chat(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     vctx.simulate_keystrokes("cmd-a");
@@ -426,7 +426,7 @@ async fn spi042_new_uses_selected_project_and_allocates_one_unsent_worktree(
 ) {
     let fixture = DisposableFixture::create();
     let head = dirty_git_fixture(&fixture);
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     let original = effective_path(cx, &window);
@@ -661,11 +661,7 @@ async fn spi043_slash_session_actions_without_open_session_are_honest_notices(
             {"type":"text", "text":"SPI043 saved answer"}
         ]}}),
     ];
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
     let records = fixture.root().join("state/session-associations");
     std::fs::create_dir_all(&records).unwrap();
     std::fs::write(
@@ -1079,7 +1075,7 @@ async fn spi045_assert_second_row_fork(cx: &mut TestAppContext, keys: Option<&st
     assert_eq!(files.len(), 2);
     let fork = files.iter().find(|p| **p != history).unwrap();
     let fork_before_send = std::fs::read(fork).unwrap();
-    let fork_text = String::from_utf8(fork_before_send.clone()).unwrap();
+    let fork_text = String::from_utf8(fork_before_send).unwrap();
     let header: serde_json::Value =
         serde_json::from_str(fork_text.lines().next().unwrap()).unwrap();
     assert_ne!(header["id"], "00000000-0000-4000-8000-000000000031");
@@ -1318,11 +1314,7 @@ async fn spi045_fork_keeps_existing_effective_cwd_different_from_project(cx: &mu
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     entries[0]["cwd"] = serde_json::json!(cwd);
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
     let id = entries[0]["id"].as_str().unwrap();
     let bindings = fixture.root().join("state/session-associations");
     std::fs::create_dir_all(&bindings).unwrap();
@@ -1380,13 +1372,14 @@ async fn spi045_fork_keeps_existing_effective_cwd_different_from_project(cx: &mu
 async fn spi045_long_fork_selector_keeps_keyboard_selection_and_cancel_visible(
     cx: &mut TestAppContext,
 ) {
+    use std::io::Write;
+
     let fixture = DisposableFixture::create();
     let history = install_spi045_history(&fixture);
     let mut extra = std::fs::OpenOptions::new()
         .append(true)
         .open(&history)
         .unwrap();
-    use std::io::Write;
     for index in 2..80 {
         writeln!(
             extra,

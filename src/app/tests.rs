@@ -10,7 +10,7 @@ use std::os::unix::fs::PermissionsExt;
 pub(super) mod support;
 use support::DisposableFixture;
 
-fn settle(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+fn settle(cx: &TestAppContext, vctx: &mut VisualTestContext) {
     cx.run_until_parked();
     vctx.simulate_accessibility_activation();
     cx.run_until_parked();
@@ -320,7 +320,10 @@ async fn settings_picker_wheel_does_not_scroll_chat_behind_it(cx: &mut TestAppCo
             "opening a picker must show the top of the list, even when the selected option is near the end"
         );
 
-        for delta in [100., -10000., -100., 50., 10000., 100.] {
+        for (event_index, delta) in [100., -10000., -100., 50., 10000., 100.]
+            .into_iter()
+            .enumerate()
+        {
             vctx.simulate_event(wheel(wheel_position, delta));
             settle(cx, &mut vctx);
             let after = vctx.debug_bounds("transcript-message-0").unwrap();
@@ -328,7 +331,7 @@ async fn settings_picker_wheel_does_not_scroll_chat_behind_it(cx: &mut TestAppCo
                 after.origin, history.origin,
                 "scroll leaked behind picker (model={model_picker}, choices={choice_count}, delta={delta})"
             );
-            if choice_count == 30 && delta == -10000. {
+            if choice_count == 30 && event_index == 1 {
                 assert!(
                     vctx.debug_bounds(option).unwrap().top() < first.top(),
                     "the popup itself must still scroll"
@@ -454,13 +457,14 @@ async fn opening_saved_sessions_preserves_sidebar_order(cx: &mut TestAppContext)
             window
                 .update(cx, |root, window, cx| {
                     root.import_resumed(
-                        project.clone(),
+                        &project,
                         crate::pi::ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
                             saved: saved[row_index].clone(),
-                            history: vec![(
-                                "Pi".into(),
-                                TranscriptEntry::Text("Saved answer".into()),
-                            )],
+                            history: vec![crate::pi::HistoryMessage {
+                                role: "Pi".into(),
+                                timestamp: None,
+                                entry: TranscriptEntry::Text("Saved answer".into()),
+                            }],
                         })),
                         window,
                         cx,
@@ -536,16 +540,15 @@ async fn loaded_session_opens_at_last_message_and_allows_scrolling_up(cx: &mut T
             let outcome = crate::pi::ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
                 saved,
                 history: (0..60)
-                    .map(|i| {
-                        (
-                            "Pi".into(),
-                            TranscriptEntry::Text(format!("Saved message {i}")),
-                        )
+                    .map(|i| crate::pi::HistoryMessage {
+                        role: "Pi".into(),
+                        timestamp: None,
+                        entry: TranscriptEntry::Text(format!("Saved message {i}")),
                     })
                     .collect(),
             }));
             root.import_resumed(
-                fixture.project_dir().canonicalize().unwrap(),
+                &fixture.project_dir().canonicalize().unwrap(),
                 outcome,
                 window,
                 cx,

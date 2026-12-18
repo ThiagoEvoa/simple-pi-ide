@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ALLOCATION: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) struct WorkingContext {
+pub struct WorkingContext {
     pub path: PathBuf,
     pub isolated: bool,
     /// SPI-032: the saved working folder no longer exists. History stays
@@ -37,7 +37,7 @@ impl WorkingContext {
         let mut repository = None;
         for ancestor in project.ancestors() {
             match std::fs::symlink_metadata(ancestor.join(".git")) {
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
                 Err(error) => {
                     return Err(format!(
                         "Could not inspect this project's Git metadata. No prompt was sent; your draft is unchanged. Check folder permissions and retry working context.\n{error}"
@@ -66,10 +66,10 @@ impl WorkingContext {
             }
             Err(error) => return Err(Self::setup_error(error)),
         };
-        Self::isolate(&project, repository, state_dir, &git, root).map_err(Self::setup_error)
+        Self::isolate(&project, repository, state_dir, &git, &root).map_err(Self::setup_error)
     }
 
-    fn shared(path: PathBuf, reason: &'static str) -> Self {
+    const fn shared(path: PathBuf, reason: &'static str) -> Self {
         Self {
             path,
             isolated: false,
@@ -86,12 +86,16 @@ impl WorkingContext {
         )
     }
 
+    // Worktree isolation sequence (root, state, Git steps) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
+    // `HEAD^{commit}` is Git revision syntax, not a Rust formatting placeholder.
+    #[allow(clippy::literal_string_with_formatting_args)]
     fn isolate(
         project: &Path,
         repository: &Path,
         state_dir: &Path,
         git: &Git<'_>,
-        root: String,
+        root: &str,
     ) -> Result<Self, String> {
         let root = Path::new(
             root.strip_suffix('\n')
@@ -166,7 +170,7 @@ impl WorkingContext {
             ));
             match std::fs::create_dir(&path) {
                 Ok(()) => break path,
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(e) => return Err(e.to_string()),
             }
         };
@@ -265,7 +269,7 @@ impl<'a> Git<'a> {
     /// Only a failed native lookup with a definitively empty search establishes
     /// missing Git. An existing (even dangling) candidate, inaccessible entry,
     /// broken interpreter or unknown native default must fail closed instead.
-    fn launch_error(&self, error: std::io::Error) -> GitError {
+    fn launch_error(&self, error: &std::io::Error) -> GitError {
         if error.kind() == std::io::ErrorKind::NotFound
             && let Some(path) = &self.path
             && std::env::split_paths(path).all(|dir| {
@@ -284,6 +288,8 @@ impl<'a> Git<'a> {
         self.run_with_limit(project, args, 64 * 1024)
     }
 
+    // Collect environment keys before mutating `command`; its iterator borrows the command.
+    #[allow(clippy::needless_collect)]
     fn run_with_limit(
         &self,
         project: &Path,
@@ -329,7 +335,7 @@ impl<'a> Git<'a> {
                 command.env_remove(key);
             }
         }
-        let mut child = command.spawn().map_err(|error| self.launch_error(error))?;
+        let mut child = command.spawn().map_err(|error| self.launch_error(&error))?;
         let mut stdout = child.stdout.take().expect("piped stdout");
         let mut stderr = child.stderr.take().expect("piped stderr");
         let mut out = Vec::new();
@@ -357,7 +363,7 @@ impl<'a> Git<'a> {
                         return String::from_utf8(out).map_err(|e| GitError::Other(e.to_string()));
                     }
                     Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(10))
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     result => {
                         return Err(GitError::Other(format!(
@@ -389,7 +395,7 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> std::io::R
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
         }
     }
@@ -399,14 +405,14 @@ fn drain(pipe: &mut impl Read, output: &mut Vec<u8>, limit: usize) -> std::io::R
 /// A pinned, applicable commit and its optional file contents. An absent file
 /// is new relative to HEAD, including an untracked file or a staged addition.
 /// No commit/repository/tool availability must never imply a new file.
-pub(crate) struct HeadFile {
+pub struct HeadFile {
     pub head: String,
     pub text: Option<String>,
 }
 
 /// Read an immutable HEAD blob from the resolved file's own checkout, not the
 /// app cwd, the parent project's HEAD, or either index diff.
-pub(crate) fn head_file(
+pub fn head_file(
     path: &Path,
     tools_base: &Path,
     launch: &PiLaunch,
@@ -470,8 +476,9 @@ pub(crate) fn head_file(
     if size > limit {
         return Err("The HEAD baseline exceeds the read-only pane's 4 MiB limit.".into());
     }
+    let output_limit = usize::try_from(limit).map_err(|_| "Cannot represent HEAD blob limit.")?;
     let text = git
-        .run_with_limit(directory, &["cat-file", "blob", blob], limit as usize)
+        .run_with_limit(directory, &["cat-file", "blob", blob], output_limit)
         .map_err(|e| e.to_string())?;
     if text.len() as u64 != size {
         return Err("Cannot read the complete HEAD baseline.".into());

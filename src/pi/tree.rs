@@ -6,7 +6,7 @@ use serde_json::Value;
 
 /// One node of Pi's validated session tree.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct TreeNode {
+pub struct TreeNode {
     pub id: String,
     pub parent_id: Option<String>,
     /// The entry type as Pi reports it (`message`, `model_change`, ...).
@@ -14,20 +14,20 @@ pub(crate) struct TreeNode {
     /// An honest human-readable line for the entry, derived only from the
     /// entry data Pi reported.
     pub summary: String,
-    pub children: Vec<TreeNode>,
+    pub children: Vec<Self>,
 }
 
 /// The validated tree plus the live current position (`leafId`).
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct SessionTree {
+pub struct SessionTree {
     pub leaf_id: Option<String>,
     pub nodes: Vec<TreeNode>,
 }
 
 /// SPI-044: honest outcomes for tree reads and navigation confirmation.
 /// None of them change the session or its history.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum TreeFailure {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TreeFailure {
     /// A read-only RPC failed or answered with a shape that was not parsed.
     Unavailable,
     /// The supported navigation operation was not available in this launch.
@@ -37,7 +37,7 @@ pub(crate) enum TreeFailure {
 }
 
 impl TreeFailure {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::Unavailable => {
                 "Pi could not answer the read-only session-tree request. Nothing about the session was changed; close and retry, or inspect the session in Pi."
@@ -59,10 +59,12 @@ impl SessionTree {
         flatten(&self.nodes, 0, &mut rows);
         rows
     }
+}
 
-    /// Whether a node forks the history into more than one child branch.
-    pub(crate) fn is_branch(&self, node: &TreeNode) -> bool {
-        node.children.len() > 1
+impl TreeNode {
+    /// Whether this node forks the history into more than one child branch.
+    pub(crate) const fn is_branch(&self) -> bool {
+        self.children.len() > 1
     }
 }
 
@@ -75,7 +77,7 @@ fn flatten<'a>(nodes: &'a [TreeNode], depth: usize, rows: &mut Vec<(usize, &'a T
 
 /// Parse a verified `get_tree` response payload. A malformed or missing shape
 /// is an honest failure, never a guessed tree.
-pub(crate) fn parse_tree(data: &Value) -> Result<SessionTree, ()> {
+pub fn parse_tree(data: &Value) -> Result<SessionTree, ()> {
     let leaf_id = data
         .get("leafId")
         .and_then(|leaf| leaf.as_str())
@@ -151,7 +153,7 @@ fn summarize(entry: &Value, kind: &str) -> Option<String> {
                 "user" | "assistant" | "custom" => {
                     let body = message
                         .get("content")
-                        .map(|content| match content {
+                        .map_or_default(|content| match content {
                             Value::String(body) => body.clone(),
                             Value::Array(blocks) => blocks
                                 .iter()
@@ -162,8 +164,7 @@ fn summarize(entry: &Value, kind: &str) -> Option<String> {
                                 .collect::<Vec<_>>()
                                 .join(" "),
                             _ => String::new(),
-                        })
-                        .unwrap_or_default();
+                        });
                     let body = body.trim();
                     if body.is_empty() {
                         format!("{role} message")
@@ -201,14 +202,14 @@ fn summarize(entry: &Value, kind: &str) -> Option<String> {
             Some(name) if !name.is_empty() => truncate(format!("session name: {name}")),
             _ => "session information".to_owned(),
         },
-        "custom" => match entry.get("customType").and_then(Value::as_str) {
-            Some(custom) => truncate(format!("custom entry: {custom}")),
-            None => "custom entry".to_owned(),
-        },
-        "usage" => match entry.get("kind").and_then(Value::as_str) {
-            Some(category) => truncate(format!("usage: {category}")),
-            None => "usage record".to_owned(),
-        },
+        "custom" => entry.get("customType").and_then(Value::as_str).map_or_else(
+            || "custom entry".to_owned(),
+            |custom| truncate(format!("custom entry: {custom}")),
+        ),
+        "usage" => entry.get("kind").and_then(Value::as_str).map_or_else(
+            || "usage record".to_owned(),
+            |category| truncate(format!("usage: {category}")),
+        ),
         other => other.to_owned(),
     })
 }
@@ -246,17 +247,14 @@ mod tests {
         let root = &tree.nodes[0];
         assert_eq!(root.id, "a1");
         assert_eq!(root.parent_id, None);
-        assert!(
-            tree.is_branch(root),
-            "a node forking two children is a branch"
-        );
+        assert!(root.is_branch(), "a node forking two children is a branch");
         assert_eq!(root.summary, "user: first question");
         let rows = tree.rows();
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[1].0, 1);
         assert_eq!(rows[2].0, 1);
         assert_eq!(rows[2].1.summary, "user: branched question");
-        assert!(!tree.is_branch(rows[1].1), "a single child is not a fork");
+        assert!(!rows[1].1.is_branch(), "a single child is not a fork");
     }
 
     #[test]
@@ -264,7 +262,7 @@ mod tests {
         // A null leafId is a valid empty session position.
         let empty = parse_tree(&json!({"leafId": null, "tree": []})).expect("empty parses");
         assert_eq!(empty.leaf_id, None);
-        assert!(empty.nodes.is_empty());
+        assert_eq!(empty.nodes, [] as [TreeNode; 0]);
         // A missing tree or a broken node is not guessed into a view.
         assert!(parse_tree(&json!({"leafId": "a1"})).is_err());
         assert!(parse_tree(&json!({"tree": [{"children": []}]})).is_err());

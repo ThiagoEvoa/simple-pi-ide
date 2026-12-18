@@ -1,4 +1,4 @@
-//! pi_connection capability scenarios — SPI-063 module split of tests/behavior.rs.
+//! `pi_connection` capability scenarios — SPI-063 module split of tests/behavior.rs.
 //!
 //! Test names keep their pre-split names; the module path is added
 //! by the entry point's `mod` declaration.
@@ -119,8 +119,11 @@ async fn spi057_first_connection_retry_waits_for_discarded_writer(cx: &mut TestA
                 ),
             );
         }
-        script.push_str(&format!(
-            r#"
+        {
+            use std::fmt::Write as _;
+            write!(
+                &mut script,
+                r"
 import socket
 with socket.socket() as barrier:
     barrier.settimeout(5)
@@ -128,9 +131,11 @@ with socket.socket() as barrier:
     barrier.sendall(b'E')
     assert barrier.recv(1) == b'G'
     barrier.sendall(b'X')
-"#,
-            port = listener.local_addr().unwrap().port()
-        ));
+",
+                port = listener.local_addr().unwrap().port()
+            )
+            .expect("writing to a String cannot fail");
+        }
         std::fs::write(&executable, script).unwrap();
         // Queue Send without automatically draining its background tasks.
         vctx.update(|window, cx| {
@@ -417,9 +422,9 @@ async fn spi014_actual_pi_without_credentials_respects_trust_and_retains_draft(
     std::fs::create_dir_all(&extensions).unwrap();
     std::fs::write(
         extensions.join("trust-canary.js"),
-        r#"import fs from 'node:fs';
+        r"import fs from 'node:fs';
 export default function () { fs.writeFileSync('UNTRUSTED_EXTENSION_EXECUTED', 'unsafe'); }
-"#,
+",
     )
     .unwrap();
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;

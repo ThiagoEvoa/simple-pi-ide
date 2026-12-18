@@ -61,6 +61,8 @@ impl RootView {
         }
     }
 
+    // GPUI scroll offsets are f32 pixels; extremely large choice indices may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     pub(super) fn slash_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -108,6 +110,8 @@ impl RootView {
         cx.notify();
     }
 
+    // Slash activation revalidates chat/context/run state before acting, kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn activate_slash(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
@@ -280,12 +284,12 @@ impl RootView {
                 // unwired-command pattern: the command draft and chooser stay
                 // visible with the notice, and a command draft can never be
                 // sent.
-                chat.slash.notice = Some(if !session_ready {
+                chat.slash.notice = Some(if session_ready {
+                    "Clone is unavailable: this session has no populated history to clone. Open or resume a populated saved session first. Nothing was sent.".to_owned()
+                } else {
                     format!(
                         "{command} is unavailable: this chat has no open Pi session to act on. Open or resume a saved session first. Nothing was sent."
                     )
-                } else {
-                    "Clone is unavailable: this session has no populated history to clone. Open or resume a populated saved session first. Nothing was sent.".to_owned()
                 });
                 cx.notify();
             }
@@ -342,7 +346,7 @@ impl RootView {
         cx.notify();
     }
 
-    pub(super) fn render_slash(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_slash(chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let open = chat.slash.open(&chat.message);
         let matches = Chooser::matches(&chat.message);
         div().flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
@@ -358,7 +362,7 @@ impl RootView {
                     .aria_description("Exactly twelve built-ins. Keyboard focus stays in the message composer. Command drafts are never sent to Pi.")
                     .debug_selector(|| "slash-chooser".to_owned())
                     .track_scroll(&chat.slash.scroll).max_h(px(112.)).overflow_y_scroll()
-                    .flex().flex_col().bg(rgb(0x24252a)).border_1().border_color(rgb(0x44464d))
+                    .flex().flex_col().bg(rgb(0x0024_252a)).border_1().border_color(rgb(0x0044_464d))
                     .when(matches.is_empty(), |view| view.child(text!("No matching built-in. Unsupported commands are not executed or sent.")))
                     .children(matches.into_iter().enumerate().map(|(cursor, index)| {
                         let (command, description) = COMMANDS[index];
@@ -367,7 +371,7 @@ impl RootView {
                             .aria_label(label.clone())
                             .debug_selector(move || format!("slash-option-{index}"))
                             .h(px(28.)).flex_none().cursor_pointer().px_2()
-                            .when(cursor == chat.slash.cursor, |view| view.bg(rgb(0x365782)))
+                            .when(cursor == chat.slash.cursor, |view| view.bg(rgb(0x0036_5782)))
                             .child(text!(label))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.activate_slash(index, window, cx);

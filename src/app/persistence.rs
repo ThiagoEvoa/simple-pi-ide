@@ -47,7 +47,9 @@ impl RootView {
             .load(std::sync::atomic::Ordering::Acquire)
     }
 
-    pub(super) fn restore_drafts(&mut self, cx: &mut Context<Self>) {
+    // Debug path formatting preserves quoting and escapes in existing failure diagnostics.
+    #[allow(clippy::unnecessary_debug_formatting)]
+    pub(super) fn restore_drafts(&mut self, cx: &Context<Self>) {
         let file = self.state_dir.join("drafts.json");
         let rows = match local_state::load_drafts(&file) {
             Ok(rows) => rows,
@@ -67,7 +69,7 @@ impl RootView {
             self.next_chat_id += 1;
             let mut chat = Chat::empty(id, cx);
             chat.preview_pending = false;
-            chat.message = row.message.into();
+            chat.message = row.message;
             chat.title = row.title;
             if let Some(path) = row.cwd.map(PathBuf::from) {
                 chat.working_context = Some(Ok(WorkingContext {
@@ -95,7 +97,7 @@ impl RootView {
                     chat.id,
                     StoredDraft {
                         project: project.to_string_lossy().into_owned(),
-                        message: chat.message.to_string(),
+                        message: chat.message.clone(),
                         title: chat.title.clone(),
                         cwd: chat
                             .working_context
@@ -120,7 +122,7 @@ impl RootView {
         self.draft_bytes.writer.submit(self.draft_snapshot())
     }
 
-    pub(super) fn discover_sidebar_sessions(&mut self, project: PathBuf, cx: &mut Context<Self>) {
+    pub(super) fn discover_sidebar_sessions(&self, project: PathBuf, cx: &Context<Self>) {
         let launch = self.pi_launch.clone();
         let state = self.state_dir.clone();
         let checks = self.pi_checks.clone();
@@ -143,11 +145,7 @@ impl RootView {
             .saved_sidebar
             .get(project)
             .and_then(|rows| rows.as_ref().ok());
-        let chats = self
-            .chats
-            .get(project)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
+        let chats = self.chats.get(project).map_or_default(Vec::as_slice);
         // Newly created chats stay above saved history, even after a refresh
         // discovers their new Pi history. Imported chats replace catalog rows
         // in place, rather than being promoted into that leading group.

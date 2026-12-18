@@ -58,13 +58,14 @@ use crate::pi::{
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
 use gpui::{
-    App, Bounds, Context, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
+    App, Bounds, Context, Div, ElementId, ElementInputHandler, EntityInputHandler, FocusHandle,
     Focusable, PathPromptOptions, Render, SharedString, TitlebarOptions, UTF16Selection, Window,
     WindowBounds, WindowOptions, canvas, div, prelude::*, px, rgb, size, text,
 };
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 use unicode_segmentation::UnicodeSegmentation;
 
 // GPUI supplies text insertion, but editing/selection commands belong to the
@@ -72,48 +73,91 @@ use unicode_segmentation::UnicodeSegmentation;
 gpui::actions!(
     composer,
     [
+        #[derive(Eq)]
         Backspace,
+        #[derive(Eq)]
         Delete,
+        #[derive(Eq)]
         Left,
+        #[derive(Eq)]
         Right,
+        #[derive(Eq)]
         SelectLeft,
+        #[derive(Eq)]
         SelectRight,
+        #[derive(Eq)]
         SelectAll,
+        #[derive(Eq)]
         HoldDraft,
+        #[derive(Eq)]
         SendPrompt,
+        #[derive(Eq)]
         InsertNewline,
+        #[derive(Eq)]
         CopyDraft,
+        #[derive(Eq)]
         CutDraft,
+        #[derive(Eq)]
         PasteDraft,
+        #[derive(Eq)]
         Up,
+        #[derive(Eq)]
         Down,
+        #[derive(Eq)]
         SelectUp,
+        #[derive(Eq)]
         SelectDown,
+        #[derive(Eq)]
         SlashUp,
+        #[derive(Eq)]
         SlashDown,
+        #[derive(Eq)]
         SlashHome,
+        #[derive(Eq)]
         SlashEnd,
+        #[derive(Eq)]
         SlashActivate,
+        #[derive(Eq)]
         SlashDismiss,
+        #[derive(Eq)]
         SlashOpen,
+        #[derive(Eq)]
         InspectPiChoices,
+        #[derive(Eq)]
         CancelSettingsPicker,
+        #[derive(Eq)]
         PickerConfirm,
+        #[derive(Eq)]
         PickerUp,
+        #[derive(Eq)]
         PickerDown,
+        #[derive(Eq)]
         PickerHome,
+        #[derive(Eq)]
         PickerEnd,
+        #[derive(Eq)]
         StopRun,
+        #[derive(Eq)]
         FocusNext,
+        #[derive(Eq)]
         FocusPrevious,
+        #[derive(Eq)]
         ToolUp,
+        #[derive(Eq)]
         ToolDown,
+        #[derive(Eq)]
         ToolLeft,
+        #[derive(Eq)]
         ToolRight,
+        #[derive(Eq)]
         ToolPageUp,
+        #[derive(Eq)]
         ToolPageDown,
+        #[derive(Eq)]
         ToolHome,
+        #[derive(Eq)]
         ToolEnd,
+        #[derive(Eq)]
         CloseFilePane
     ]
 );
@@ -130,6 +174,7 @@ mod resume;
 mod session_info;
 mod slash;
 mod state_writer;
+mod timestamps;
 mod trash;
 mod tree;
 use quit::{Quit, QuitDialog};
@@ -142,7 +187,13 @@ pub fn install_native_quit_handler(cx: &App) {
 }
 
 // Keep session discovery available without a redundant sidebar entry.
-gpui::actions!(sessions, [BrowseSavedSessions]);
+gpui::actions!(
+    sessions,
+    [
+        #[derive(Eq)]
+        BrowseSavedSessions
+    ]
+);
 
 struct ComposerKeyBindings;
 impl gpui::Global for ComposerKeyBindings {}
@@ -180,17 +231,17 @@ const PENCIL_ICON_SVG: &[u8] = include_bytes!("../assets/pencil.svg");
 
 // Current dark-shell palette. GPUI itself supplies no application theme;
 // required labels must not fall back to its default black foreground.
-const TEXT_PRIMARY: u32 = 0xd7dade;
-const TEXT_SECONDARY: u32 = 0x9ca0a8;
+const TEXT_PRIMARY: u32 = 0x00d7_dade;
+const TEXT_SECONDARY: u32 = 0x009c_a0a8;
 /// Shared by the focused chat composer and active sidebar session.
-const ACCENT_BLUE: u32 = 0x4f8cff;
-/// Dimmer than TEXT_SECONDARY: marks a control that is present but currently
+const ACCENT_BLUE: u32 = 0x004f_8cff;
+/// Dimmer than `TEXT_SECONDARY`: marks a control that is present but currently
 /// unavailable (e.g. Rename/Delete on an unsent chat).
-const TEXT_DISABLED: u32 = 0x62666e;
-/// Quieter than TEXT_SECONDARY: transient guidance and status hints (e.g. the
+const TEXT_DISABLED: u32 = 0x0062_666e;
+/// Quieter than `TEXT_SECONDARY`: transient guidance and status hints (e.g. the
 /// sidebar's " · Running…" indicator) that must stay readable without drawing
 /// the eye.
-const TEXT_QUIET: u32 = 0x6b7078;
+const TEXT_QUIET: u32 = 0x006b_7078;
 
 /// The app-local state directory (SPI-010).
 ///
@@ -200,14 +251,15 @@ const TEXT_QUIET: u32 = 0x6b7078;
 /// When the home directory cannot be determined, state falls back to a
 /// subdirectory of the system temp directory so the app keeps working.
 fn app_state_dir() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(|home| {
+    std::env::var_os("HOME").map_or_else(
+        || std::env::temp_dir().join("simple-pi-ide"),
+        |home| {
             PathBuf::from(home)
                 .join("Library")
                 .join("Application Support")
                 .join("simple-pi-ide")
-        })
-        .unwrap_or_else(|| std::env::temp_dir().join("simple-pi-ide"))
+        },
+    )
 }
 
 /// The path of the persisted project list inside `state_dir`.
@@ -248,12 +300,14 @@ pub struct Project {
 
 impl Project {
     /// The project's directory.
+    #[must_use]
     pub fn path(&self) -> &Path {
         &self.path
     }
 
     /// The project's display name (the directory's basename).
-    pub fn name(&self) -> &SharedString {
+    #[must_use]
+    pub const fn name(&self) -> &SharedString {
         &self.name
     }
 
@@ -262,6 +316,7 @@ impl Project {
     /// This is checked against the filesystem whenever the view renders so a
     /// directory moved while the app is open cannot remain launchable based
     /// on stale availability state.
+    #[must_use]
     pub fn is_available(&self) -> bool {
         self.path.is_absolute() && self.path.is_dir()
     }
@@ -289,6 +344,9 @@ impl std::fmt::Display for SidebarGroup {
 /// (`state_dir`) and restored on launch (SPI-010). The selection is runtime
 /// state: a restored list is shown with nothing selected, and launching
 /// never reopens a selected chat.
+// These flags track independent UI, restore, and shutdown conditions; collapsing them into
+// a single state machine would change established lifecycle behavior.
+#[allow(clippy::struct_excessive_bools)]
 pub struct RootView {
     projects: Vec<Project>,
     // Latch failed/incompatible startup loads until restart; a repaired file
@@ -346,9 +404,12 @@ pub struct RootView {
 
 /// Runtime chat and Pi conversation. Activity/transcript state belongs here,
 /// never to the selected view. Detached Send tasks capture (project path, chat
-/// id, turn_serial), so navigation only changes which transcript is rendered.
+/// id, `turn_serial`), so navigation only changes which transcript is rendered.
 /// Isolated context metadata is durable; saved sessions and chat restoration
 /// remain separate responsibilities.
+// Independent chat capabilities and outcomes can coexist; `chat_runtime` names the
+// authoritative activity contract distinctly from the surrounding transcript state.
+#[allow(clippy::struct_excessive_bools, clippy::struct_field_names)]
 struct Chat {
     id: u64,
     message: String,
@@ -404,6 +465,9 @@ struct Chat {
     messages: Vec<ChatMessage>,
     transcript_scroll: gpui::ScrollHandle,
     tool_details: HashMap<usize, ToolDetails>,
+    // Indices of text messages the reader chose to expand past the collapsed
+    // height cap; absent from the set means collapsed (or not collapsible).
+    expanded_messages: HashSet<usize>,
     files: files::Files,
     run_error: Option<TurnError>,
     completed_pi: bool,
@@ -434,7 +498,36 @@ struct ToolDetails {
 struct ChatMessage {
     entry: TranscriptEntry,
     role: String,
+    // The send instant driving the in-bubble clock; None when a restored
+    // record carries no usable timestamp.
+    sent_at: Option<SystemTime>,
 }
+
+impl ChatMessage {
+    /// `WhatsApp` alignment: user-authored messages — including one whose
+    /// acceptance never confirmed — render on the right; Pi renders left.
+    fn is_outgoing(&self) -> bool {
+        self.role == "You" || self.role.starts_with("Not sent")
+    }
+
+    /// A text bubble grows a shrink/expand toggle when it is long enough
+    /// that the collapsed height cap would clip it: more than a handful of
+    /// lines, or a wall of text that wraps past the cap at the bubble's
+    /// 640px width. Short messages never grow a toggle.
+    fn is_collapsible_text(&self) -> bool {
+        let TranscriptEntry::Text(value) = &self.entry else {
+            return false;
+        };
+        value.lines().count() > COLLAPSE_LINE_THRESHOLD
+            || value.chars().count() > COLLAPSE_CHAR_THRESHOLD
+    }
+}
+
+/// Collapsed text bubbles cap their text at `COLLAPSE_MAX_TEXT_HEIGHT`; the
+/// shrink/expand toggle only appears on messages longer than these limits.
+const COLLAPSE_MAX_TEXT_HEIGHT: f32 = 132.;
+const COLLAPSE_LINE_THRESHOLD: usize = 6;
+const COLLAPSE_CHAR_THRESHOLD: usize = 400;
 
 impl Chat {
     /// The chat name rendered in the sidebar and the chat header. Both must
@@ -454,8 +547,8 @@ impl Chat {
         })
     }
 
-    fn empty(id: u64, cx: &mut Context<RootView>) -> Self {
-        Chat {
+    fn empty(id: u64, cx: &Context<RootView>) -> Self {
+        Self {
             id,
             message: String::new(),
             slash: slash::Chooser::default(),
@@ -493,6 +586,7 @@ impl Chat {
             messages: Vec::new(),
             transcript_scroll: gpui::ScrollHandle::new(),
             tool_details: HashMap::new(),
+            expanded_messages: HashSet::new(),
             files: files::Files::new(),
             run_error: None,
             completed_pi: false,
@@ -507,7 +601,7 @@ impl Chat {
     /// SPI-056: the authoritative activity contract is the only busy source.
     /// Preparing/Running/Stopping/Operation/Deleting/ProjectClosing are busy;
     /// Idle and Closed are not.
-    fn is_busy(&self) -> bool {
+    const fn is_busy(&self) -> bool {
         self.chat_runtime.activity().is_active()
     }
 
@@ -652,6 +746,7 @@ impl Chat {
                         )
                     },
                 ),
+                sent_at: Some(SystemTime::now()),
                 entry,
             }));
     }
@@ -703,8 +798,7 @@ impl RootView {
     /// Send control at the card's bottom-right. Stop mouse propagation so
     /// clicking it never moves the caret in the text area.
     fn render_composer_footer(
-        &self,
-        cx: &mut Context<Self>,
+        cx: &Context<Self>,
         can_send: bool,
         send_label: &'static str,
         activity_reason: Option<&'static str>,
@@ -720,8 +814,8 @@ impl RootView {
                 .aria_description(activity_reason.unwrap_or(if can_send { "Send this message to Pi in this chat's effective working folder" } else { "Unavailable: write a message in an available project and wait for Pi to finish" }))
                 .flex_none().size(px(28.)).rounded_full()
                 .flex().items_center().justify_center()
-                .bg(if can_send { rgb(0x3d6fe0) } else { rgb(0x3a3c42) })
-                .text_color(rgb(0xf2f3f5))
+                .bg(if can_send { rgb(0x003d_6fe0) } else { rgb(0x003a_3c42) })
+                .text_color(rgb(0x00f2_f3f5))
                 .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .when(stop_control.is_none(), |view| view.child(text!("↑")))
                 .when_some(stop_control, |view, (enabled, description)| view.child(
@@ -751,12 +845,7 @@ impl RootView {
                     }))))
     }
 
-    fn render_model_trigger(
-        &self,
-        chat: &Chat,
-        cx: &mut Context<Self>,
-        label: &str,
-    ) -> impl IntoElement {
+    fn render_model_trigger(chat: &Chat, cx: &Context<Self>, label: &str) -> impl IntoElement {
         let expanded = chat.model_picker_expanded;
         div()
             .id("choose-next-model")
@@ -770,9 +859,9 @@ impl RootView {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x2f3138))
+            .bg(rgb(0x002f_3138))
             .text_color(rgb(TEXT_SECONDARY))
-            .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
+            .hover(|s| s.bg(rgb(0x003a_3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
             .debug_selector(|| "choose-next-model".to_owned())
@@ -794,9 +883,11 @@ impl RootView {
             }))
     }
 
-    fn render_model_picker_popup(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    // GPUI element tree for the model picker popup; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
+    fn render_model_picker_popup(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let choices = chat.pi_selections.as_ref();
-        let models = choices.map(|c| c.models.clone()).unwrap_or_default();
+        let models = choices.map_or_default(|c| c.models.clone());
         let selected = chat.selected_model();
         // Block wheel hit-testing through the overlay, including at list edges.
         div()
@@ -822,10 +913,10 @@ impl RootView {
             .flex()
             .flex_col()
             .py_1()
-            .bg(rgb(0x1b1c20))
+            .bg(rgb(0x001b_1c20))
             .rounded_lg()
             .border_1()
-            .border_color(rgb(0x3a3d44))
+            .border_color(rgb(0x003a_3d44))
             .shadow_lg()
             .debug_selector(|| "model-picker".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
@@ -846,27 +937,25 @@ impl RootView {
             )
             .key_context("SettingsPicker")
             .on_action(cx.listener(|this, _: &PickerConfirm, window, cx| {
-                this.model_picker_key("enter", window, cx)
+                this.model_picker_key("enter", window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &PickerUp, window, cx| {
-                    this.model_picker_key("up", window, cx)
-                }),
-            )
+            .on_action(cx.listener(|this, _: &PickerUp, window, cx| {
+                this.model_picker_key("up", window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PickerDown, window, cx| {
-                this.model_picker_key("down", window, cx)
+                this.model_picker_key("down", window, cx);
             }))
             .on_action(cx.listener(|this, _: &PickerHome, window, cx| {
-                this.model_picker_key("home", window, cx)
+                this.model_picker_key("home", window, cx);
             }))
             .on_action(cx.listener(|this, _: &PickerEnd, window, cx| {
-                this.model_picker_key("end", window, cx)
+                this.model_picker_key("end", window, cx);
             }))
             .on_action(cx.listener(|this, _: &CancelSettingsPicker, window, cx| {
-                this.finish_settings_picker(false, window, cx)
+                this.finish_settings_picker(false, window, cx);
             }))
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                this.model_picker_key(&event.keystroke.key, window, cx)
+                this.model_picker_key(&event.keystroke.key, window, cx);
             }))
             .when(models.is_empty(), |view| {
                 view.child(text!(
@@ -880,7 +969,7 @@ impl RootView {
                     .px_3()
                     .py_1()
                     .text_sm()
-                    .text_color(rgb(0x8b8f98))
+                    .text_color(rgb(0x008b_8f98))
                     .child(text!("Select model")),
             )
             .children(models.into_iter().enumerate().map(|(index, model)| {
@@ -898,7 +987,7 @@ impl RootView {
                     .items_center()
                     .justify_between()
                     .gap_2()
-                    .when(index == chat.model_cursor, |s| s.bg(rgb(0x365782)))
+                    .when(index == chat.model_cursor, |s| s.bg(rgb(0x0036_5782)))
                     .child(text!(label))
                     .when(is_selected, |s| s.child(text!("✓")))
                     .debug_selector(move || format!("model-option-{index}"))
@@ -952,6 +1041,8 @@ impl RootView {
         }
     }
 
+    // GPUI scroll offsets are f32 pixels; large model indices may lose subpixel precision.
+    #[allow(clippy::cast_precision_loss)]
     fn model_picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -991,12 +1082,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn render_thinking_trigger(
-        &self,
-        chat: &Chat,
-        cx: &mut Context<Self>,
-        label: &str,
-    ) -> impl IntoElement {
+    fn render_thinking_trigger(chat: &Chat, cx: &Context<Self>, label: &str) -> impl IntoElement {
         let expanded = chat.thinking_picker_expanded;
         div()
             .id("choose-next-thinking")
@@ -1010,9 +1096,9 @@ impl RootView {
             .px_2()
             .py_1()
             .rounded_md()
-            .bg(rgb(0x2f3138))
+            .bg(rgb(0x002f_3138))
             .text_color(rgb(TEXT_SECONDARY))
-            .hover(|s| s.bg(rgb(0x3a3d44)).text_color(rgb(TEXT_PRIMARY)))
+            .hover(|s| s.bg(rgb(0x003a_3d44)).text_color(rgb(TEXT_PRIMARY)))
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
             .child(text!(label))
             .debug_selector(|| "choose-next-thinking".to_owned())
@@ -1034,11 +1120,7 @@ impl RootView {
             }))
     }
 
-    fn render_thinking_picker_popup(
-        &self,
-        chat: &Chat,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    fn render_thinking_picker_popup(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let levels = chat.thinking_levels().unwrap_or_default().to_vec();
         let selected = chat.selected_thinking();
         // Short lists and scroll boundaries must not pass wheel input to chat.
@@ -1052,7 +1134,7 @@ impl RootView {
             .mb(self.composer_scroll.bounds().size.height + px(24.))
             .w(px(280.)).max_h(px(224.)).overflow_y_scroll()
             .flex().flex_col().py_1()
-            .bg(rgb(0x1b1c20)).rounded_lg().border_1().border_color(rgb(0x3a3d44))
+            .bg(rgb(0x001b_1c20)).rounded_lg().border_1().border_color(rgb(0x003a_3d44))
             .shadow_lg()
             .debug_selector(|| "thinking-picker".to_owned())
             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
@@ -1076,14 +1158,14 @@ impl RootView {
             } else {
                 "No verified thinking choices for this model. Retry Send or choose an available model. No replacement was selected by the IDE."
             })))
-            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x8b8f98)).child(text!("Select thinking")))
+            .child(div().flex_none().h(px(28.)).px_3().py_1().text_sm().text_color(rgb(0x008b_8f98)).child(text!("Select thinking")))
             .children(levels.into_iter().enumerate().map(|(index, level)| {
                 let is_selected = selected.is_some_and(|selected| selected == level);
                 div().id(format!("thinking-option-{index}")).role(gpui::Role::Button)
                     .aria_label(format!("Use thinking {level} for next prompt"))
                     .cursor_pointer().h(px(28.)).flex_none().px_3()
                     .flex().items_center().justify_between().gap_2()
-                    .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x365782)))
+                    .when(index == chat.thinking_cursor, |s| s.bg(rgb(0x0036_5782)))
                     .child(text!(level))
                     .when(is_selected, |s| s.child(text!("✓")))
                     .debug_selector(move || format!("thinking-option-{index}"))
@@ -1131,6 +1213,8 @@ impl RootView {
         }
     }
 
+    // GPUI scroll offsets are f32 pixels; large choice indices may lose subpixel precision.
+    #[allow(clippy::cast_precision_loss)]
     fn thinking_picker_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -1142,7 +1226,9 @@ impl RootView {
         else {
             return;
         };
-        let count = chat.thinking_levels().map_or(0, |levels| levels.len());
+        let count = chat
+            .thinking_levels()
+            .map_or(0, <[std::string::String]>::len);
         match key {
             "enter" | "space" if count > 0 => {
                 let index = chat.thinking_cursor.min(count - 1);
@@ -1151,7 +1237,7 @@ impl RootView {
                 return;
             }
             "down" => {
-                chat.thinking_cursor = (chat.thinking_cursor + 1).min(count.saturating_sub(1))
+                chat.thinking_cursor = (chat.thinking_cursor + 1).min(count.saturating_sub(1));
             }
             "up" => chat.thinking_cursor = chat.thinking_cursor.saturating_sub(1),
             "home" => chat.thinking_cursor = 0,
@@ -1174,7 +1260,7 @@ impl RootView {
 
     /// One preview at a time per chat; rapid model choices coalesce to the
     /// latest intent. Results never overwrite thinking intent or active labels.
-    fn inspect_next_thinking(&mut self, cx: &mut Context<Self>) {
+    fn inspect_next_thinking(&mut self, cx: &Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
         };
@@ -1255,11 +1341,10 @@ impl RootView {
         .detach();
     }
 
-    fn render_composer_controls(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_composer_controls(&self, chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let model_label = chat
             .selected_model()
-            .map(|model| model.label())
-            .unwrap_or_else(|| "Model…".to_owned());
+            .map_or_else(|| "Model…".to_owned(), super::pi::PiModel::label);
         // Keep the full status text: native tests assert this exact string.
         let thinking_label = chat.thinking_label();
         // Render before the input for keyboard traversal, but align visually
@@ -1287,7 +1372,7 @@ impl RootView {
                         gpui::MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
-                    .child(self.render_model_trigger(chat, cx, &model_label))
+                    .child(Self::render_model_trigger(chat, cx, &model_label))
                     .when(chat.model_picker_expanded, |view| {
                         view.child(self.render_model_picker_popup(chat, cx))
                     }),
@@ -1304,14 +1389,14 @@ impl RootView {
                         gpui::MouseButton::Left,
                         cx.listener(|_, _, _, cx| cx.stop_propagation()),
                     )
-                    .child(self.render_thinking_trigger(chat, cx, &thinking_label))
+                    .child(Self::render_thinking_trigger(chat, cx, &thinking_label))
                     .when(chat.thinking_picker_expanded, |view| {
                         view.child(self.render_thinking_picker_popup(chat, cx))
                     }),
             )
     }
 
-    fn render_pi_selections(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_pi_selections(chat: &Chat, cx: &Context<Self>) -> impl IntoElement {
         let mut lines = Vec::new();
         let mut options = Vec::new();
         if let Some(error) = chat.pi_selection_error {
@@ -1341,9 +1426,10 @@ impl RootView {
             ),
             Some(choices) => {
                 let selected = chat.next_model.as_ref().or(choices.model.as_ref());
-                let model = selected
-                    .map(|m| m.label())
-                    .unwrap_or_else(|| "none reported by Pi".to_owned());
+                let model = selected.map_or_else(
+                    || "none reported by Pi".to_owned(),
+                    super::pi::PiModel::label,
+                );
                 lines.push(if chat.pi_selection_error.is_some() {
                     format!("Next prompt model unverified: {model}")
                 } else if selected.is_some_and(|m| choices.models.contains(m)) {
@@ -1355,13 +1441,16 @@ impl RootView {
                     options.push("Pi's reported selection is not offered. No replacement was selected by the IDE. Configure an available model/thinking level in Pi, then open a new chat or retry Send. Your draft is unchanged.".to_owned());
                 }
                 options.push("Available models (Pi)".to_owned());
-                options.extend(choices.models.iter().map(|m| m.label()));
+                options.extend(choices.models.iter().map(super::pi::PiModel::label));
                 if choices.models.is_empty() {
                     options.push("No models offered by Pi".to_owned());
                 }
                 options.push("Available thinking levels (Pi)".to_owned());
                 options.extend(chat.thinking_levels().unwrap_or_default().iter().cloned());
-                if chat.thinking_levels().is_none_or(|l| l.is_empty()) {
+                if chat
+                    .thinking_levels()
+                    .is_none_or(<[std::string::String]>::is_empty)
+                {
                     options.push("No thinking levels offered by Pi".to_owned());
                 }
             }
@@ -1370,7 +1459,7 @@ impl RootView {
         div().id("composer-pi-selections").role(gpui::Role::Group)
             .aria_label("Composer Pi selections").flex_none().w_full().text_sm().text_color(rgb(TEXT_PRIMARY))
             .when(!expanded && chat.pi_selection_error.is_none() && chat.thinking_error.is_none()
-                && chat.pi_selections.as_ref().is_some_and(|choices| choices.available())
+                && chat.pi_selections.as_ref().is_some_and(super::pi::PiSelections::available)
                 && chat.thinking_levels().is_some_and(|levels| levels.iter().any(|level| Some(level.as_str()) == chat.selected_thinking())),
                 |view| view.h(px(0.)).overflow_hidden())
             .child(div().flex().flex_wrap().gap_1().items_center()
@@ -1399,12 +1488,7 @@ impl RootView {
     /// A root view whose project list is loaded from `state_dir`.
     ///
     /// The restored list is shown with nothing selected (SPI-010).
-    fn new(
-        state_dir: PathBuf,
-        pi_launch: PiLaunch,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Self {
+    fn new(state_dir: PathBuf, pi_launch: PiLaunch, window: &Window, cx: &Context<Self>) -> Self {
         let (projects, project_restore_failed, project_load_warning) = load_projects(&state_dir);
         // Resolve only the app-state directory here. A missing Chat working
         // folder must not be recreated by merely reopening saved drafts.
@@ -1504,7 +1588,6 @@ impl RootView {
             .sidebar_groups()
             .filter(|(_, p)| p.is_available())
             .map(|(_, p)| p.path.clone())
-            .collect::<Vec<_>>()
         {
             view.discover_sidebar_sessions(project, cx);
         }
@@ -1512,11 +1595,13 @@ impl RootView {
     }
     /// The projects added through the folder picker, in the order they were
     /// added.
+    #[must_use]
     pub fn projects(&self) -> &[Project] {
         &self.projects
     }
 
     /// The selected user project, or `None` for standalone Chat/no selection.
+    #[must_use]
     pub fn selected_project(&self) -> Option<&Project> {
         match self.selected {
             Some(SidebarGroup::Project(ix)) => self.projects.get(ix),
@@ -1556,7 +1641,7 @@ impl RootView {
             .map(|(group, _)| group)
     }
 
-    fn prepare_working_context(&mut self, path: PathBuf, id: u64, cx: &mut Context<Self>) {
+    fn prepare_working_context(&self, path: PathBuf, id: u64, cx: &Context<Self>) {
         let owner = path.clone();
         let state_dir = self.state_dir.clone();
         let launch = self.pi_launch.clone();
@@ -1578,7 +1663,7 @@ impl RootView {
                 WorkingContext::create(&owner, &state_dir, &launch)
             }
         });
-        let owner = path.clone();
+        let owner = path;
         cx.spawn(async move |this, cx| {
             let context = prepare.await;
             let effective = context.as_ref().ok().map(|context| context.path.clone());
@@ -1600,20 +1685,14 @@ impl RootView {
             });
             if let Some(effective) = effective {
                 let _ = this.update(cx, |this, cx| {
-                    this.inspect_pi_defaults(owner, id, effective, cx)
+                    this.inspect_pi_defaults(owner, id, effective, cx);
                 });
             }
         })
         .detach();
     }
 
-    fn inspect_pi_defaults(
-        &mut self,
-        path: PathBuf,
-        id: u64,
-        cwd: PathBuf,
-        cx: &mut Context<Self>,
-    ) {
+    fn inspect_pi_defaults(&self, path: PathBuf, id: u64, cwd: PathBuf, cx: &Context<Self>) {
         let launch = self.pi_launch.clone();
         let checks = self.pi_checks.clone();
         let inspect = cx.background_spawn(async move { launch.inspect(&cwd, &checks) });
@@ -1653,7 +1732,7 @@ impl RootView {
         }
     }
 
-    fn scroll_pi_choices(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn scroll_pi_choices(&self, key: &str, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -1832,20 +1911,19 @@ impl RootView {
             // re-picking A restores its selected chat, not its newest chat.
             self.select_group(SidebarGroup::Project(ix), cx);
             return;
-        } else {
-            let name = path
-                .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.display().to_string());
-            self.discover_sidebar_sessions(path.clone(), cx);
-            self.projects.push(Project {
-                path,
-                name: name.into(),
-            });
-            self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
-            self.selected_chat = None;
-            let _ = self.save_project_metadata(cx);
         }
+        let name = path.file_name().map_or_else(
+            || path.display().to_string(),
+            |name| name.to_string_lossy().into_owned(),
+        );
+        self.discover_sidebar_sessions(path.clone(), cx);
+        self.projects.push(Project {
+            path,
+            name: name.into(),
+        });
+        self.selected = Some(SidebarGroup::Project(self.projects.len() - 1));
+        self.selected_chat = None;
+        let _ = self.save_project_metadata(cx);
         self.reset_composer_selection();
         cx.notify();
     }
@@ -1965,12 +2043,9 @@ impl RootView {
             .clone()
             .unwrap_or_else(|| self.composer_selection.clone());
         let message = self.active_message_mut()?;
-        let replace = range
-            .map(|range| {
-                byte_offset_for_utf16(message, range.start)
-                    ..byte_offset_for_utf16(message, range.end)
-            })
-            .unwrap_or(fallback);
+        let replace = range.map_or(fallback, |range| {
+            byte_offset_for_utf16(message, range.start)..byte_offset_for_utf16(message, range.end)
+        });
         if replace.start > replace.end
             || replace.end > message.len()
             || !message.is_char_boundary(replace.start)
@@ -1985,7 +2060,7 @@ impl RootView {
         Some(replace.start..replace.start + replacement.len())
     }
 
-    fn composer_cursor(&self) -> usize {
+    const fn composer_cursor(&self) -> usize {
         if self.composer_selection_reversed {
             self.composer_selection.start
         } else {
@@ -2018,7 +2093,7 @@ impl RootView {
         &mut self,
         right: bool,
         extend: bool,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some(message) = self.active_message() else {
@@ -2048,7 +2123,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn copy_draft(&self, cx: &mut Context<Self>) {
+    fn copy_draft(&self, cx: &Context<Self>) {
         if !self.composer_selection.is_empty()
             && let Some(message) = self.active_message()
             && let Some(selected) = message.get(self.composer_selection.clone())
@@ -2057,11 +2132,13 @@ impl RootView {
         }
     }
 
+    // GPUI line metrics are f32 pixels; extremely large wrap counts may lose precision.
+    #[allow(clippy::cast_precision_loss)]
     fn move_composer_vertical(
         &mut self,
         down: bool,
         extend: bool,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
@@ -2137,7 +2214,7 @@ impl RootView {
         self.replace_text_in_range(None, "", window, cx);
     }
 
-    fn select_all_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn select_all_composer(&mut self, window: &Window, cx: &mut Context<Self>) {
         if let Some(message) = self.active_message() {
             self.composer_selection = 0..message.len();
             self.composer_selection_reversed = false;
@@ -2152,7 +2229,9 @@ impl RootView {
     /// visible: shape the text the same way `composer_index_for_point` does,
     /// then convert the caret from content space into the scroll-adjusted
     /// viewport that `composer_scroll` tracks.
-    fn ensure_composer_caret_visible(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    // GPUI line metrics are f32 pixels; extremely large wrap counts may lose precision.
+    #[allow(clippy::cast_precision_loss)]
+    fn ensure_composer_caret_visible(&self, window: &Window, cx: &mut Context<Self>) {
         let Some((bounds, font, font_size, line_height)) = self.composer_layout.clone() else {
             return;
         };
@@ -2282,6 +2361,8 @@ impl RootView {
         }
     }
 
+    // Send-submission sequence (pending-send, worktree, run handoff) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn submit_send(&mut self, approved: Option<PendingSend>, cx: &mut Context<Self>) {
         let Some((path, id)) = self.selected_chat.clone() else {
             return;
@@ -2358,7 +2439,7 @@ impl RootView {
                                         prompt,
                                         model,
                                         thinking,
-                                    })
+                                    });
                                 }
                                 Err(error) => chat.readiness = Some(error),
                                 Ok(Some(_)) => unreachable!(),
@@ -2443,9 +2524,9 @@ impl RootView {
                         .chats
                         .get_mut(&path)
                         .and_then(|chats| chats.iter_mut().find(|chat| chat.id == id))?;
-                    chat.history_key = session.history_key.clone();
+                    chat.history_key.clone_from(&session.history_key);
                     if session.session_name.is_some() {
-                        chat.title = session.session_name.clone();
+                        chat.title.clone_from(&session.session_name);
                     }
                     this.cache_drafts();
                     let chat = this.chats.get_mut(&path)?.iter_mut().find(|c| c.id == id)?;
@@ -2472,8 +2553,9 @@ impl RootView {
                         cx.notify();
                         return None;
                     }
-                    chat.response_model = session.selections().model.clone();
-                    chat.response_thinking = session.selections().thinking.clone();
+                    chat.response_model.clone_from(&session.selections().model);
+                    chat.response_thinking
+                        .clone_from(&session.selections().thinking);
                     // Nothing can change the activity while Preparing, so this
                     // always succeeds; the generation identifies the run for
                     // stale-completion checks at settlement.
@@ -2490,6 +2572,7 @@ impl RootView {
                     chat.transcript_scroll.scroll_to_bottom();
                     chat.messages.push(ChatMessage {
                         role: "You".to_owned(),
+                        sent_at: Some(SystemTime::now()),
                         entry: TranscriptEntry::Text(prompt.clone()),
                     });
                     // Preserve edits made during readiness. Clear only the submitted
@@ -2620,7 +2703,7 @@ impl RootView {
                         // Acceptance was not confirmed. Retain the captured text
                         // even if the user has already started another draft.
                         if let Some(message) = chat.messages.get_mut(user_index) {
-                            message.role = "Not sent (acceptance unconfirmed)".to_owned();
+                            "Not sent (acceptance unconfirmed)".clone_into(&mut message.role);
                         }
                         if restored {
                             chat.message = prompt;
@@ -2667,7 +2750,28 @@ impl RootView {
         }
     }
 
-    fn scroll_tool(&mut self, index: usize, key: &str, cx: &mut Context<Self>) {
+    /// Shrink/expand toggle for a long text bubble: flips the index in or
+    /// out of `expanded_messages` so the transcript re-renders with (or
+    /// without) the collapsed height cap.
+    fn toggle_message_expansion(&mut self, index: usize, cx: &mut Context<Self>) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+            && matches!(
+                chat.messages.get(index).map(|message| &message.entry),
+                Some(TranscriptEntry::Text(_))
+            )
+        {
+            if !chat.expanded_messages.remove(&index) {
+                chat.expanded_messages.insert(index);
+            }
+            cx.notify();
+        }
+    }
+
+    fn scroll_tool(&self, index: usize, key: &str, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -2700,7 +2804,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn open_working_folder(&self, cx: &mut Context<Self>) {
+    fn open_working_folder(&self, cx: &Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
         };
@@ -2720,7 +2824,9 @@ impl RootView {
         cx.open_with_system(&context.path);
     }
 
-    fn workspace(&mut self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+    // GPUI element tree for the workspace view; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
+    fn workspace(&mut self, window: &Window, cx: &Context<Self>) -> impl IntoElement {
         self.discover_file_links(cx);
         let Some(project) = self.selected_context() else {
             return div()
@@ -2840,7 +2946,7 @@ impl RootView {
             .with_highlights((!selection.is_empty()).then_some((
                 selection.clone(),
                 gpui::HighlightStyle {
-                    background_color: Some(rgb(0x365782).into()),
+                    background_color: Some(rgb(0x0036_5782).into()),
                     ..Default::default()
                 },
             )));
@@ -2861,7 +2967,7 @@ impl RootView {
                             .aria_label("Open working folder in Finder")
                             .aria_description(if context_ready && !context_missing { format!("Open this session’s effective working folder in Finder: {effective_path}") } else { "Unavailable: the session working folder is not ready or is missing".to_owned() })
                             .tab_index(0).tab_stop(context_ready && !context_missing)
-                            .when(context_ready && !context_missing, |view| view.cursor_pointer())
+                            .when(context_ready && !context_missing, gpui::Styled::cursor_pointer)
                             .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(gpui::svg().data(FOLDER_ICON_SVG).size(px(16.)).text_color(rgb(if context_ready && !context_missing { TEXT_SECONDARY } else { TEXT_DISABLED })))
                             .debug_selector(|| "open-working-folder".to_owned())
@@ -2871,8 +2977,8 @@ impl RootView {
                                     this.open_working_folder(cx); cx.stop_propagation();
                                 }
                             })))
-                        .child(self.rename_control(chat, cx))
-                        .child(self.delete_control(chat, cx)),
+                        .child(Self::rename_control(chat, cx))
+                        .child(Self::delete_control(chat, cx)),
                 )
                 // The folder icon opens Finder instead of expanding routine
                 // metadata. Actionable context failures remain visible.
@@ -2899,7 +3005,7 @@ impl RootView {
                     div().id("retry-working-context").role(gpui::Role::Button).aria_label("Retry working context")
                         .aria_description("Retry Git setup for this chat without sending or clearing the draft")
                         .tab_index(0).tab_stop(true).cursor_pointer().text_sm().text_color(rgb(TEXT_PRIMARY))
-                        .px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                        .px_3().py_1().rounded_sm().bg(rgb(0x0045_4851))
                         .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                         .child(text!("Retry working context"))
                         .debug_selector(|| "retry-working-context".to_string())
@@ -2914,85 +3020,28 @@ impl RootView {
                 .child(
                     div().id("chat-transcript").role(gpui::Role::Group).aria_label("Chat transcript").debug_selector(|| "chat-transcript".to_string())
                         .flex_1().min_h_0().when(has_messages, |view| view.min_h(px(80.)))
-                        .overflow_y_scroll().track_scroll(&chat.transcript_scroll).flex().flex_col().gap_3()
+                        // Bottom padding so the last bubble can scroll clear of
+                        // the composer edge instead of ending flush against it.
+                        .pb_4()
+                        .overflow_y_scroll().track_scroll(&chat.transcript_scroll).flex().flex_col()
                         .text_sm().text_color(rgb(TEXT_PRIMARY))
                         // Same collapse as the context block: the unsent
                         // marker stays in the accessibility tree but is not
                         // painted on an otherwise clean chat pane.
                         .when(!has_messages, |view| view.child(div().h(px(0.)).overflow_hidden().child(text!("New chat · not sent"))))
-                        .children(chat.messages.iter().enumerate().map(|(index, message)| {
-                            let row = div().id(format!("message-{index}"))
-                                .debug_selector(move || format!("transcript-message-{index}")).flex_none().w_full().min_w_0().flex().flex_col().gap_1();
-                            match &message.entry {
-                                TranscriptEntry::Text(value) => row
-                                    .child(div().text_color(rgb(TEXT_SECONDARY)).child(text!(
-                                        if message.role.starts_with("Pi · ") { "Pi".to_owned() } else { message.role.clone() }
-                                    )))
-                                    .child(text!(value.clone()))
-                                    .children(self.text_file_links(chat, value, index, cx)),
-                                TranscriptEntry::Tool(tool) => {
-                                    let details = chat.tool_details.get(&index).filter(|details| details.expanded);
-                                    let expanded = details.is_some();
-                                    let label = format!("{} {} tool {}", if expanded { "Collapse" } else { "Expand" }, tool.name, tool.id);
-                                    row.border_1().border_color(rgb(0x44464d)).rounded_sm().p_2()
-                                        .child(div().id(format!("tool-toggle-{index}"))
-                                            .debug_selector(move || format!("tool-toggle-{index}"))
-                                            .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
-                                            .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
-                                            .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
-                                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                                            .child(text!(label))
-                                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
-                                        .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
-                                            .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
-                                        .children(self.tool_file_links(chat, tool, index, cx))
-                                        .when_some(details, |row, details| row.child(
-                                            div().id(format!("tool-details-{index}"))
-                                                .debug_selector(move || format!("tool-details-{index}"))
-                                                .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
-                                                .aria_description("Full content. Scroll with arrow keys, Page Up, Page Down, Home or End. Tab returns to other controls.")
-                                                .tab_index(0).tab_stop(true)
-                                                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                                                .track_focus(&details.focus)
-                                                .key_context("ToolDetails")
-                                                .on_action(cx.listener(move |this, _: &ToolUp, _, cx| this.scroll_tool(index, "up", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolDown, _, cx| this.scroll_tool(index, "down", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolLeft, _, cx| this.scroll_tool(index, "left", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolRight, _, cx| this.scroll_tool(index, "right", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolPageUp, _, cx| this.scroll_tool(index, "pageup", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolPageDown, _, cx| this.scroll_tool(index, "pagedown", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolHome, _, cx| this.scroll_tool(index, "home", cx)))
-                                                .on_action(cx.listener(move |this, _: &ToolEnd, _, cx| this.scroll_tool(index, "end", cx)))
-                                                .track_scroll(&details.scroll)
-                                                .max_h(px(180.)).w_full().min_w_0().overflow_scroll()
-                                                .flex().flex_col().gap_2().font_family("Menlo")
-                                                .child(div().flex_none().child(text!("Arguments (Pi-reported)")))
-                                                .child(div().flex_none().child(text!(tool.args.clone())))
-                                                .children(tool.progress.iter().enumerate().map(|(update, blocks)| {
-                                                    div().id(format!("progress-{update}")).flex_none().flex().flex_col().gap_1()
-                                                        .child(text!(format!("Progress update {}", update + 1)))
-                                                        .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone()))))
-                                                }))
-                                                .when_some(tool.output.as_ref(), |details, blocks| details
-                                                    .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
-                                                    .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
-                                                    .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
-                                        ))
-                                }
-                            }
-                        })),
+                        .children(Self::render_transcript(chat, cx)),
                 )
-                .child(self.render_pi_selections(chat, cx))
-                .when(slash::is_command_draft(&chat.message), |view| view.child(self.render_slash(chat, cx)))
+                .child(Self::render_pi_selections(chat, cx))
+                .when(slash::is_command_draft(&chat.message), |view| view.child(Self::render_slash(chat, cx)))
                 .child(
                     div()
                         .relative()
                         .w_full()
                         .min_h(px(100.0))
                         .p_3()
-                        .bg(rgb(0x24252a))
+                        .bg(rgb(0x0024_252a))
                         .border_1()
-                        .border_color(rgb(0x44464d))
+                        .border_color(rgb(0x0044_464d))
                         .rounded_xl()
                         .when(focus.is_focused(window), |style| style.border_color(rgb(ACCENT_BLUE)))
                         .text_sm()
@@ -3043,25 +3092,25 @@ impl RootView {
                         .on_action(cx.listener(|this, _: &SelectUp, window, cx| this.move_composer_vertical(false, true, window, cx)))
                         .on_action(cx.listener(|this, _: &SelectDown, window, cx| this.move_composer_vertical(true, true, window, cx)))
                         .on_action(cx.listener(|this, _: &Backspace, window, cx| {
-                            this.delete_composer(false, window, cx)
+                            this.delete_composer(false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Delete, window, cx| {
-                            this.delete_composer(true, window, cx)
+                            this.delete_composer(true, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Left, window, cx| {
-                            this.move_composer(false, false, window, cx)
+                            this.move_composer(false, false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &Right, window, cx| {
-                            this.move_composer(true, false, window, cx)
+                            this.move_composer(true, false, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &SelectLeft, window, cx| {
-                            this.move_composer(false, true, window, cx)
+                            this.move_composer(false, true, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &SelectRight, window, cx| {
-                            this.move_composer(true, true, window, cx)
+                            this.move_composer(true, true, window, cx);
                         }))
                         .on_action(cx.listener(|this, _: &SelectAll, window, cx| {
-                            this.select_all_composer(window, cx)
+                            this.select_all_composer(window, cx);
                         }))
                         .id("chat-composer")
                         .role(gpui::Role::MultilineTextInput)
@@ -3102,7 +3151,7 @@ impl RootView {
                                         }
                                     });
                                 },
-                                move |bounds, _, window, cx| {
+                                move |bounds, (), window, cx| {
                                     window.handle_input(
                                         &focus,
                                         ElementInputHandler::new(bounds, view),
@@ -3128,7 +3177,7 @@ impl RootView {
                         )
                         // Footer controls sit above the canvas so their clicks
                         // are hit before the card's caret-placement listener.
-                        .child(self.render_composer_footer(
+                        .child(Self::render_composer_footer(
                             cx,
                             can_send,
                             send_label,
@@ -3208,13 +3257,13 @@ impl RootView {
                     div().id("shared-run-warning").role(gpui::Role::Alert)
                         .debug_selector(|| "shared-run-warning".to_string())
                         .flex_none().w_full().flex().flex_col().gap_2().p_2()
-                        .bg(rgb(0x383126)).text_sm().text_color(rgb(TEXT_PRIMARY))
+                        .bg(rgb(0x0038_3126)).text_sm().text_color(rgb(TEXT_PRIMARY))
                         .child(text!(format!("Another IDE run is active in this working folder: {cwd}. Concurrent runs can change the same files. Continue with the captured message, or Cancel without sending.")))
                         .child(div().flex().gap_3().children([(false, "Cancel"), (true, "Continue")].map(|(proceed, label)| {
                             div().id(if proceed { "shared-run-continue" } else { "shared-run-cancel" })
                                 .role(gpui::Role::Button).aria_label(label)
                                 .aria_description(if proceed { "Allow this message to run concurrently in the same working folder" } else { "Do not start Pi or send this message; keep the draft" })
-                                .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                                .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x0045_4851))
                                 .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                                 .child(text!(label))
                                 .debug_selector(move || if proceed { "shared-run-continue".to_string() } else { "shared-run-cancel".to_string() })
@@ -3319,7 +3368,9 @@ impl RootView {
     /// opens the project-and-sessions deletion confirmation. Available projects additionally
     /// show a plus icon beside the bin that opens a fresh chat (session) in
     /// that project.
-    fn sidebar_entries(&self, standalone: bool, cx: &mut Context<Self>) -> Vec<impl IntoElement> {
+    // GPUI element tree for the sidebar entries; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
+    fn sidebar_entries(&self, standalone: bool, cx: &Context<Self>) -> Vec<impl IntoElement> {
         self.sidebar_groups()
             .filter(|(group, _)| (*group == SidebarGroup::Chat) == standalone)
             .map(|(ix, project)| {
@@ -3473,7 +3524,7 @@ impl RootView {
                             .aria_label(format!("{} sessions", project.name))
                             .aria_expanded(expanded)
                             .tab_index(0).tab_stop(true)
-                            .focus_visible(|style| style.bg(rgb(0x454851)))
+                            .focus_visible(|style| style.bg(rgb(0x0045_4851)))
                             .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, _, cx| {
                                 if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                                     this.toggle_group(ix, cx);
@@ -3531,8 +3582,8 @@ impl RootView {
                                             // instead of stretching it to the row and
                                             // drawing its text top-aligned.
                                             .items_center()
-                                            .border_b_1().border_color(rgb(0x2d2e33))
-                                            .hover(|style| style.border_color(rgb(0x383a41)))
+                                            .border_b_1().border_color(rgb(0x002d_2e33))
+                                            .hover(|style| style.border_color(rgb(0x0038_3a41)))
                                             .text_color(rgb(TEXT_PRIMARY))
                                             .cursor_pointer()
                                             .when(selected, |row| row
@@ -3558,7 +3609,7 @@ impl RootView {
                                             .role(gpui::accesskit::Role::Tab)
                                             .aria_label(title)
                                             .aria_selected(selected)
-                                            .tab_index(order as isize)
+                                            .tab_index(isize::try_from(order).unwrap_or(isize::MAX))
                                             .focus_visible(|style| style.border_color(rgb(TEXT_PRIMARY)))
                                             .debug_selector(move || format!("unsent-chat-{id}"))
                                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -3581,9 +3632,9 @@ impl RootView {
                                         let keyboard_owner = owner.clone();
                                         let keyboard_row = row.clone();
                                         div().flex_none().w_full().px_2().py(px(2.))
-                                            .border_b_1().border_color(rgb(0x2d2e33))
+                                            .border_b_1().border_color(rgb(0x002d_2e33))
                                             .text_color(rgb(TEXT_PRIMARY))
-                                            .hover(|style| style.border_color(rgb(0x383a41)))
+                                            .hover(|style| style.border_color(rgb(0x0038_3a41)))
                                             .id(format!("saved-session-{ix}-{index}"))
                                             .debug_selector(move || format!("saved-session-{ix}-{index}"))
                                             .role(gpui::Role::Button).aria_label(format!("Open saved session {}", row.title))
@@ -3618,7 +3669,236 @@ impl Drop for RootView {
     }
 }
 
+impl RootView {
+    /// WhatsApp-style transcript items: one sender bubble per message.
+    /// Consecutive messages from the same sender sit closer together than a
+    /// sender switch. Messages whose timestamp is unusable get no clock and
+    /// keep the plain sender-switch spacing — never an invented time.
+    fn render_transcript(chat: &Chat, cx: &Context<Self>) -> Vec<gpui::AnyElement> {
+        let mut items: Vec<gpui::AnyElement> = Vec::new();
+        let mut previous_sender: Option<bool> = None;
+        for (index, message) in chat.messages.iter().enumerate() {
+            let outgoing = message.is_outgoing();
+            let margin = match previous_sender {
+                None => px(8.0),
+                Some(previous) if previous == outgoing => px(2.0),
+                Some(_) => px(12.0),
+            };
+            previous_sender = Some(outgoing);
+            items.push(
+                Self::render_message_row(chat, message, index, outgoing, margin, cx)
+                    .into_any_element(),
+            );
+        }
+        items
+    }
+
+    /// One transcript row: the sender bubble aligned to the outgoing (right)
+    /// or incoming (left) side, with the local clock time inside the bubble's
+    /// bottom-right corner. Long text bubbles also grow a Show more/Show less
+    /// toggle that shrinks or restores the collapsed height cap. The sender's
+    /// role label stays in the accessibility tree but is not painted, so the
+    /// `WhatsApp` bubbles carry the visual identity while screen readers keep
+    /// the bare role.
+    #[allow(clippy::too_many_lines)] // 171-line transcript row renderer; splitting it would fragment a single cohesive render path.
+    fn render_message_row(
+        chat: &Chat,
+        message: &ChatMessage,
+        index: usize,
+        outgoing: bool,
+        margin: gpui::Pixels,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<Div> {
+        let row = div()
+            .id(format!("message-{index}"))
+            .debug_selector(move || format!("transcript-message-{index}"))
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .mt(margin)
+            .flex()
+            .flex_col()
+            .when(outgoing, gpui::Styled::items_end);
+        match &message.entry {
+            TranscriptEntry::Text(value) => {
+                let role_label = if message.role.starts_with("Pi · ") {
+                    "Pi".to_owned()
+                } else {
+                    message.role.clone()
+                };
+                let collapsible = message.is_collapsible_text();
+                let expanded = collapsible && chat.expanded_messages.contains(&index);
+                let mut bubble = div()
+                    .max_w(px(640.))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1();
+                bubble = if outgoing {
+                    bubble
+                        .bg(rgb(0x0036_5782))
+                        .rounded_lg()
+                        .rounded_br_sm()
+                        .self_end()
+                } else {
+                    bubble
+                        .bg(rgb(0x002f_3138))
+                        .rounded_lg()
+                        .rounded_bl_sm()
+                        .self_start()
+                };
+                row.child(
+                    div()
+                        .h(px(0.))
+                        .overflow_hidden()
+                        .text_color(rgb(TEXT_SECONDARY))
+                        .child(text!(role_label)),
+                )
+                .child(
+                    bubble
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .when(collapsible && !expanded, |text| {
+                                    text.max_h(px(COLLAPSE_MAX_TEXT_HEIGHT)).overflow_hidden()
+                                })
+                                .child(text!(value.clone())),
+                        )
+                        .children(Self::text_file_links(chat, value, index, cx))
+                        .when(collapsible, |bubble| {
+                            bubble.child(
+                                div()
+                                    .id(format!("message-expand-{index}"))
+                                    .debug_selector(move || format!("message-expand-{index}"))
+                                    .self_end()
+                                    .role(gpui::Role::Button)
+                                    .aria_label(if expanded {
+                                        "Collapse message"
+                                    } else {
+                                        "Expand message"
+                                    })
+                                    .aria_expanded(expanded)
+                                    .cursor_pointer()
+                                    .px_1()
+                                    .rounded_sm()
+                                    .text_sm()
+                                    .text_color(rgb(ACCENT_BLUE))
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .focus_visible(|style| {
+                                        style.border_1().border_color(rgb(TEXT_PRIMARY))
+                                    })
+                                    .child(text!(if expanded { "Show less" } else { "Show more" }))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.toggle_message_expansion(index, cx);
+                                    })),
+                            )
+                        })
+                        .when_some(
+                            message.sent_at.and_then(timestamps::clock_label),
+                            |bubble, clock| {
+                                bubble.child(
+                                    div()
+                                        .w_full()
+                                        .flex()
+                                        .justify_end()
+                                        .text_sm()
+                                        .text_color(rgb(if outgoing {
+                                            TEXT_SECONDARY
+                                        } else {
+                                            TEXT_QUIET
+                                        }))
+                                        .child(text!(clock)),
+                                )
+                            },
+                        ),
+                )
+            }
+            TranscriptEntry::Tool(tool) => {
+                let details = chat
+                    .tool_details
+                    .get(&index)
+                    .filter(|details| details.expanded);
+                let expanded = details.is_some();
+                let label = format!(
+                    "{} {} tool {}",
+                    if expanded { "Collapse" } else { "Expand" },
+                    tool.name,
+                    tool.id
+                );
+                row.border_1()
+                    .border_color(rgb(0x0044_464d))
+                    .bg(rgb(0x002f_3138))
+                    .rounded_lg()
+                    .p_2()
+                    .gap_1()
+                    .child(div().id(format!("tool-toggle-{index}"))
+                        .debug_selector(move || format!("tool-toggle-{index}"))
+                        .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
+                        .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
+                        .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
+                        .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                        .child(text!(label))
+                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
+                    .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
+                        .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
+                    .children(Self::tool_file_links(chat, tool, index, cx))
+                    .when_some(
+                        message.sent_at.and_then(timestamps::clock_label),
+                        |row, clock| {
+                            row.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .justify_end()
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_QUIET))
+                                    .child(text!(clock)),
+                            )
+                        },
+                    )
+                    .when_some(details, |row, details| row.child(
+                        div().id(format!("tool-details-{index}"))
+                            .debug_selector(move || format!("tool-details-{index}"))
+                            .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
+                            .aria_description("Full content. Scroll with arrow keys, Page Up, Page Down, Home or End. Tab returns to other controls.")
+                            .tab_index(0).tab_stop(true)
+                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                            .track_focus(&details.focus)
+                            .key_context("ToolDetails")
+                            .on_action(cx.listener(move |this, _: &ToolUp, _, cx| this.scroll_tool(index, "up", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolDown, _, cx| this.scroll_tool(index, "down", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolLeft, _, cx| this.scroll_tool(index, "left", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolRight, _, cx| this.scroll_tool(index, "right", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolPageUp, _, cx| this.scroll_tool(index, "pageup", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolPageDown, _, cx| this.scroll_tool(index, "pagedown", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolHome, _, cx| this.scroll_tool(index, "home", cx)))
+                            .on_action(cx.listener(move |this, _: &ToolEnd, _, cx| this.scroll_tool(index, "end", cx)))
+                            .track_scroll(&details.scroll)
+                            .max_h(px(180.)).w_full().min_w_0().overflow_scroll()
+                            .flex().flex_col().gap_2().font_family("Menlo")
+                            .child(div().flex_none().child(text!("Arguments (Pi-reported)")))
+                            .child(div().flex_none().child(text!(tool.args.clone())))
+                            .children(tool.progress.iter().enumerate().map(|(update, blocks)| {
+                                div().id(format!("progress-{update}")).flex_none().flex().flex_col().gap_1()
+                                    .child(text!(format!("Progress update {}", update + 1)))
+                                    .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone()))))
+                            }))
+                            .when_some(tool.output.as_ref(), |details, blocks| details
+                                .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
+                                .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
+                                .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
+                    ))
+            }
+        }
+    }
+}
+
 impl Render for RootView {
+    // GPUI root render; splitting would fragment the element tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.quit_dialog.is_some() {
             if !self.quit_focus.contains_focused(window, cx) {
@@ -3659,7 +3939,7 @@ impl Render for RootView {
             .size_full()
             .flex()
             .flex_row()
-            .bg(rgb(0x1e1f22))
+            .bg(rgb(0x001e_1f22))
             .child(
                 // Sidebar: the project list (SPI-009) and the Add Project
                 // action, rendered as a plus icon beside the "Projects"
@@ -3673,9 +3953,9 @@ impl Render for RootView {
                     .gap_2()
                     .px_4()
                     .py_3()
-                    .bg(rgb(0x24252a))
+                    .bg(rgb(0x0024_252a))
                     .border_r_1()
-                    .border_color(rgb(0x33343a))
+                    .border_color(rgb(0x0033_343a))
                     .when(self.drafts_unavailable(), |sidebar| sidebar.child(
                         div().id("draft-storage-warning").text_xs().text_color(rgb(TEXT_SECONDARY)).role(gpui::Role::Status)
                             .child(text!("Draft storage unreadable. Autosave disabled; check drafts.json and restart."))
@@ -3784,11 +4064,13 @@ impl Focusable for RootView {
     }
 }
 
+// GPUI hit testing uses f32 pixels; extremely large wrap counts may lose precision.
+#[allow(clippy::cast_precision_loss)]
 fn composer_index_for_point(
     message: &str,
     layout: Option<&(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
     point: gpui::Point<gpui::Pixels>,
-    window: &mut Window,
+    window: &Window,
 ) -> Option<usize> {
     let (bounds, font, font_size, line_height) = layout?;
     let text_width = (bounds.size.width - px(24.)).max(px(1.));
@@ -4006,6 +4288,8 @@ pub fn open_main_window_with_state_dir(
 
 /// Production open path with an explicit child environment for isolated Pi
 /// and Git integration fixtures. Normal windows inherit configuration unchanged.
+// Window-open launch sequence with isolated fixtures, kept whole. (strict-lint policy: [lints] in Cargo.toml).
+#[allow(clippy::too_many_lines)]
 pub fn open_main_window_with_pi(
     state_dir: &Path,
     pi_launch: PiLaunch,
@@ -4114,7 +4398,7 @@ pub fn open_main_window_with_pi(
             let root = cx.new(|cx| RootView::new(state_dir, pi_launch, window, cx));
             let weak = root.downgrade();
             cx.on_action(move |_: &Quit, cx| {
-                let _ = weak.update(cx, |this, cx| this.request_quit(cx));
+                let _ = weak.update(cx, RootView::request_quit);
             });
             let weak = root.downgrade();
             window.on_window_should_close(cx, move |_, cx| {

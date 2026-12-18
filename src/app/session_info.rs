@@ -175,7 +175,7 @@ impl RootView {
             }
         };
         div().size_full().flex().flex_col().justify_center().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("session-info-dialog").role(gpui::Role::Dialog).aria_label("Session information (read-only)")
             .aria_description("Mapped to Pi's verified get_session_stats result. Nothing in this view changes the session.")
             .track_focus(&dialog.focus).tab_group()
@@ -188,7 +188,7 @@ impl RootView {
             .child(text!("Session information"))
             .child(body)
             .child(div().id("close-session-info").role(gpui::Role::Button).aria_label("Close session information")
-                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x454851))
+                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x0045_4851))
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .child(text!("Close")).debug_selector(|| "close-session-info".to_owned())
                 .cursor_pointer()

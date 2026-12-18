@@ -17,6 +17,10 @@
 //! patterns (discovery, JSONL process spawning, bounded waits) are reused
 //! from the SPI-003 probe in [`crate::pi_probe`].
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -47,7 +51,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -71,7 +75,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),
@@ -86,6 +90,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -98,17 +103,22 @@ impl ScenarioReport {
 /// Creates a disposable probe root directory under the system temp dir,
 /// named `spi-004-<prefix>-<pid>-<nanos>`. Callers create their own working
 /// directories and session stores beneath it.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-004-{prefix}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// Reads a JSONL file into one [`Value`] per non-empty line.
+///
+/// # Errors
+/// Reading the file or parsing a non-empty JSON line fails.
 pub fn read_jsonl_entries(path: &Path) -> std::io::Result<Vec<Value>> {
     let content = std::fs::read_to_string(path)?;
     let mut entries = Vec::new();
@@ -124,6 +134,9 @@ pub fn read_jsonl_entries(path: &Path) -> std::io::Result<Vec<Value>> {
 
 /// Lists the `*.jsonl` files directly inside `dir` (flat store layout),
 /// sorted by file name for deterministic reporting.
+///
+/// # Errors
+/// Opening the directory fails; individual unreadable entries are skipped.
 pub fn list_flat_session_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(dir)?
         .filter_map(|entry| entry.ok().map(|entry| entry.path()))
@@ -135,6 +148,7 @@ pub fn list_flat_session_files(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 
 /// True when `name` matches the observed flat session file naming scheme
 /// `<timestamp>_<uuid>.jsonl` (a `<uuid>.jsonl` suffix after any prefix).
+#[must_use]
 pub fn looks_like_session_file_name(name: &str) -> bool {
     let stem = name.strip_suffix(".jsonl").unwrap_or(name);
     let Some((_, tail)) = stem.split_once('_') else {
@@ -144,6 +158,7 @@ pub fn looks_like_session_file_name(name: &str) -> bool {
 }
 
 /// Builds the harmless prompt for turn `n` (marker: `SPI-004 TURN <n> OK`).
+#[must_use]
 pub fn turn_prompt(n: u32) -> String {
     format!("Reply with exactly this line and nothing else: SPI-004 TURN {n} OK")
 }
@@ -165,8 +180,9 @@ pub struct RpcCommand {
 
 impl RpcCommand {
     /// A command with no extra fields.
+    #[must_use]
     pub fn new(id: &str, kind: &'static str) -> Self {
-        RpcCommand {
+        Self {
             id: id.to_string(),
             kind,
             fields: None,
@@ -174,8 +190,9 @@ impl RpcCommand {
     }
 
     /// A command carrying extra JSON fields.
+    #[must_use]
     pub fn with_fields(id: &str, kind: &'static str, fields: Value) -> Self {
-        RpcCommand {
+        Self {
             id: id.to_string(),
             kind,
             fields: Some(fields),
@@ -183,10 +200,11 @@ impl RpcCommand {
     }
 }
 
-/// A spawned RPC-mode Pi process driven command-by-command with bounded
-/// waits. Each [`RpcSession::send`] call writes one command, then reads
-/// records until the matching response arrives (and, for `prompt`, until
-/// `agent_settled`). All waits are bounded by the per-command timeout.
+/// A spawned RPC-mode Pi process driven command-by-command with bounded waits.
+///
+/// Each [`RpcSession::send`] call writes one command, then reads records until
+/// the matching response arrives (and, for `prompt`, until `agent_settled`).
+/// All waits are bounded by the per-command timeout.
 pub struct RpcSession {
     process: pi_probe::JsonlProcess,
     command_timeout: Duration,
@@ -201,6 +219,9 @@ impl RpcSession {
     /// Spawns `pi` in RPC mode inside `cwd` with the given launch arguments
     /// (e.g. `--mode rpc --no-tools --session-dir <dir>`; `--mode rpc` is
     /// added automatically when absent).
+    ///
+    /// # Errors
+    /// Starting the Pi process or setting up its pipes fails.
     pub fn spawn(
         pi_bin: &Path,
         cwd: &Path,
@@ -215,7 +236,7 @@ impl RpcSession {
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let process = pi_probe::spawn_jsonl(pi_bin, cwd, &arg_refs, false)?;
-        Ok(RpcSession {
+        Ok(Self {
             process,
             command_timeout,
             error_notes: Vec::new(),
@@ -226,13 +247,16 @@ impl RpcSession {
     /// Sends one command and returns its response [`Value`] (with `success`,
     /// `data`, and on failure `error`). For `prompt` commands, keeps reading
     /// until `agent_settled` (bounded) before returning.
+    ///
+    /// # Errors
+    /// Writing to stdin fails, the pipe is closed, or the response/settlement wait fails.
     pub fn send(&mut self, cmd: &RpcCommand) -> std::io::Result<Value> {
         let mut request = json!({"id": cmd.id, "type": cmd.kind});
-        if let Some(Value::Object(fields)) = &cmd.fields {
-            if let Some(target) = request.as_object_mut() {
-                for (key, value) in fields {
-                    target.insert(key.clone(), value.clone());
-                }
+        if let Some(Value::Object(fields)) = &cmd.fields
+            && let Some(target) = request.as_object_mut()
+        {
+            for (key, value) in fields {
+                target.insert(key.clone(), value.clone());
             }
         }
         if let Some(stdin) = self.process.child.stdin.as_mut() {
@@ -256,12 +280,9 @@ impl RpcSession {
         let deadline = Instant::now() + self.command_timeout;
         loop {
             let line = self.recv_line(deadline)?;
-            let value: Value = match serde_json::from_str(&line) {
-                Ok(value) => value,
-                Err(_) => {
-                    self.error_notes.push(format!("unparseable record: {line}"));
-                    continue;
-                }
+            let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+                self.error_notes.push(format!("unparseable record: {line}"));
+                continue;
             };
             match value.get("type").and_then(Value::as_str) {
                 Some("response") if value.get("id").and_then(Value::as_str) == Some(id) => {
@@ -295,18 +316,18 @@ impl RpcSession {
                     }
                 }
                 Some("message_end") => {
-                    if let Some(message) = value.get("message") {
-                        if message.get("stopReason").and_then(Value::as_str) == Some("error") {
-                            let fallback = pi_probe::message_text(message);
-                            let detail = message
-                                .get("errorMessage")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .or(fallback)
-                                .unwrap_or_else(|| "<no error detail>".to_string());
-                            self.error_notes
-                                .push(format!("assistant message ended with error: {detail}"));
-                        }
+                    if let Some(message) = value.get("message")
+                        && message.get("stopReason").and_then(Value::as_str) == Some("error")
+                    {
+                        let fallback = pi_probe::message_text(message);
+                        let detail = message
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .or(fallback)
+                            .unwrap_or_else(|| "<no error detail>".to_string());
+                        self.error_notes
+                            .push(format!("assistant message ended with error: {detail}"));
                     }
                 }
                 Some("auto_retry_start") => {
@@ -315,16 +336,14 @@ impl RpcSession {
                             .push(format!("auto retry after error: {error}"));
                     }
                 }
-                Some("auto_retry_end") => {
-                    if value.get("success") == Some(&Value::Bool(false)) {
-                        self.error_notes.push(format!(
-                            "auto retry exhausted: {}",
-                            value
-                                .get("finalError")
-                                .and_then(Value::as_str)
-                                .unwrap_or("<no final error>")
-                        ));
-                    }
+                Some("auto_retry_end") if value.get("success") == Some(&Value::Bool(false)) => {
+                    self.error_notes.push(format!(
+                        "auto retry exhausted: {}",
+                        value
+                            .get("finalError")
+                            .and_then(Value::as_str)
+                            .unwrap_or("<no final error>")
+                    ));
                 }
                 _ => {}
             }
@@ -356,19 +375,21 @@ impl RpcSession {
                 .push("bounded wait expired while reading pi stdout".into());
             return Err(std::io::Error::other("timeout waiting for pi stdout"));
         }
-        match self.process.stdout_lines.recv_timeout(remaining) {
-            Ok(line) => Ok(line),
-            Err(_) => {
-                self.error_notes
-                    .push("bounded wait expired while reading pi stdout".into());
-                Err(std::io::Error::other("timeout waiting for pi stdout"))
-            }
+        if let Ok(line) = self.process.stdout_lines.recv_timeout(remaining) {
+            Ok(line)
+        } else {
+            self.error_notes
+                .push("bounded wait expired while reading pi stdout".into());
+            Err(std::io::Error::other("timeout waiting for pi stdout"))
         }
     }
 
     /// Orderly shutdown: closes stdin (requests Pi's orderly shutdown per
     /// docs/rpc.md), waits up to 30s for exit, then collects a bounded
     /// stderr tail.
+    ///
+    /// # Errors
+    /// Waiting for or terminating the Pi child process fails.
     pub fn shutdown(mut self) -> std::io::Result<ShutdownOutcome> {
         drop(self.process.child.stdin.take());
         let status =
@@ -449,22 +470,23 @@ pub fn pick_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
         Some((provider.to_string(), id.to_string()))
     };
 
-    if let (Some(cp), Some(ci)) = (current_provider, current_id) {
-        if let Some(pair) = candidates
+    if let (Some(cp), Some(ci)) = (current_provider, current_id)
+        && let Some(pair) = candidates
             .iter()
             .filter_map(extract)
             .find(|(provider, id)| !(provider == cp && id == ci))
-        {
-            return Some(pair);
-        }
+    {
+        return Some(pair);
     }
-    candidates.iter().filter_map(extract).next()
+    candidates.iter().find_map(extract)
 }
 
 /// Picks a thinking level from a `get_available_thinking_levels` response,
-/// preferring one different from `current` when the state names one. Level
-/// entries are read tolerantly (bare strings or objects keyed by `level`,
+/// preferring one different from `current` when the state names one.
+///
+/// Level entries are read tolerantly (bare strings or objects keyed by `level`,
 /// `value`, `id`, or `name`).
+#[must_use]
 pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Option<String> {
     let candidates = candidates_from_data(levels_response.get("data"));
     if candidates.is_empty() {
@@ -482,10 +504,10 @@ pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Op
         None
     };
     let levels: Vec<String> = candidates.iter().filter_map(extract).collect();
-    if let Some(current) = current {
-        if let Some(level) = levels.iter().find(|level| level.as_str() != current) {
-            return Some(level.clone());
-        }
+    if let Some(current) = current
+        && let Some(level) = levels.iter().find(|level| level.as_str() != current)
+    {
+        return Some(level.clone());
     }
     levels.into_iter().next()
 }
@@ -494,12 +516,16 @@ pub fn pick_thinking_level(levels_response: &Value, current: Option<&str>) -> Op
 // Scenario: settings round trip
 // ---------------------------------------------------------------------------
 
-/// Runs the `settings` scenario: in one RPC session inside a disposable
-/// working directory with `--session-dir`, list the available models and
-/// thinking levels, change model + thinking level + session name, then
-/// assert the changes are visible in `get_state` and in the flat JSONL
-/// session entries (`model_change`, `thinking_level_change`,
-/// `session_info`).
+/// Runs the `settings` scenario: in one RPC session inside a disposable working
+/// directory with `--session-dir`,
+///
+/// list the available models and thinking levels, change the model, thinking
+/// level, and session name, then assert the changes are visible in `get_state`
+/// and in the flat JSONL session entries (`model_change`,
+/// `thinking_level_change`, `session_info`).
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_settings_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -699,8 +725,7 @@ pub fn run_settings_scenario(
     let naming_ok = files.len() == 1
         && file_names
             .first()
-            .map(|name| looks_like_session_file_name(name))
-            .unwrap_or(false);
+            .is_some_and(|name| looks_like_session_file_name(name));
     report.check(
         "flat session file stored in --session-dir",
         naming_ok,
@@ -722,18 +747,16 @@ pub fn run_settings_scenario(
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("model_change"));
         report.check(
             "jsonl records model_change",
-            model_change
-                .map(|entry| {
-                    entry.get("provider").and_then(Value::as_str) == Some(provider.as_str())
-                        && entry
-                            .get("modelId")
-                            .and_then(Value::as_str)
-                            .is_some_and(|id| id == model_id)
-                })
-                .unwrap_or(false),
+            model_change.is_some_and(|entry| {
+                entry.get("provider").and_then(Value::as_str) == Some(provider.as_str())
+                    && entry
+                        .get("modelId")
+                        .and_then(Value::as_str)
+                        .is_some_and(|id| id == model_id)
+            }),
             format!(
                 "model_change entry: {}",
-                truncate(&model_change.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&model_change.map_or_default(Value::to_string), 300)
             ),
         );
         let level_change = entries.iter().rev().find(|entry| {
@@ -741,17 +764,15 @@ pub fn run_settings_scenario(
         });
         report.check(
             "jsonl records thinking_level_change",
-            level_change
-                .map(|entry| {
-                    entry
-                        .get("thinkingLevel")
-                        .and_then(Value::as_str)
-                        .is_some_and(|observed| observed == level)
-                })
-                .unwrap_or(false),
+            level_change.is_some_and(|entry| {
+                entry
+                    .get("thinkingLevel")
+                    .and_then(Value::as_str)
+                    .is_some_and(|observed| observed == level)
+            }),
             format!(
                 "thinking_level_change entry: {}",
-                truncate(&level_change.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&level_change.map_or_default(Value::to_string), 300)
             ),
         );
         // Read the LAST session_info entry, consistent with the adjacent
@@ -763,12 +784,12 @@ pub fn run_settings_scenario(
             .find(|entry| entry.get("type").and_then(Value::as_str) == Some("session_info"));
         report.check(
             "jsonl records session_info name",
-            session_info
-                .map(|entry| entry.get("name").and_then(Value::as_str) == Some(name.as_str()))
-                .unwrap_or(false),
+            session_info.is_some_and(|entry| {
+                entry.get("name").and_then(Value::as_str) == Some(name.as_str())
+            }),
             format!(
                 "session_info entry: {}",
-                truncate(&session_info.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&session_info.map_or_default(Value::to_string), 300)
             ),
         );
     }
@@ -781,10 +802,14 @@ pub fn run_settings_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `roundtrip` scenario: create a session with model/thinking/name
-/// changes and one probe turn, resume it in a second RPC process, assert
-/// persistence via `get_state`, add a second turn, then reopen through the
-/// user-facing CLI (`--mode json --continue`) and assert the same session
+/// changes and one probe turn, resume it in a second RPC process,
+///
+/// assert persistence via `get_state`, add a second turn, then reopen through
+/// the user-facing CLI (`--mode json --continue`) and assert the same session
 /// continues.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_roundtrip_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -823,8 +848,7 @@ pub fn run_roundtrip_scenario(
         "run 1: session created with sessionFile under --session-dir",
         session_file
             .as_ref()
-            .map(|path| path.starts_with(&sessions))
-            .unwrap_or(false),
+            .is_some_and(|path| path.starts_with(&sessions)),
         format!("sessionFile = {session_file:?}, sessionId = {session_id:?}"),
     );
 
@@ -872,8 +896,7 @@ pub fn run_roundtrip_scenario(
                 && set_name.get("success") == Some(&Value::Bool(true))
                 && set_level
                     .as_ref()
-                    .map(|response| response.get("success") == Some(&Value::Bool(true)))
-                    .unwrap_or(false),
+                    .is_some_and(|response| response.get("success") == Some(&Value::Bool(true))),
             format!(
                 "set_model({provider}, {model_id}), set_thinking_level({level:?}), set_session_name({name:?})"
             ),
@@ -949,8 +972,7 @@ pub fn run_roundtrip_scenario(
         "run 2: model persisted across restart",
         model_after
             .as_ref()
-            .map(|expected| state_r.get("model") == Some(expected))
-            .unwrap_or(false),
+            .is_some_and(|expected| state_r.get("model") == Some(expected)),
         format!(
             "run 1 model = {model_after:?}; resumed model = {:?}",
             state_r.get("model")
@@ -958,12 +980,9 @@ pub fn run_roundtrip_scenario(
     );
     report.check(
         "run 2: thinking level persisted across restart",
-        level_after
-            .as_ref()
-            .map(|expected| {
-                state_r.get("thinkingLevel").and_then(Value::as_str) == Some(expected.as_str())
-            })
-            .unwrap_or(false),
+        level_after.as_ref().is_some_and(|expected| {
+            state_r.get("thinkingLevel").and_then(Value::as_str) == Some(expected.as_str())
+        }),
         format!(
             "run 1 level = {level_after:?}; resumed level = {:?}",
             state_r.get("thinkingLevel")
@@ -1013,11 +1032,13 @@ pub fn run_roundtrip_scenario(
         turn2.get("success") == Some(&Value::Bool(true)) && second.settled,
         format!("prompt-2 success = {:?}", turn2.get("success")),
     );
-    let state_2_resp = second.send(&RpcCommand::new("state-2", "get_state"))?;
-    let state_2 = response_data(&state_2_resp).cloned().unwrap_or(Value::Null);
+    let post_turn_state_response = second.send(&RpcCommand::new("state-2", "get_state"))?;
+    let state_2 = response_data(&post_turn_state_response)
+        .cloned()
+        .unwrap_or(Value::Null);
     report.notes.push(format!(
         "run 2 post-turn get_state: {}",
-        truncate(&state_2_resp.to_string(), 2000)
+        truncate(&post_turn_state_response.to_string(), 2000)
     ));
     let message_count_2 = state_2.get("messageCount").and_then(Value::as_i64);
     report.check(
@@ -1054,7 +1075,7 @@ pub fn run_roundtrip_scenario(
     report.check(
         "run 3: CLI --continue reopened the same session",
         cli_session_id.is_some() && cli_session_id == session_id.as_deref(),
-        format!("CLI session header id = {cli_session_id:?} (probe session: {session_id:?})",),
+        format!("CLI session header id = {cli_session_id:?} (probe session: {session_id:?})"),
     );
     let cli_final = cli.final_text.clone().unwrap_or_default();
     report.check(
@@ -1105,14 +1126,18 @@ pub fn run_roundtrip_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `isolation` scenario: verify the default session store
-/// (`~/.pi/agent/sessions`) is keyed by the working folder through
-/// `--<encoded-cwd>--` directories. Part A runs in a disposable working
-/// folder; part B runs in a disposable git worktree of the current
-/// repository. Each part records one harmless turn (observed Pi only
-/// writes the session JSONL once the session gains content), asserts the
-/// session header's `cwd` is the canonicalized working folder, and then
-/// removes the probe-created encoded directory when it did not exist in a
+/// (`~/.pi/agent/sessions`) is keyed by the working folder through `--<encoded-
+/// cwd>--` directories.
+///
+/// Part A runs in a disposable working folder; part B runs in a disposable git
+/// worktree of the current repository. Each part records one harmless turn
+/// (observed Pi only writes the session JSONL once the session gains content),
+/// asserts the session header's `cwd` is the canonicalized working folder, and
+/// then removes the probe-created encoded directory when it did not exist in a
 /// baseline listing taken before the run.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_isolation_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1162,8 +1187,7 @@ pub fn run_isolation_scenario(
         "A: session stored in the default store",
         session_file
             .as_ref()
-            .map(|path| path.starts_with(&store))
-            .unwrap_or(false),
+            .is_some_and(|path| path.starts_with(&store)),
         format!(
             "sessionFile = {session_file:?}, store = {}",
             store.display()
@@ -1178,8 +1202,7 @@ pub fn run_isolation_scenario(
         "A: default store uses --<encoded-cwd>-- directory naming",
         encoded_name
             .as_deref()
-            .map(|name| name.starts_with("--") && name.ends_with("--"))
-            .unwrap_or(false),
+            .is_some_and(|name| name.starts_with("--") && name.ends_with("--")),
         format!(
             "encoded store dir = {encoded_name:?} (working folder {})",
             work.display()
@@ -1213,8 +1236,7 @@ pub fn run_isolation_scenario(
                 "A: session header cwd is the canonicalized working folder",
                 header_cwd
                     .zip(canonical_work.as_ref())
-                    .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
-                    .unwrap_or(false),
+                    .is_some_and(|(cwd, canonical)| Path::new(cwd) == canonical.as_path()),
                 format!("header cwd = {header_cwd:?}; canonical work = {canonical_work:?}"),
             );
         } else {
@@ -1235,8 +1257,7 @@ pub fn run_isolation_scenario(
         .args(["rev-parse", "--is-inside-work-tree"])
         .current_dir(&repo_root)
         .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+        .is_ok_and(|output| output.status.success());
     if !git_ok {
         report.environment_blocked = true;
         report.notes.push(
@@ -1292,20 +1313,18 @@ pub fn run_isolation_scenario(
         "B: worktree run stores its session in the default store",
         session_file_wt
             .as_ref()
-            .map(|path| path.starts_with(&store))
-            .unwrap_or(false),
+            .is_some_and(|path| path.starts_with(&store)),
         format!("sessionFile = {session_file_wt:?}"),
     );
     report.check(
         "B: worktree gets its own --<encoded-cwd>-- store directory, distinct from the shared folder",
         encoded_wt
             .as_deref()
-            .map(|name| {
+            .is_some_and(|name| {
                 name.starts_with("--")
                     && name.ends_with("--")
                     && Some(name) != encoded_name.as_deref()
-            })
-            .unwrap_or(false),
+            }),
         format!(
             "worktree store dir = {encoded_wt:?}; shared-folder store dir = {encoded_name:?}"
         ),
@@ -1338,8 +1357,7 @@ pub fn run_isolation_scenario(
                 "B: worktree session header cwd is the canonicalized worktree",
                 header_cwd
                     .zip(canonical_worktree.as_ref())
-                    .map(|(cwd, canonical)| Path::new(cwd) == canonical.as_path())
-                    .unwrap_or(false),
+                    .is_some_and(|(cwd, canonical)| Path::new(cwd) == canonical.as_path()),
                 format!("header cwd = {header_cwd:?}; canonical worktree = {canonical_worktree:?}"),
             );
         } else {
@@ -1373,20 +1391,18 @@ pub fn run_isolation_scenario(
 /// Lists the subdirectory names of the session store (best-effort; empty
 /// when the store cannot be read).
 fn list_store_subdirs(store: &Path) -> Vec<String> {
-    std::fs::read_dir(store)
-        .map(|entries| {
-            entries
-                .filter_map(|entry| entry.ok())
-                .filter_map(|entry| {
-                    entry
-                        .file_type()
-                        .ok()
-                        .filter(|kind| kind.is_dir())
-                        .map(|_| entry.file_name().to_string_lossy().to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+    std::fs::read_dir(store).map_or_default(|entries| {
+        entries
+            .filter_map(std::result::Result::ok)
+            .filter_map(|entry| {
+                entry
+                    .file_type()
+                    .ok()
+                    .filter(std::fs::FileType::is_dir)
+                    .map(|_| entry.file_name().to_string_lossy().to_string())
+            })
+            .collect()
+    })
 }
 
 /// Removes the probe-created encoded store directory when the baseline
@@ -1441,6 +1457,9 @@ pub struct JsonCliRun {
 /// Runs `pi --mode json` with the given extra launch arguments (e.g.
 /// `--session-dir`, `--continue`) and one harmless prompt, reusing the
 /// SPI-003 JSONL process plumbing.
+///
+/// # Errors
+/// Starting or waiting for the Pi process fails.
 pub fn run_json_cli_once(
     pi_bin: &Path,
     cwd: &Path,
@@ -1468,34 +1487,29 @@ pub fn run_json_cli_once(
             error_notes.push("bounded wait expired while reading cli stdout".into());
             break;
         }
-        let line = match process.stdout_lines.recv_timeout(remaining) {
-            Ok(line) => line,
-            Err(_) => break,
+        let Ok(line) = process.stdout_lines.recv_timeout(remaining) else {
+            break;
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                error_notes.push(format!("unparseable record: {line}"));
-                continue;
-            }
+        let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+            error_notes.push(format!("unparseable record: {line}"));
+            continue;
         };
         match value.get("type").and_then(Value::as_str) {
             Some("session") => session_header = Some(value),
             Some("message_end") => {
-                if let Some(message) = value.get("message") {
-                    if message.get("role").and_then(Value::as_str) == Some("assistant") {
-                        final_text = pi_probe::message_text(message);
-                        if message.get("stopReason").and_then(Value::as_str) == Some("error") {
-                            let fallback = pi_probe::message_text(message);
-                            let detail = message
-                                .get("errorMessage")
-                                .and_then(Value::as_str)
-                                .map(String::from)
-                                .or(fallback)
-                                .unwrap_or_else(|| "<no error detail>".to_string());
-                            error_notes
-                                .push(format!("assistant message ended with error: {detail}"));
-                        }
+                if let Some(message) = value.get("message")
+                    && message.get("role").and_then(Value::as_str) == Some("assistant")
+                {
+                    final_text = pi_probe::message_text(message);
+                    if message.get("stopReason").and_then(Value::as_str) == Some("error") {
+                        let fallback = pi_probe::message_text(message);
+                        let detail = message
+                            .get("errorMessage")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .or(fallback)
+                            .unwrap_or_else(|| "<no error detail>".to_string());
+                        error_notes.push(format!("assistant message ended with error: {detail}"));
                     }
                 }
             }

@@ -19,7 +19,13 @@ use gpui::{
 
 // Action used by keyboard-only focus navigation (tab moves focus between
 // the transcript, the diff, and the composer).
-actions!(spike_actions, [TabNext]);
+actions!(
+    spike_actions,
+    [
+        #[derive(Eq)]
+        TabNext
+    ]
+);
 
 /// Size of the scripted transcript event stream started by the spike binary.
 pub const SCRIPTED_EVENT_COUNT: usize = 400;
@@ -45,11 +51,13 @@ impl Composer {
         }
     }
 
-    pub fn focus_handle(&self) -> &FocusHandle {
+    #[must_use]
+    pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
     /// Current draft text. Read by the scripted checks.
+    #[must_use]
     pub fn draft(&self) -> &str {
         &self.draft
     }
@@ -104,21 +112,23 @@ impl Render for Composer {
             .flex_1()
             .px_3()
             .py_2()
-            .bg(rgb(0x24252A))
+            .bg(rgb(0x0024_252A))
             .border_1()
-            .border_color(rgb(0x3A3B42))
+            .border_color(rgb(0x003A_3B42))
             .rounded_sm()
-            .focus(|style| style.border_color(rgb(0x4F8CFF)))
+            .focus(|style| style.border_color(rgb(0x004F_8CFF)))
             .text_sm()
-            .text_color(rgb(0xD7DADE))
+            .text_color(rgb(0x00D7_DADE))
             .child(draft)
     }
 }
 
-/// Long transcript pane. Receives events through the public
-/// [`Transcript::push_scripted_event`] path (the scripted checks and the
-/// spike binary's timer both use it), renders them as selectable lines, and
-/// owns its own [`ScrollHandle`] so scrolling here never affects the diff.
+/// Long transcript pane.
+///
+/// Receives events through the public [`Transcript::push_scripted_event`] path
+/// (the scripted checks and the spike binary's timer both use it), renders them
+/// as selectable lines, and owns its own [`ScrollHandle`] so scrolling here
+/// never affects the diff.
 pub struct Transcript {
     focus_handle: FocusHandle,
     scroll_handle: ScrollHandle,
@@ -136,21 +146,25 @@ impl Transcript {
         }
     }
 
-    pub fn focus_handle(&self) -> &FocusHandle {
+    #[must_use]
+    pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
-    pub fn scroll_handle(&self) -> &ScrollHandle {
+    #[must_use]
+    pub const fn scroll_handle(&self) -> &ScrollHandle {
         &self.scroll_handle
     }
 
     /// Number of received events (read by the scripted checks).
-    pub fn line_count(&self) -> usize {
+    #[must_use]
+    pub const fn line_count(&self) -> usize {
         self.lines.len()
     }
 
     /// Currently selected line index (set by clicking a line).
-    pub fn selected_line(&self) -> Option<usize> {
+    #[must_use]
+    pub const fn selected_line(&self) -> Option<usize> {
         self.selected_line
     }
 
@@ -204,12 +218,12 @@ impl Render for Transcript {
                 let mut line_div = div()
                     .id(("spike-transcript-line", index))
                     .text_sm()
-                    .text_color(rgb(0xD7DADE))
+                    .text_color(rgb(0x00D7_DADE))
                     .py_1()
                     .px_2();
                 line_div = with_debug_selector(line_div, line_debug_selector(index));
                 if selected == Some(index) {
-                    line_div = line_div.bg(rgb(0x2D3348));
+                    line_div = line_div.bg(rgb(0x002D_3348));
                 }
                 line_div
                     .on_click(cx.listener(move |this, _, _window, cx| {
@@ -260,20 +274,24 @@ impl DiffPanel {
         }
     }
 
-    pub fn focus_handle(&self) -> &FocusHandle {
+    #[must_use]
+    pub const fn focus_handle(&self) -> &FocusHandle {
         &self.focus_handle
     }
 
-    pub fn old_scroll_handle(&self) -> &ScrollHandle {
+    #[must_use]
+    pub const fn old_scroll_handle(&self) -> &ScrollHandle {
         &self.old_scroll
     }
 
-    pub fn new_scroll_handle(&self) -> &ScrollHandle {
+    #[must_use]
+    pub const fn new_scroll_handle(&self) -> &ScrollHandle {
         &self.new_scroll
     }
 
     /// Number of fixture lines per side (read by the scripted checks).
-    pub fn line_count(&self) -> usize {
+    #[must_use]
+    pub const fn line_count(&self) -> usize {
         self.old_lines.len()
     }
 }
@@ -320,7 +338,7 @@ impl Render for DiffPanel {
                     .text_sm()
                     .py_1()
                     .px_2()
-                    .text_color(rgb(0xD7DADE));
+                    .text_color(rgb(0x00D7_DADE));
                 line_div = with_debug_selector(
                     line_div,
                     if index == 0 {
@@ -330,7 +348,7 @@ impl Render for DiffPanel {
                     },
                 );
                 if index % 3 == 0 {
-                    line_div = line_div.bg(rgb(0x3A2B2E));
+                    line_div = line_div.bg(rgb(0x003A_2B2E));
                 }
                 line_div.child(line.clone())
             })
@@ -346,7 +364,7 @@ impl Render for DiffPanel {
                     .text_sm()
                     .py_1()
                     .px_2()
-                    .text_color(rgb(0xD7DADE));
+                    .text_color(rgb(0x00D7_DADE));
                 line_div = with_debug_selector(
                     line_div,
                     if index == 0 {
@@ -356,7 +374,7 @@ impl Render for DiffPanel {
                     },
                 );
                 if index % 3 == 0 {
-                    line_div = line_div.bg(rgb(0x2B3A2E));
+                    line_div = line_div.bg(rgb(0x002B_3A2E));
                 }
                 line_div.child(line.clone())
             })
@@ -409,9 +427,9 @@ pub struct SpikeWorkspace {
 
 impl SpikeWorkspace {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let composer = cx.new(|cx| Composer::new(cx));
-        let transcript = cx.new(|cx| Transcript::new(cx));
-        let diff = cx.new(|cx| DiffPanel::new(cx));
+        let composer = cx.new(Composer::new);
+        let transcript = cx.new(Transcript::new);
+        let diff = cx.new(DiffPanel::new);
         Self {
             focus_handle: cx.focus_handle(),
             composer,
@@ -420,28 +438,33 @@ impl SpikeWorkspace {
         }
     }
 
-    pub fn composer(&self) -> &Entity<Composer> {
+    #[must_use]
+    pub const fn composer(&self) -> &Entity<Composer> {
         &self.composer
     }
 
-    pub fn transcript(&self) -> &Entity<Transcript> {
+    #[must_use]
+    pub const fn transcript(&self) -> &Entity<Transcript> {
         &self.transcript
     }
 
-    pub fn diff(&self) -> &Entity<DiffPanel> {
+    #[must_use]
+    pub const fn diff(&self) -> &Entity<DiffPanel> {
         &self.diff
     }
 
     /// Tab: move keyboard focus to the next tab stop (transcript -> diff ->
     /// composer -> ...). Bound to the `TabNext` action in the spike binary and
     /// in the scripted checks.
+    // GPUI action listeners require the entity receiver even when focus is managed by the window.
+    #[allow(clippy::unused_self)]
     fn on_tab_next(&mut self, _: &TabNext, window: &mut Window, cx: &mut Context<Self>) {
         window.focus_next(cx);
     }
 
     /// Send path: moves the composer draft into the transcript. Also used by
     /// the scripted checks through the Send button's click handler.
-    fn on_send_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_send_draft(&self, _window: &mut Window, cx: &mut Context<Self>) {
         let draft = self
             .composer
             .update(cx, |composer, _| composer.take_draft());
@@ -482,7 +505,7 @@ impl Render for SpikeWorkspace {
             .flex_col()
             .gap_2()
             .p_2()
-            .bg(rgb(0x1E1F22))
+            .bg(rgb(0x001E_1F22))
             .child(
                 div()
                     .flex()
@@ -513,10 +536,10 @@ impl Render for SpikeWorkspace {
                             .accessibility_id("spike.send")
                             .px_4()
                             .py_2()
-                            .bg(rgb(0x2E5BFF))
+                            .bg(rgb(0x002E_5BFF))
                             .rounded_sm()
                             .cursor_pointer()
-                            .text_color(rgb(0xFFFFFF))
+                            .text_color(rgb(0x00FF_FFFF))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.on_send_draft(window, cx);
                             }))
@@ -547,7 +570,7 @@ fn with_debug_selector<T: StatefulInteractiveElement>(
 }
 
 #[cfg(not(test))]
-fn with_debug_selector<T: StatefulInteractiveElement>(
+const fn with_debug_selector<T: StatefulInteractiveElement>(
     element: T,
     _selector: Option<&'static str>,
 ) -> T {
@@ -556,7 +579,7 @@ fn with_debug_selector<T: StatefulInteractiveElement>(
 
 /// Stable debug selectors for the first lines of each region, so the scripted
 /// checks can click/scroll deterministic targets without depending on layout.
-fn line_debug_selector(index: usize) -> Option<&'static str> {
+const fn line_debug_selector(index: usize) -> Option<&'static str> {
     match index {
         0 => Some("spike.transcript.line.0"),
         1 => Some("spike.transcript.line.1"),
@@ -593,14 +616,14 @@ mod tests {
 
     /// Reads observable state through the same public accessors the checks
     /// document, so the assertions exercise the user-facing API surface.
-    fn draft_of(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> String {
+    fn draft_of(workspace: &Entity<SpikeWorkspace>, cx: &VisualTestContext) -> String {
         workspace.read_with(cx, |w, cx| {
             w.composer()
                 .read_with(cx, |composer, _| composer.draft().to_string())
         })
     }
 
-    fn transcript_lines(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> usize {
+    fn transcript_lines(workspace: &Entity<SpikeWorkspace>, cx: &VisualTestContext) -> usize {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
                 .read_with(cx, |transcript, _| transcript.line_count())
@@ -609,7 +632,7 @@ mod tests {
 
     fn transcript_selected(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> Option<usize> {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
@@ -619,7 +642,7 @@ mod tests {
 
     fn transcript_offset(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> gpui::Point<gpui::Pixels> {
         workspace.read_with(cx, |w, cx| {
             w.transcript()
@@ -627,7 +650,7 @@ mod tests {
         })
     }
 
-    fn diff_lines(workspace: &Entity<SpikeWorkspace>, cx: &mut VisualTestContext) -> usize {
+    fn diff_lines(workspace: &Entity<SpikeWorkspace>, cx: &VisualTestContext) -> usize {
         workspace.read_with(cx, |w, cx| {
             w.diff().read_with(cx, |diff, _| diff.line_count())
         })
@@ -635,7 +658,7 @@ mod tests {
 
     fn diff_new_offset(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> gpui::Point<gpui::Pixels> {
         workspace.read_with(cx, |w, cx| {
             w.diff()
@@ -645,7 +668,7 @@ mod tests {
 
     fn pane_handles(
         workspace: &Entity<SpikeWorkspace>,
-        cx: &mut VisualTestContext,
+        cx: &VisualTestContext,
     ) -> (FocusHandle, FocusHandle, FocusHandle) {
         workspace.read_with(cx, |w, cx| {
             (
@@ -704,6 +727,8 @@ mod tests {
     /// scripted transcript events interleaved with edits (backspace, more
     /// typing), with every event delivered.
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn draft_input_survives_interleaved_events_and_edits(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
@@ -737,6 +762,8 @@ mod tests {
     /// transcript region changes only the transcript's scroll offset; scrolling
     /// over the diff region changes only the diff's offset.
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn transcript_and_diff_scroll_independently(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
@@ -778,6 +805,8 @@ mod tests {
     /// selects it (the selection is observed through the public
     /// `selected_line()` path).
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn clicking_a_visible_transcript_line_selects_it(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
         push_scripted_events(&workspace, cx, 25);
@@ -806,6 +835,8 @@ mod tests {
     /// transcript, the diff, and the composer, and input routes only to the
     /// focused element.
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn keyboard_focus_cycles_panes_and_routes_input(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 
@@ -857,10 +888,12 @@ mod tests {
 
     /// Accessibility smoke check: a screen-reader-style accessibility
     /// activation must not break rendering or input. NOTE: this exercises
-    /// gpui's test-platform accessibility activation path only; real VoiceOver
+    /// gpui's test-platform accessibility activation path only; real `VoiceOver`
     /// navigation and composer/pane operation is a manual check on macOS and
     /// is reported separately (see the PR description).
     #[gpui::test]
+    // Keep GPUI’s async test executor and teardown behavior even without an explicit await.
+    #[allow(clippy::unused_async)]
     async fn accessibility_activation_smoke(cx: &mut TestAppContext) {
         let (workspace, cx) = setup(cx);
 

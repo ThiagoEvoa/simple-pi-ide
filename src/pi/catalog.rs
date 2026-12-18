@@ -1,8 +1,11 @@
 //! Bounded, read-only session discovery through the installed Pi SDK.
-use super::*;
+use super::{
+    AtomicBool, Command, Duration, Instant, Ordering, Path, PathBuf, PiChecks, PiLaunch, PiModel,
+    Read, Stdio, Value, Write, json, set_nonblocking,
+};
 
 #[derive(Clone)]
-pub(crate) struct SavedSession {
+pub struct SavedSession {
     pub id: String,
     pub path: PathBuf,
     pub launch_path: PathBuf,
@@ -31,7 +34,7 @@ fn valid_pi_session_id(id: &str) -> bool {
 }
 
 const LIMIT: usize = 4 * 1024 * 1024;
-pub(crate) const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9/1.10’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
+pub const CATALOG_FAILURE: &str = "Could not list Pi sessions. Check that Pi 1.9/1.10’s Node SDK and node are available on the app’s PATH, and that Pi settings, session history and saved project associations are readable and valid. Retry after fixing the cause. No sessions were opened or imported.";
 
 impl PiLaunch {
     pub(crate) fn list_project_sessions(
@@ -44,6 +47,8 @@ impl PiLaunch {
         self.catalog(project, state_dir, checks, cancelled, None, false)
     }
 
+    // Session catalog read (state, sessions, checks) kept as one sequence. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn catalog(
         &self,
         project: &Path,
@@ -148,7 +153,7 @@ impl PiLaunch {
                     }
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    std::thread::sleep(Duration::from_millis(5))
+                    std::thread::sleep(Duration::from_millis(5));
                 }
                 Err(_) => return Err(()),
             }
@@ -218,6 +223,7 @@ impl PiLaunch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session_association::SessionIdentity;
 
     #[test]
     fn discovery_accepts_pi_cli_ids_without_widening_saved_ide_identities() {

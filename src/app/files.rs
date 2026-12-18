@@ -144,10 +144,10 @@ impl WorkingChanges {
             .children(self.rows.iter().enumerate().map(|(index, row)| {
                 div().id(("working-change-row", index)).debug_selector(move || format!("working-change-row-{index}")).flex().flex_none().w_full().items_stretch()
                     .child(div().id("head-cell").debug_selector(move || format!("head-cell-{index}")).flex_1().min_w_0().px_1()
-                        .bg(rgb(if row.changed && !row.left.is_empty() { 0x482c32 } else { 0x202127 }))
+                        .bg(rgb(if row.changed && !row.left.is_empty() { 0x0048_2c32 } else { 0x0020_2127 }))
                         .child(text!(row.left.clone())))
-                    .child(div().id("disk-cell").debug_selector(move || format!("disk-cell-{index}")).flex_1().min_w_0().px_1().border_l_1().border_color(rgb(0x44464d))
-                        .bg(rgb(if row.changed && !row.right.is_empty() { 0x244237 } else { 0x202127 }))
+                    .child(div().id("disk-cell").debug_selector(move || format!("disk-cell-{index}")).flex_1().min_w_0().px_1().border_l_1().border_color(rgb(0x0044_464d))
+                        .bg(rgb(if row.changed && !row.right.is_empty() { 0x0024_4237 } else { 0x0020_2127 }))
                         .child(text!(row.right.clone())))
             }))
     }
@@ -334,7 +334,7 @@ impl RootView {
     /// A single coalesced discovery task per chat. Text updates during a scan
     /// leave dirty set, so the next render scans the latest snapshot. Render
     /// itself never stats files (including external/network-mounted paths).
-    pub(super) fn discover_file_links(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn discover_file_links(&mut self, cx: &Context<Self>) {
         let Some((owner, id)) = self.selected_chat.clone() else {
             return;
         };
@@ -407,7 +407,6 @@ impl RootView {
     }
 
     pub(super) fn text_file_links(
-        &self,
         chat: &Chat,
         text: &str,
         message: usize,
@@ -427,13 +426,12 @@ impl RootView {
                 if !displayed.insert(candidate.clone()) {
                     return None;
                 }
-                Some(self.file_link(candidate, path, message, cx))
+                Some(Self::file_link(&candidate, path, message, cx))
             })
             .collect()
     }
 
     pub(super) fn tool_file_links(
-        &self,
         chat: &Chat,
         tool: &crate::pi::ToolAction,
         message: usize,
@@ -463,12 +461,11 @@ impl RootView {
         }
         // An explicitly reported target remains actionable even if removed
         // before rendering; the existing pane explains errors on activation.
-        vec![self.file_link(candidate.to_owned(), path, message, cx)]
+        vec![Self::file_link(candidate, path, message, cx)]
     }
 
     fn file_link(
-        &self,
-        candidate: String,
+        candidate: &str,
         path: PathBuf,
         message: usize,
         cx: &Context<Self>,
@@ -479,9 +476,9 @@ impl RootView {
         div().id(format!("file-link-{message}-{candidate}"))
                 .role(gpui::Role::Link).aria_label(label.clone())
                 .aria_description("Open current contents in the read-only side pane. Enter or Space opens; Escape in the pane returns to the composer.")
-                .tab_index(0).tab_stop(true).cursor_pointer().text_color(rgb(0x9fc5ff))
+                .tab_index(0).tab_stop(true).cursor_pointer().text_color(rgb(0x009f_c5ff))
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                .debug_selector(move || selector.clone())
+                .debug_selector(move || selector)
                 .child(text!(label))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_file(path.clone(), window, cx)))
                 .on_key_down(cx.listener(move |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -492,6 +489,8 @@ impl RootView {
                 })).into_any_element()
     }
 
+    // The underscore marks the retained cancellation handle, which is intentionally assigned.
+    #[allow(clippy::used_underscore_binding)]
     fn open_file(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         let Some((owner, id)) = self.selected_chat.clone() else {
             return;
@@ -616,7 +615,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn scroll_file(&mut self, key: &str, cx: &mut Context<Self>) {
+    fn scroll_file(&self, key: &str, cx: &mut Context<Self>) {
         if let Some(pane) = self
             .selected_chat
             .as_ref()
@@ -672,7 +671,7 @@ impl RootView {
         // The parent contains only chat + file pane, excluding the sidebar.
         // Use an explicit half so their different padding cannot skew the split.
         Some(div().id("file-pane").role(gpui::Role::Group).aria_label("Read-only file pane").debug_selector(|| "file-pane".to_owned()).w(gpui::relative(0.5)).flex_none().min_w_0().h_full().min_h_0().flex().flex_col().gap_2().p_3()
-            .border_l_1().border_color(rgb(0x44464d)).text_color(rgb(TEXT_PRIMARY)).text_sm()
+            .border_l_1().border_color(rgb(0x0044_464d)).text_color(rgb(TEXT_PRIMARY)).text_sm()
             .child(div().id("file-pane-header").debug_selector(|| "file-pane-header".to_owned()).flex_none().flex().items_start().gap_2()
                 .role(gpui::Role::Group).aria_label(format!("Resolved path: {}", pane.path.display()))
                 .child(div().flex_1().min_w_0().truncate()
@@ -680,7 +679,7 @@ impl RootView {
                 .child(div().id("close-file-pane").flex_none().size(px(28.)).flex().items_center().justify_center().rounded_sm().debug_selector(|| "close-file-pane".to_owned())
                     .role(gpui::Role::Button).aria_label("Close file pane").tab_index(0).tab_stop(true).cursor_pointer()
                     .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                    .hover(|s| s.bg(rgb(0x34363d)))
+                    .hover(|s| s.bg(rgb(0x0034_363d)))
                     .child(gpui::svg().data(include_bytes!("../../assets/close-panel.svg")).size(px(18.)).text_color(rgb(TEXT_SECONDARY)))
                     .on_click(cx.listener(|this, _, w, cx| this.close_file(w, cx)))
                     .on_key_down(cx.listener(|this, e: &gpui::KeyDownEvent, w, cx| {
@@ -703,9 +702,9 @@ impl RootView {
                 .on_action(cx.listener(|this, _: &ToolPageDown, _, cx| this.scroll_file("pagedown", cx)))
                 .on_action(cx.listener(|this, _: &ToolHome, _, cx| this.scroll_file("home", cx)))
                 .on_action(cx.listener(|this, _: &ToolEnd, _, cx| this.scroll_file("end", cx)))
-                .child(match changes {
-                    Some(changes) => changes.render(),
-                    None => div().id("file-contents").child(text!(content)),
-                }.flex_none().debug_selector(|| "file-pane-text".to_owned()))))
+                .child(changes.map_or_else(
+                    || div().id("file-contents").child(text!(content)),
+                    WorkingChanges::render,
+                ).flex_none().debug_selector(|| "file-pane-text".to_owned()))))
     }
 }

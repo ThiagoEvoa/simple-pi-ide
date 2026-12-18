@@ -1,10 +1,13 @@
 //! Window-owned child lifecycle. Only the reaper performs OS cleanup.
-use super::*;
+use super::{
+    Arc, AtomicBool, Command, Duration, HashMap, Instant, Mutex, Ordering, Path, PathBuf, PiRun,
+    Readiness,
+};
 use std::process::{Child, ExitStatus};
 use std::sync::{Condvar, MutexGuard};
 
 #[derive(Clone, Default)]
-pub(crate) struct PiChecks(Arc<Shared>);
+pub struct PiChecks(Arc<Shared>);
 
 #[derive(Default)]
 struct Shared {
@@ -65,9 +68,11 @@ impl PiChecks {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    /// Spawn and registration are one transaction with begin_shutdown. Spawn
+    /// Spawn and registration are one transaction with `begin_shutdown`. Spawn
     /// failure creates no record. Infallible pipe extraction and registration
     /// finish before returning, so later setup failure has an owning guard.
+    // Keep spawn and child registration under the same shutdown-admission lock.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) fn spawn(
         &self,
         command: &mut Command,
@@ -111,6 +116,8 @@ impl PiChecks {
         ))
     }
 
+    // Keep the writer check and claim insertion atomic with shutdown and competing claims.
+    #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn claim_run(
         &self,
         cwd: &Path,
@@ -154,6 +161,8 @@ impl PiChecks {
         }))
     }
 
+    // Release the claim and inspect reaped children under one registry lock.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) fn release_run(&self, id: u64) {
         let mut state = self.state();
         if let Some(claim) = state.runs.get_mut(&id) {
@@ -179,6 +188,8 @@ impl PiChecks {
 
     /// Nonblocking fallback and the first phase of asynchronous Quit. Closing
     /// becomes visible while holding the same short lock as spawn/register.
+    // Closing admission, marking children, and starting the reaper share one registry transaction.
+    #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn begin_shutdown(&self) {
         let mut state = self.state();
         self.0.closed.store(true, Ordering::Release);
@@ -206,6 +217,8 @@ impl PiChecks {
 
     /// Background deletion also covers a previously failed/closed connection
     /// whose session slot is already empty. It does not close unrelated chats.
+    // The condition-variable wait must keep its guard across predicate checks and reacquire it on wake.
+    #[allow(clippy::significant_drop_tightening)]
     pub(crate) fn wait_for_cleanup(&self) {
         let mut state = self.state();
         while state.children.values().any(|entry| entry.cleanup) {
@@ -217,6 +230,8 @@ impl PiChecks {
         }
     }
 
+    // Marking cleanup and starting the reaper must happen under the same registry lock.
+    #[allow(clippy::significant_drop_tightening)]
     fn cleanup(&self, id: u64) {
         let mut state = self.state();
         if let Some(entry) = state.children.get_mut(&id) {
@@ -245,6 +260,8 @@ impl PiChecks {
         }
     }
 
+    // Registry updates, child completion, claim release, and notifications must remain synchronized.
+    #[allow(clippy::significant_drop_tightening)]
     fn reap(&self) {
         let mut owned: Vec<(u64, Child, Instant)> = Vec::new();
         loop {
@@ -327,6 +344,8 @@ impl Drop for PiProcess {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Stdio;
+    use std::sync::atomic::AtomicU64;
 
     struct Fixture(PathBuf);
     impl Fixture {

@@ -93,6 +93,12 @@ impl<T: PartialEq + Send + Sync + 'static> StateWriter<T> {
             .detach();
     }
 
+    // The guard protects persisted state, waiter notifications, and the running transition as one transaction.
+    #[allow(clippy::significant_drop_tightening)]
+    // Preserve quoted and escaped paths in existing write-failure diagnostics.
+    #[allow(clippy::unnecessary_debug_formatting)]
+    // The future must stay deferred on the background executor; tests also await a gate.
+    #[allow(clippy::unused_async, clippy::unused_async_trait_impl)]
     async fn drain(&self) {
         loop {
             let (revision, rows) = {
@@ -144,6 +150,8 @@ impl<T: PartialEq + Send + Sync + 'static> StateWriter<T> {
 
     /// Success acknowledges at least target, not merely a completed job.
     /// Cancellation drops only this acknowledgment, never the owned writer.
+    // Keep the state lock through waiter registration and writer startup to avoid a lost acknowledgment.
+    #[allow(clippy::significant_drop_tightening)]
     pub(super) async fn flush(self: &Arc<Self>, target: u64) -> Result<u64, ()> {
         let receive = {
             let mut state = self.state.lock().unwrap();
@@ -215,7 +223,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     async fn burst_coalesces_before_encoding_and_duplicate_concurrent_flushes_do_not_rewrite(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let f = Fixture::new();
         let writer = f.writer(cx);
@@ -239,7 +247,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     async fn delayed_completion_cannot_acknowledge_newer_delete_or_resurrect_it(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let f = Fixture::new();
         let writer = f.writer(cx);
@@ -272,7 +280,7 @@ pub(super) mod tests {
 
     #[gpui::test]
     async fn failures_propagate_without_acknowledgment_and_retry_keeps_latest_snapshot(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let f = Fixture::new();
         let writer = f.writer(cx);
@@ -298,9 +306,7 @@ pub(super) mod tests {
     }
 
     #[gpui::test]
-    async fn canceled_flush_does_not_cancel_owned_save_and_final_flush_waits(
-        cx: &mut TestAppContext,
-    ) {
+    async fn canceled_flush_does_not_cancel_owned_save_and_final_flush_waits(cx: &TestAppContext) {
         let f = Fixture::new();
         let writer = f.writer(cx);
         let release = gate(&writer);
@@ -336,7 +342,7 @@ mod project_tests {
 
     #[gpui::test]
     async fn spi060_failed_project_publish_preserves_acknowledged_baseline_and_retries_latest(
-        cx: &mut TestAppContext,
+        cx: &TestAppContext,
     ) {
         let fixture = DisposableFixture::create();
         let path = fixture.root().join("projects.json");

@@ -1,1 +1,5 @@
 /target
+
+# Python bytecode / test artifacts
+__pycache__/
+*.pyc
