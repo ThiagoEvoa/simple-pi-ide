@@ -72,7 +72,7 @@ Existing Pi authentication is reused; Pi is not bundled with the download.
 
 Each push to `main` triggers an automated build and publishes a new release if
 successful. Releases are named with the app version only: the tag and release
-title are `vX.Y.Z` (the current version is **v0.0.2**). An existing version's
+title are `vX.Y.Z` (the current version is **v0.0.3**). An existing version's
 tag is preserved, so bump the version in `Cargo.toml` before pushing to `main`
 to publish a new release; a push whose version tag already exists stops the
 release job with an error instead of renaming it. New pushes can cancel an
