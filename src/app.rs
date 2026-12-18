@@ -161,6 +161,7 @@ gpui::actions!(
         CloseFilePane
     ]
 );
+mod attachments;
 mod chat_runtime;
 mod compact;
 mod copy;
@@ -220,6 +221,15 @@ const PLUS_ICON_SVG: &[u8] = include_bytes!("../assets/plus.svg");
 
 /// User-supplied folder icon for opening the session working directory.
 const FOLDER_ICON_SVG: &[u8] = include_bytes!("../assets/folder-outline.svg");
+
+/// User-supplied file outline icon for the composer's attachment indicator
+/// (vendored from the user-supplied file-outline.svg); GPUI tints it with the
+/// element's text color.
+const FILE_OUTLINE_ICON_SVG: &[u8] = include_bytes!("../assets/file-outline.svg");
+
+/// User-supplied close icon for removing one attached file from the name
+/// list; GPUI tints it with the element's text color.
+const CLOSE_ICON_SVG: &[u8] = include_bytes!("../assets/close.svg");
 
 /// User-supplied stop icon embedded in the binary for the active-run control.
 const STOP_ICON_SVG: &[u8] = include_bytes!("../assets/stop-circle.svg");
@@ -413,6 +423,19 @@ pub struct RootView {
 struct Chat {
     id: u64,
     message: String,
+    // Files attached to this chat's next Send, so the model can see them in
+    // the sent prompt. Runtime-only on purpose: the app-local disk schemas
+    // stay stable, and attachments are consumed when a prompt dispatches.
+    attachments: Vec<PathBuf>,
+    // Attachment indicator UI state: hovering the icon or its name list,
+    // or pinning the list with click/Enter for keyboard users.
+    attachments_icon_hover: bool,
+    attachments_popup_hover: bool,
+    attachments_list_pinned: bool,
+    // Tracks the name list's laid-out bounds so a press outside both the
+    // indicator and the list dismisses it without consuming the click, as
+    // the settings pickers do.
+    attachments_popup_scroll: gpui::ScrollHandle,
     slash: slash::Chooser,
     readiness: Option<Readiness>,
     session: Option<PiSession>,
@@ -551,6 +574,11 @@ impl Chat {
         Self {
             id,
             message: String::new(),
+            attachments: Vec::new(),
+            attachments_icon_hover: false,
+            attachments_popup_hover: false,
+            attachments_list_pinned: false,
+            attachments_popup_scroll: gpui::ScrollHandle::new(),
             slash: slash::Chooser::default(),
             readiness: None,
             session: None,
@@ -795,8 +823,9 @@ impl RootView {
         }
     }
 
-    /// Send control at the card's bottom-right. Stop mouse propagation so
-    /// clicking it never moves the caret in the text area.
+    /// Attach control at the card's bottom-left and Send control at the
+    /// card's bottom-right. Stop mouse propagation so clicking either never
+    /// moves the caret in the text area.
     fn render_composer_footer(
         cx: &Context<Self>,
         can_send: bool,
@@ -804,7 +833,29 @@ impl RootView {
         activity_reason: Option<&'static str>,
         stop_control: Option<(bool, &'static str)>,
     ) -> impl IntoElement {
-        div().w_full().flex_none().mt_2().flex().items_center().justify_end().gap_2()
+        div().w_full().flex_none().mt_2().flex().items_center().justify_between().gap_2()
+            .child(div().id("attach-files")
+                .role(gpui::Role::Button)
+                .aria_label("Attach files")
+                .aria_description("Add files to this chat so the model can see them in its next prompt")
+                // Tab order stays composer -> Send (SPI-014); the attach
+                // control remains reachable as a later tab stop.
+                .tab_index(1).tab_stop(true)
+                .cursor_pointer()
+                .size(px(28.)).rounded_md()
+                .flex().items_center().justify_center()
+                .hover(|style| style.bg(rgb(0x003a_3d44)))
+                .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                .child(gpui::svg().data(PLUS_ICON_SVG).size(px(16.)).text_color(rgb(TEXT_SECONDARY)))
+                .debug_selector(|| "attach-files".to_string())
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                .on_click(cx.listener(|this, _, _, cx| this.attach_files(cx)))
+                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                        this.attach_files(cx); cx.stop_propagation();
+                    }
+                })))
             .child(div().id("send-message")
                 .role(if stop_control.is_some() { gpui::Role::Group } else { gpui::Role::Button })
                 .aria_label(send_label)
@@ -2306,6 +2357,104 @@ impl RootView {
         self.submit_send(None, cx);
     }
 
+    /// Opens the system file picker and attaches every chosen file to the
+    /// chat selected at click time, so the model can see them in its next
+    /// prompt. Cancellation or a receive error attaches nothing; the click's
+    /// selection is captured first so a sidebar switch while the picker is
+    /// open cannot retarget the addition.
+    pub fn attach_files(&mut self, cx: &mut Context<Self>) {
+        let Some(target) = self.selected_chat.clone() else {
+            return;
+        };
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files to the next prompt".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = receiver.await {
+                let _ = this.update(cx, |view, cx| {
+                    view.add_attachments(&target, paths, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Adds picker-selected paths to one chat's attachments, skipping paths
+    /// the chat already has.
+    fn add_attachments(
+        &mut self,
+        target: &(PathBuf, u64),
+        paths: Vec<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(chat) = self
+            .chats
+            .get_mut(&target.0)
+            .and_then(|chats| chats.iter_mut().find(|chat| chat.id == target.1))
+        else {
+            return;
+        };
+        for path in paths {
+            if !chat.attachments.contains(&path) {
+                chat.attachments.push(path);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Removes one attached file by index from the next prompt; when the
+    /// last attachment leaves, the indicator UI state resets so a stale
+    /// pinned list can never reappear with the next attachment.
+    fn remove_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
+        self.set_attachment_ui(cx, |chat| {
+            if index < chat.attachments.len() {
+                chat.attachments.remove(index);
+            }
+            if chat.attachments.is_empty() {
+                chat.attachments_icon_hover = false;
+                chat.attachments_popup_hover = false;
+                chat.attachments_list_pinned = false;
+            }
+        });
+    }
+
+    /// Dismisses the attached-name list when a press lands outside both the
+    /// indicator and the list itself, mirroring `dismiss_picker_outside`:
+    /// the dismissal never consumes the click, so the control underneath
+    /// still receives it.
+    fn dismiss_attachments_outside(
+        &mut self,
+        point: gpui::Point<gpui::Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_attachment_ui(cx, |chat| {
+            let list_open = !chat.attachments.is_empty()
+                && (chat.attachments_icon_hover
+                    || chat.attachments_popup_hover
+                    || chat.attachments_list_pinned);
+            if list_open && !chat.attachments_popup_scroll.bounds().contains(&point) {
+                chat.attachments_list_pinned = false;
+            }
+        });
+    }
+
+    /// Applies one attachment-UI state change to the selected chat and
+    /// repaints; used by the indicator's hover and pin listeners.
+    fn set_attachment_ui(&mut self, cx: &mut Context<Self>, update: impl FnOnce(&mut Chat)) {
+        if let Some((path, id)) = &self.selected_chat
+            && let Some(chat) = self
+                .chats
+                .get_mut(path)
+                .and_then(|chats| chats.iter_mut().find(|chat| chat.id == *id))
+        {
+            update(chat);
+            cx.notify();
+        }
+    }
+
     fn resolve_shared_run(&mut self, proceed: bool, cx: &mut Context<Self>) {
         let Some((path, id)) = &self.selected_chat else {
             return;
@@ -2568,12 +2717,23 @@ impl RootView {
                     chat.turn_serial += 1;
                     let turn_serial = chat.turn_serial;
                     let user_index = chat.messages.len();
+                    // Attachments belong to the dispatched turn: consume them
+                    // here and keep only the compact path summary in the bubble.
+                    let attachments = std::mem::take(&mut chat.attachments);
+                    chat.attachments_icon_hover = false;
+                    chat.attachments_popup_hover = false;
+                    chat.attachments_list_pinned = false;
+                    let bubble = if attachments.is_empty() {
+                        prompt.clone()
+                    } else {
+                        format!("{prompt}{}", attachments::transcript_summary(&attachments))
+                    };
                     chat.files.dirty = true;
                     chat.transcript_scroll.scroll_to_bottom();
                     chat.messages.push(ChatMessage {
                         role: "You".to_owned(),
                         sent_at: Some(SystemTime::now()),
-                        entry: TranscriptEntry::Text(prompt.clone()),
+                        entry: TranscriptEntry::Text(bubble),
                     });
                     // Preserve edits made during readiness. Clear only the submitted
                     // snapshot, never a newer draft or another chat's selection.
@@ -2586,11 +2746,11 @@ impl RootView {
                     }
                     this.cache_drafts();
                     cx.notify();
-                    Some((turn_serial, user_index, run_generation))
+                    Some((turn_serial, user_index, run_generation, attachments))
                 })
                 .ok()
                 .flatten();
-            let Some((turn_serial, user_index, run_generation)) = dispatched else {
+            let Some((turn_serial, user_index, run_generation, attachments)) = dispatched else {
                 // No prompt was dispatched. A valid idle conversation survives
                 // unavailable thinking/context checks so retry never loses history.
                 let mut discarded = Some(session);
@@ -2628,13 +2788,16 @@ impl RootView {
                 });
                 return;
             };
-            let submitted = prompt.clone();
+            // The sent prompt composes attachments off the UI thread; the
+            // transcript bubble only carries the compact path summary.
+            let draft = prompt.clone();
             // Coalesce snapshots in one bounded mailbox. A fast provider cannot
             // queue an unbounded transcript copy per token or block the UI.
             let latest = Arc::new(Mutex::new(None));
             let pending = latest.clone();
             let (mut wake, mut updates) = futures::channel::mpsc::channel(1);
             let run = cx.background_spawn(async move {
+                let submitted = attachments::sent_prompt(&draft, &attachments);
                 let result = session.run(
                     &submitted,
                     &active_run,
@@ -2653,7 +2816,7 @@ impl RootView {
                 // An unusable child has been dropped/reaped before releasing
                 // its path. Settled usable children stay idle between turns.
                 drop(active_run);
-                (session, result)
+                (session, result, attachments)
             });
             let response_start = user_index + 1;
             while updates.next().await.is_some() {
@@ -2678,7 +2841,7 @@ impl RootView {
                     });
                 }
             }
-            let (session, result) = run.await;
+            let (session, result, attachments) = run.await;
             let _ = this.update(cx, |this, cx| {
                 if this.pi_checks.is_closed() {
                     return;
@@ -2704,6 +2867,13 @@ impl RootView {
                         // even if the user has already started another draft.
                         if let Some(message) = chat.messages.get_mut(user_index) {
                             "Not sent (acceptance unconfirmed)".clone_into(&mut message.role);
+                        }
+                        // Re-offer the attachments this turn consumed unless a
+                        // newer attachment already occupies their slots.
+                        for attachment_path in attachments {
+                            if !chat.attachments.contains(&attachment_path) {
+                                chat.attachments.push(attachment_path);
+                            }
                         }
                         if restored {
                             chat.message = prompt;
@@ -3119,6 +3289,115 @@ impl RootView {
                         .cursor(gpui::CursorStyle::IBeam)
                         .flex()
                         .flex_col()
+                        // Attachment indicator in the card's top-left corner
+                        // while files are attached: one file icon whose hover —
+                        // or click/Enter pin for keyboard users — opens the
+                        // attached file names upward above the card, like the
+                        // settings pickers. Never their folders.
+                        .when(!chat.attachments.is_empty(), |view| {
+                            let list_open = chat.attachments_icon_hover
+                                || chat.attachments_popup_hover
+                                || chat.attachments_list_pinned;
+                            let names: Vec<String> = chat
+                                .attachments
+                                .iter()
+                                .map(|path| {
+                                    path.file_name().map_or_else(
+                                        || path.display().to_string(),
+                                        |name| name.to_string_lossy().into_owned(),
+                                    )
+                                })
+                                .collect();
+                            view.child(
+                                div().flex_none().w_full().flex().justify_start().pb_2()
+                                    .child(div().relative()
+                                        .child(div().id("attached-files-indicator")
+                                            .role(gpui::Role::Button)
+                                            .aria_label(format!("{} attached files", chat.attachments.len()))
+                                            .aria_description("Hover, or click or press Enter to pin, a list of the attached file names")
+                                            .tab_index(0).tab_stop(true)
+                                            .cursor_pointer()
+                                            .px_1().rounded_sm()
+                                            .hover(|style| style.bg(rgb(0x003a_3d44)))
+                                            .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
+                                            .child(gpui::svg().data(FILE_OUTLINE_ICON_SVG).size(px(16.)).text_color(rgb(TEXT_SECONDARY)))
+                                            .debug_selector(|| "attached-files-indicator".to_string())
+                                            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                this.set_attachment_ui(cx, |chat| chat.attachments_icon_hover = *hovered);
+                                            }))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.set_attachment_ui(cx, |chat| {
+                                                    chat.attachments_list_pinned = !chat.attachments_list_pinned;
+                                                });
+                                            }))
+                                            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                                                if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                                                    this.set_attachment_ui(cx, |chat| {
+                                                        chat.attachments_list_pinned = !chat.attachments_list_pinned;
+                                                    });
+                                                    cx.stop_propagation();
+                                                }
+                                            }))
+                                            // Any press outside the indicator and its list
+                                            // dismisses it without consuming the click, as
+                                            // the settings pickers' outside handlers do.
+                                            .on_mouse_down_out(cx.listener(
+                                                |this, event: &gpui::MouseDownEvent, _, cx| {
+                                                    this.dismiss_attachments_outside(event.position, cx);
+                                                },
+                                            )))
+                                        .when(list_open, |view| view.child(
+                                            div().id("attached-files-list")
+                                                .role(gpui::Role::Group)
+                                                .aria_label("Attached file names")
+                                                .occlude()
+                                                .absolute().bottom_full().left_0()
+                                                // Lift clear of the card edge, as
+                                                // the settings pickers lift above
+                                                // the editor.
+                                                .mb(px(16.))
+                                                .w(px(240.)).max_h(px(160.)).overflow_y_scroll().track_scroll(&chat.attachments_popup_scroll)
+                                                .flex().flex_col().py_1()
+                                                .bg(rgb(0x001b_1c20)).rounded_lg().border_1().border_color(rgb(0x003a_3d44)).shadow_lg()
+                                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                                                    this.set_attachment_ui(cx, |chat| chat.attachments_popup_hover = *hovered);
+                                                }))
+                                                .debug_selector(|| "attached-files-list".to_string())
+                                                .children(names.into_iter().enumerate().map(|(index, name)| {
+                                                    let label = name.clone();
+                                                    let remove_label =
+                                                        format!("Remove {name} from the next prompt");
+                                                    div()
+                                                        .id(format!("attached-file-row-{index}"))
+                                                        .role(gpui::Role::ListItem)
+                                                        .aria_label(label)
+                                                        .flex().items_center().justify_between().gap_2().px_3().py_1()
+                                                        .child(gpui::svg().data(FILE_OUTLINE_ICON_SVG).size(px(14.)).text_color(rgb(TEXT_SECONDARY)))
+                                                        .child(div().flex_grow_1().min_w_0().truncate().text_sm().text_color(rgb(TEXT_PRIMARY)).child(text!(name)))
+                                                        // The close control on the row's far side removes
+                                                        // this attachment from the next prompt; the list
+                                                        // stays open for any remaining names.
+                                                        .child(div().id(format!("attached-file-remove-{index}"))
+                                                            .role(gpui::Role::Button)
+                                                            .aria_label(remove_label)
+                                                            .cursor_pointer().flex_none()
+                                                            .size(px(20.)).rounded_sm()
+                                                            .flex().items_center().justify_center()
+                                                            .hover(|style| style.bg(rgb(0x003a_3d44)))
+                                                            .debug_selector(move || format!("attached-file-remove-{index}"))
+                                                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                            .on_mouse_up(gpui::MouseButton::Left, cx.listener(|_, _, _, cx| cx.stop_propagation()))
+                                                            .child(gpui::svg().data(CLOSE_ICON_SVG).size(px(12.)).text_color(rgb(TEXT_SECONDARY)))
+                                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                                this.remove_attachment(index, cx);
+                                                            })))
+                                                }))
+                                        ))
+                                    )
+                            )
+                        })
                         .child(self.render_composer_controls(chat, cx))
                         // The text area grows with the draft to a maximum
                         // height (also capped at a quarter of the window), then
