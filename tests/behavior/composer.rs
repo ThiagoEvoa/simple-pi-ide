@@ -1480,3 +1480,169 @@ async fn persisted_chats_protected_projects_keep_original_and_require_restart_af
         cx.run_until_parked();
     }
 }
+
+/// The composer's attach control adds files for the next prompt: the plus
+/// button sits at the card's bottom-left, an attached-file icon appears in
+/// the card's top corner, hovering it lists only the attached file names,
+/// clicking pins that list and a press outside dismisses it, each row's
+/// close control removes its file, and the dispatched prompt carries the
+/// readable content while the transcript bubble only summarizes the paths.
+#[gpui::test]
+async fn composer_attach_control_lists_attached_names_and_inlines_content(cx: &mut TestAppContext) {
+    let fixture = DisposableFixture::create();
+    install_spi026_profile(&fixture, &spi026_profile());
+    let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    let entity = *window;
+
+    // The attach control belongs to the composer card, left of Send.
+    let card = vctx.debug_bounds("chat-composer").unwrap();
+    let attach = vctx.debug_bounds("attach-files").unwrap();
+    let send = vctx.debug_bounds("send-message").unwrap();
+    assert!(
+        card.contains(&attach.center()),
+        "attach sits inside composer"
+    );
+    assert!(attach.right() < send.left(), "attach sits left of Send");
+
+    // Attach one readable file through the production picker path.
+    let source = fixture.root().join("attach-src");
+    std::fs::create_dir_all(&source).unwrap();
+    let file = source.join("notes.txt");
+    std::fs::write(&file, "attachment marker 漢").unwrap();
+    vctx.simulate_click(attach.center(), gpui::Modifiers::none());
+    cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+
+    // The indicator appears in the card's top corner, above the footer.
+    let indicator = vctx
+        .debug_bounds("attached-files-indicator")
+        .expect("indicator after attach");
+    assert!(
+        card.contains(&indicator.center()),
+        "indicator sits inside composer"
+    );
+    assert!(
+        indicator.bottom() <= attach.top(),
+        "indicator sits above the footer controls: {indicator:?}, {attach:?}"
+    );
+    assert!(
+        indicator.left() < card.origin.x + card.size.width / 2.,
+        "indicator sits in the left corner: {indicator:?}, {card:?}"
+    );
+
+    // Hovering the indicator opens the attached-name list upward above the
+    // card, like the settings pickers, and lists names with extensions —
+    // never folders.
+    vctx.simulate_mouse_move(indicator.center(), None, gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let list = vctx
+        .debug_bounds("attached-files-list")
+        .expect("hover opens the attached-name list");
+    assert!(
+        list.bottom() <= indicator.top(),
+        "the name list opens upward above its icon: {list:?}, {indicator:?}"
+    );
+    let texts = read_a11y_texts(cx, entity);
+    assert!(
+        texts.iter().any(|text| text == "notes.txt"),
+        "the list shows the file name: {texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|text| text.contains("attach-src")),
+        "the list must not show folder paths: {texts:?}"
+    );
+
+    // Moving the pointer away closes the list again.
+    vctx.simulate_mouse_move(attach.center(), None, gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("attached-files-list").is_none(),
+        "leaving the icon and list closes the popup"
+    );
+
+    // Clicking the indicator pins the list open: it survives moving the
+    // pointer away, and any press outside indicator and list dismisses it
+    // without detaching the file.
+    vctx.simulate_click(indicator.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let away = gpui::point(card.center().x, card.origin.y - gpui::px(96.));
+    vctx.simulate_mouse_move(away, None, gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("attached-files-list").is_some(),
+        "clicking the indicator pins the list open"
+    );
+    vctx.simulate_click(away, gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("attached-files-list").is_none(),
+        "a press outside the indicator and list dismisses it"
+    );
+    assert!(
+        vctx.debug_bounds("attached-files-indicator").is_some(),
+        "dismissing the list keeps the file attached"
+    );
+
+    // The row's close control removes the attachment from the next prompt;
+    // with the last file gone the indicator disappears too.
+    vctx.simulate_mouse_move(indicator.center(), None, gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let remove = vctx
+        .debug_bounds("attached-file-remove-0")
+        .expect("the row carries a remove control");
+    vctx.simulate_click(remove.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    assert!(
+        vctx.debug_bounds("attached-files-indicator").is_none(),
+        "removing the only attached file clears the indicator"
+    );
+
+    // Re-attach through the picker so the dispatch phase below still proves
+    // inlining with the same file.
+    let attach_control = vctx
+        .debug_bounds("attach-files")
+        .expect("the attach control persists");
+    vctx.simulate_click(attach_control.center(), gpui::Modifiers::none());
+    cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    settle_for_a11y(cx, &mut vctx);
+
+    // Send dispatches the prompt with the attachment content inlined, while
+    // the transcript bubble only carries the path summary.
+    let send_control = vctx.debug_bounds("send-message").unwrap();
+    vctx.simulate_click(send_control.center(), gpui::Modifiers::none());
+    settle_for_a11y(cx, &mut vctx);
+    let inbox: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(fixture.root().join("inbox.json")).expect("Send delivers the prompt"),
+    )
+    .unwrap();
+    let message = inbox["message"].as_str().unwrap();
+    assert!(
+        message.starts_with("Keep this retry draft\n\n[Attached files]\n"),
+        "the draft precedes the attachment block: {message:?}"
+    );
+    assert!(
+        message.contains(&format!("--- {} ---\n", file.display())),
+        "the attachment is delimited by its path header: {message:?}"
+    );
+    assert!(
+        message.ends_with("attachment marker 漢\n"),
+        "readable content is inlined under the header: {message:?}"
+    );
+    let texts = read_a11y_texts(cx, entity);
+    assert!(
+        texts.iter().any(|text| text.contains("Attached files:")),
+        "the transcript bubble summarizes attachments: {texts:?}"
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains(&file.display().to_string())),
+        "the summary lists the attached path: {texts:?}"
+    );
+    assert!(
+        vctx.debug_bounds("attached-files-indicator").is_none(),
+        "the dispatched turn consumes its attachments"
+    );
+    window.update(cx, |_, w, _| w.remove_window()).unwrap();
+}
