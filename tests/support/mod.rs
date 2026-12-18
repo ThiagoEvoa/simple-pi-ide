@@ -81,14 +81,11 @@ impl DisposableFixture {
         };
         let in_temp = std::env::temp_dir()
             .canonicalize()
-            .map(|temp| root.starts_with(temp))
-            .unwrap_or(false);
+            .is_ok_and(|temp| root.starts_with(temp));
         let home = std::env::var_os("HOME").map(PathBuf::from);
-        let touches_personal = home
-            .map(|home| {
-                root.starts_with(home.join("Projects")) || root.starts_with(home.join(".pi"))
-            })
-            .unwrap_or(false);
+        let touches_personal = home.is_some_and(|home| {
+            root.starts_with(home.join("Projects")) || root.starts_with(home.join(".pi"))
+        });
         in_temp && !touches_personal
     }
 }

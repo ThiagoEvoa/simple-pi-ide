@@ -1,7 +1,10 @@
 //! Explicit close-one-before-opening handoff. Pi alone interprets/writes history.
-use super::*;
+use super::{
+    AtomicBool, Duration, HistoryMessage, Instant, Ordering, Path, PiChecks, PiLaunch, PiSession,
+    SavedSession, ToolAction, ToolStatus, TranscriptEntry, Value, json, tool_content,
+};
 
-pub(crate) struct ResumedSession {
+pub struct ResumedSession {
     pub session: PiSession,
     pub history: Vec<HistoryMessage>,
     pub saved: SavedSession,
@@ -12,12 +15,12 @@ pub(crate) struct ResumedSession {
 /// gone. The history-only variant uses only the in-memory SDK, never a Pi
 /// conversation, and never writes. Both
 /// payloads are boxed so neither variant dwarfs the other.
-pub(crate) enum ResumeOutcome {
+pub enum ResumeOutcome {
     Session(Box<ResumedSession>),
     HistoryOnly(Box<HistoryOnly>),
 }
 
-pub(crate) struct HistoryOnly {
+pub struct HistoryOnly {
     pub saved: SavedSession,
     pub history: Vec<HistoryMessage>,
 }
@@ -108,12 +111,9 @@ impl PiLaunch {
             session.bind(state_dir, project).map_err(|_| ())?;
             Ok(messages)
         })();
-        let messages = match history {
-            Ok(messages) => messages,
-            Err(()) => {
-                session.close();
-                return Err(());
-            }
+        let Ok(messages) = history else {
+            session.close();
+            return Err(());
         };
         Ok(ResumeOutcome::Session(Box::new(ResumedSession {
             session,
@@ -142,13 +142,14 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<HistoryMessage>, ()> {
             .map(str::to_owned);
         if role == "toolResult" {
             let id = message["toolCallId"].as_str().ok_or(())?;
-            if let Some(tool) = history
-                .iter_mut()
-                .rev()
-                .find_map(|record| match &mut record.entry {
-                    TranscriptEntry::Tool(tool) if tool.id == id => Some(tool),
-                    _ => None,
-                })
+            if let Some(tool) =
+                history
+                    .iter_mut()
+                    .rev()
+                    .find_map(|record| match &mut record.entry {
+                        TranscriptEntry::Tool(tool) if tool.id == id => Some(tool),
+                        _ => None,
+                    })
             {
                 if message["toolName"].as_str() != Some(tool.name.as_str()) {
                     return Err(());
@@ -175,8 +176,8 @@ fn transcript_history(messages: Vec<Value>) -> Result<Vec<HistoryMessage>, ()> {
         if let Some(text) = message["content"].as_str() {
             if !text.is_empty() {
                 history.push(HistoryMessage {
-                    role: label.clone(),
-                    timestamp: timestamp.clone(),
+                    role: label,
+                    timestamp,
                     entry: TranscriptEntry::Text(text.to_owned()),
                 });
             }
@@ -225,12 +226,9 @@ impl PiSession {
     /// SPI-062: retained outside the request primitive. A fixed-id
     /// `get_messages` used for resume/fork identity refresh; its `()` error
     /// is the feature's own outcome, not the transport primitive's.
-    pub(super) fn resume_messages(
-        &mut self,
-        deadline: Instant,
-    ) -> Result<Vec<HistoryMessage>, ()> {
+    pub(super) fn resume_messages(&mut self, deadline: Instant) -> Result<Vec<HistoryMessage>, ()> {
         self.write(
-            json!({"id":"ide-resume-messages", "type":"get_messages"}),
+            &json!({"id":"ide-resume-messages", "type":"get_messages"}),
             deadline,
         )
         .map_err(|_| ())?;

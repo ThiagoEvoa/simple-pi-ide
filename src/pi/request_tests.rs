@@ -1,4 +1,4 @@
-//! Characterization at the feature-facing PiSession seam, with real owned
+//! Characterization at the feature-facing `PiSession` seam, with real owned
 //! pipes/process tracking and only the external executable scripted.
 use super::request::{RequestFailure, RequestReply};
 use super::*;

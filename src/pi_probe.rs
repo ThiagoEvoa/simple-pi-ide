@@ -12,6 +12,10 @@
 //! Nothing here is wired into the production app (`src/main.rs`); it is a
 //! spike, not a product feature. See issue #4 (SPI-003).
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -36,9 +40,11 @@ const PROMPT_COMMAND_ID: &str = "probe-prompt-1";
 // ---------------------------------------------------------------------------
 
 /// Discover the `pi` executable by scanning `PATH` for the first file named
-/// `pi` that is both a regular file and has the executable bit set. Returns
-/// `None` when Pi is unavailable — the same externally observable condition
-/// the IDE would face.
+/// `pi` that is both a regular file and has the executable bit set.
+///
+/// Returns `None` when Pi is unavailable — the same externally observable
+/// condition the IDE would face.
+#[must_use]
 pub fn discover_pi() -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
     std::env::split_paths(&path)
@@ -46,8 +52,7 @@ pub fn discover_pi() -> Option<PathBuf> {
         .find(|candidate| {
             candidate
                 .metadata()
-                .map(|m| m.is_file() && is_executable(&m))
-                .unwrap_or(false)
+                .is_ok_and(|m| m.is_file() && is_executable(&m))
         })
 }
 
@@ -65,6 +70,9 @@ fn is_executable(_metadata: &std::fs::Metadata) -> bool {
 }
 
 /// Run `<pi> --version` and return the trimmed version string.
+///
+/// # Errors
+/// Starting or waiting for the Pi process fails.
 pub fn pi_version(pi_bin: &Path) -> std::io::Result<String> {
     let output = Command::new(pi_bin).arg("--version").output()?;
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -121,10 +129,8 @@ pub(crate) fn spawn_jsonl(
                     let trimmed = String::from_utf8_lossy(&line)
                         .trim_end_matches('\n')
                         .to_string();
-                    if !trimmed.is_empty() {
-                        if stdout_tx.send(trimmed).is_err() {
-                            break;
-                        }
+                    if !trimmed.is_empty() && stdout_tx.send(trimmed).is_err() {
+                        break;
                     }
                 }
             }
@@ -167,10 +173,10 @@ pub fn message_text(message: &Value) -> Option<String> {
         Value::Array(blocks) => {
             let mut text = String::new();
             for block in blocks {
-                if block.get("type").and_then(Value::as_str) == Some("text") {
-                    if let Some(part) = block.get("text").and_then(Value::as_str) {
-                        text.push_str(part);
-                    }
+                if block.get("type").and_then(Value::as_str) == Some("text")
+                    && let Some(part) = block.get("text").and_then(Value::as_str)
+                {
+                    text.push_str(part);
                 }
             }
             Some(text)
@@ -235,6 +241,9 @@ pub struct RpcProbeReport {
 /// Launches Pi in RPC mode, sends `get_state` and one `prompt` command, and
 /// streams records until `agent_settled` (or the timeout). Closes stdin
 /// afterwards to request Pi's orderly shutdown.
+///
+/// # Errors
+/// Starting Pi, writing commands, or waiting for the child process fails.
 pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeReport> {
     let mut launch_args: Vec<String> = vec![
         "--mode".into(),
@@ -291,18 +300,14 @@ pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeRepo
         if remaining.is_zero() {
             break;
         }
-        let line = match process.stdout_lines.recv_timeout(remaining) {
-            Ok(line) => line,
-            Err(_) => break,
+        let Ok(line) = process.stdout_lines.recv_timeout(remaining) else {
+            break;
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                report
-                    .error_notes
-                    .push(format!("unparseable record: {line}"));
-                continue;
-            }
+        let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+            report
+                .error_notes
+                .push(format!("unparseable record: {line}"));
+            continue;
         };
         let record_type = value
             .get("type")
@@ -354,13 +359,12 @@ pub fn run_rpc_probe(opts: &RpcProbeOptions<'_>) -> std::io::Result<RpcProbeRepo
                     .and_then(|update| update.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("<missing>");
-                if nested == "text_delta" {
-                    if let Some(delta) = update
+                if nested == "text_delta"
+                    && let Some(delta) = update
                         .and_then(|update| update.get("delta"))
                         .and_then(Value::as_str)
-                    {
-                        report.streamed_text.push_str(delta);
-                    }
+                {
+                    report.streamed_text.push_str(delta);
                 }
                 if nested == "error" {
                     report.error_notes.push(format!(
@@ -468,6 +472,9 @@ pub struct JsonCliReport {
 
 /// Runs the same harmless prompt through the one-shot JSON CLI mode for
 /// comparison with the RPC probe (`pi --mode json -- <prompt>`).
+///
+/// # Errors
+/// Starting or waiting for the Pi process fails.
 pub fn run_json_cli(
     pi_bin: &Path,
     cwd: &Path,
@@ -514,17 +521,13 @@ pub fn run_json_cli(
             Ok(line) => line,
             // Channel disconnects when the reader thread hits EOF (process
             // exit), which is the normal end of the JSON-mode stream.
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(mpsc::RecvTimeoutError::Timeout) => break,
+            Err(mpsc::RecvTimeoutError::Disconnected | mpsc::RecvTimeoutError::Timeout) => break,
         };
-        let value: Value = match serde_json::from_str(&line) {
-            Ok(value) => value,
-            Err(_) => {
-                report
-                    .error_notes
-                    .push(format!("unparseable record: {line}"));
-                continue;
-            }
+        let Ok(value): Result<Value, _> = serde_json::from_str(&line) else {
+            report
+                .error_notes
+                .push(format!("unparseable record: {line}"));
+            continue;
         };
         let record_type = value
             .get("type")
@@ -650,11 +653,13 @@ pub(crate) fn wait_child_with_timeout(
 /// Creates a disposable working directory containing a sentinel file, and
 /// returns its path. Used by the probe binary so both Pi runs share one
 /// observed working folder.
+///
+/// # Errors
+/// Creating the workspace directory or sentinel file fails.
 pub fn create_disposable_workspace() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-003-probe-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     std::fs::write(

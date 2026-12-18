@@ -22,7 +22,7 @@ async fn window_opens_and_closes_through_the_production_path(cx: &mut TestAppCon
     let window = task.await.expect("window should open");
     cx.run_until_parked();
 
-    let window_entity = (*window).into();
+    let window_entity = *window;
     assert_eq!(
         cx.windows().len(),
         1,
@@ -93,8 +93,7 @@ fn fixture_is_disposable_and_isolated_from_personal_state() {
     drop(fixture);
     assert!(
         !root.exists(),
-        "fixture root {:?} should be removed on drop",
-        root
+        "fixture root {root:?} should be removed on drop"
     );
 }
 

@@ -1,5 +1,5 @@
 //! SPI-062 characterization of the mutating fork/clone/compact loops at the
-//! feature-facing PiSession seam. These tests pin the transport outcome
+//! feature-facing `PiSession` seam. These tests pin the transport outcome
 //! mapping before and after consolidating the loops onto the SPI-061
 //! request primitive: a mutation's negative, lost, malformed or timed-out
 //! answer is never success and never an automatic retry, while external

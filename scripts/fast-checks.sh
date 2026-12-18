@@ -14,8 +14,8 @@
 #   - Dev-probes tests:              cargo test --locked --features dev-probes --lib --test behavior
 #   - Python packaging tests:       python3 -m unittest discover ...
 #   - Release-runner regression:    python3 -m unittest discover ...
-#   - Clippy (all targets):         cargo clippy --locked --all-targets
-#   - Clippy (dev-probes targets):  cargo clippy --locked --all-targets --features dev-probes
+#   - Clippy (all targets):         cargo clippy --locked --all-targets -- -D warnings
+#   - Clippy (dev-probes targets):  cargo clippy --locked --all-targets --features dev-probes -- -D warnings
 #
 # The default and dev-probes configurations run independently (separate
 # cargo invocations, SPI-064) so feature unification cannot hide a missing
@@ -50,8 +50,8 @@ run_check "behavior suite" cargo test --locked --test behavior
 run_check "dev-probes tests" cargo test --locked --features dev-probes --lib --test behavior
 run_check "packaging tests" python3 -m unittest discover -s tests -p test_macos_package.py -v
 run_check "release-runner tests" python3 -m unittest discover -s tests -p test_release_spi051.py -v
-run_check "clippy" cargo clippy --locked --all-targets
-run_check "clippy (dev-probes)" cargo clippy --locked --all-targets --features dev-probes
+run_check "clippy" cargo clippy --locked --all-targets -- -D warnings
+run_check "clippy (dev-probes)" cargo clippy --locked --all-targets --features dev-probes -- -D warnings
 
 if [[ ${#failures[@]} -gt 0 ]]; then
   echo "FAST CHECKS FAILED (${#failures[@]}):"

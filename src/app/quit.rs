@@ -1,10 +1,16 @@
 //! SPI-025: one quit guard for menu/keyboard, native termination and close.
-//! This runs before App::quit: GPUI's on_app_quit is cleanup, not a veto hook.
+//! This runs before `App::quit`: GPUI's `on_app_quit` is cleanup, not a veto hook.
 use super::chat_runtime::{Activity, OperationKind};
 use super::*;
 use std::time::Duration;
 
-gpui::actions!(app, [Quit]);
+gpui::actions!(
+    app,
+    [
+        #[derive(Eq)]
+        Quit
+    ]
+);
 
 #[derive(Default)]
 pub(super) struct QuitDialog {
@@ -21,7 +27,7 @@ pub(super) struct QuitDialog {
 }
 
 impl RootView {
-    /// begin_shutdown is the admission boundary shared with child producers.
+    /// `begin_shutdown` is the admission boundary shared with child producers.
     /// Before it, Quit loops over all accepted project revisions and can still
     /// fail back to Stay Open/Retry. After it, no new project intent is accepted.
     pub(super) fn reject_project_change_during_shutdown(
@@ -137,7 +143,7 @@ impl RootView {
                     Some(true)
                 }).ok().flatten();
                 match decision {
-                    Some(false) => continue,
+                    Some(false) => {},
                     Some(true) => break,
                     None => return,
                 }
@@ -180,6 +186,8 @@ impl RootView {
         cx.notify();
     }
 
+    // Quit sequence that stops active runs before confirming, kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn stop_runs_and_quit(&mut self, cx: &mut Context<Self>) {
         let Some(dialog) = &mut self.quit_dialog else {
             return;
@@ -262,7 +270,7 @@ impl RootView {
                             if chat.chat_runtime.activity().is_active()
                                 && !chat.chat_runtime.activity().is_run()
                             {
-                                pending.push(label.clone());
+                                pending.push(label);
                                 continue;
                             }
                             if fork_targets.contains(&(path.clone(), *id)) {
@@ -288,14 +296,14 @@ impl RootView {
                                     .as_ref()
                                     .is_some_and(|s| s.outcome() == StopOutcome::Failed)
                                 {
-                                    failures.push(label.clone());
+                                    failures.push(label);
                                 }
                             } else if !chat.run_stopped
                                 && !chat.completed_pi
                                 && !operation_targets.contains(&(path.clone(), *id))
                             {
                                 // EOF/protocol failure is not cancellation confirmation.
-                                failures.push(label.clone());
+                                failures.push(label);
                             }
                         }
                         let dialog = this.quit_dialog.as_mut().unwrap();
@@ -332,12 +340,13 @@ impl RootView {
             .projects
             .iter()
             .find(|p| p.path == path)
-            .map(|p| p.name.as_str())
-            .unwrap_or("Unavailable project");
+            .map_or("Unavailable project", |p| p.name.as_str());
         format!("Chat {} in {project} ({})", id + 1, path.display())
     }
 
-    pub(super) fn render_quit_dialog(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    // GPUI element tree for the quit dialog; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
+    pub(super) fn render_quit_dialog(&self, cx: &Context<Self>) -> gpui::AnyElement {
         if self.pi_checks.is_closed() {
             return div()
                 .id("quit-dialog")
@@ -347,7 +356,7 @@ impl RootView {
                 .flex()
                 .justify_center()
                 .items_center()
-                .bg(rgb(0x1e1f22))
+                .bg(rgb(0x001e_1f22))
                 .text_color(rgb(TEXT_PRIMARY))
                 .child(
                     div()
@@ -358,8 +367,7 @@ impl RootView {
                             self.quit_dialog
                                 .as_ref()
                                 .and_then(|dialog| dialog.rejected_project_change.as_deref())
-                                .map(|notice| format!("\n{notice}"))
-                                .unwrap_or_default()
+                                .map_or_default(|notice| format!("\n{notice}"))
                         ))),
                 )
                 .into_any_element();
@@ -439,7 +447,7 @@ impl RootView {
             .flex_col()
             .justify_center()
             .items_center()
-            .bg(rgb(0x1e1f22))
+            .bg(rgb(0x001e_1f22))
             .text_color(rgb(TEXT_PRIMARY))
             .child(
                 div()
@@ -473,12 +481,10 @@ impl RootView {
                                     .px_3()
                                     .py_2()
                                     .rounded_sm()
-                                    .bg(rgb(0x454851))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.stay_open(window, cx)
-                                        }),
-                                    )
+                                    .bg(rgb(0x0045_4851))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.stay_open(window, cx);
+                                    }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
                                             if matches!(
@@ -502,12 +508,12 @@ impl RootView {
                                     .px_3()
                                     .py_2()
                                     .rounded_sm()
-                                    .bg(rgb(0x454851))
+                                    .bg(rgb(0x0045_4851))
                                     .when(can_retry, |button| {
                                         button
                                             .cursor_pointer()
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.stop_runs_and_quit(cx)
+                                                this.stop_runs_and_quit(cx);
                                             }))
                                             .on_key_down(cx.listener(
                                                 |this, event: &gpui::KeyDownEvent, _, cx| {

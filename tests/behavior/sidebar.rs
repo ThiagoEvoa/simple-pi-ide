@@ -450,11 +450,7 @@ async fn standalone_chat_saved_history_opens_and_sends_without_a_project(cx: &mu
     entries[0]["id"] = serde_json::json!(id);
     entries[0]["cwd"] = serde_json::json!(chat_dir);
     entries[0]["name"] = serde_json::json!("Standalone saved history");
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
     let original_chat = std::fs::read(&history).unwrap();
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let task = cx.update(|cx| app::open_main_window_with_pi(&state, launch, cx));

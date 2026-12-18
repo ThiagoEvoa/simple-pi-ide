@@ -9,13 +9,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionIdentity {
+pub struct SessionIdentity {
     id: String,
     file: PathBuf,
 }
 
 impl SessionIdentity {
-    /// Pi 1.9 get_state: sessionId is a UUID; sessionFile is allocated at
+    /// Pi 1.9 `get_state`: sessionId is a UUID; sessionFile is allocated at
     /// creation but may not exist until the first conversation entry.
     pub fn from_state(state: &Value) -> Option<Self> {
         let id = state.get("sessionId")?.as_str()?;

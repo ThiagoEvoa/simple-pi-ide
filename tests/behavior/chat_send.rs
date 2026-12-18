@@ -1,4 +1,4 @@
-//! chat_send capability scenarios — SPI-063 module split of tests/behavior.rs.
+//! `chat_send` capability scenarios — SPI-063 module split of tests/behavior.rs.
 //!
 //! Test names keep their pre-split names; the module path is added
 //! by the entry point's `mod` declaration.
@@ -729,7 +729,7 @@ async fn spi016_context_metadata_and_edits_survive_relaunch_without_reusing_an_o
 
 // SPI-017: picker/New Chat/Send must map a nested project, not the repo root.
 const SPI017_RELATIVE: &str = "packages/selected project";
-const SPI017_INSPECT: &str = r#"
+const SPI017_INSPECT: &str = r"
 import json, os, subprocess
 from pathlib import Path
 print('SPI016 snapshot: ' + json.dumps({
@@ -738,7 +738,7 @@ print('SPI016 snapshot: ' + json.dumps({
     'chosen.txt': Path('chosen.txt').read_text(),
     'dirty-only': Path('dirty-only.txt').exists()
 }, sort_keys=True))
-"#;
+";
 
 fn nested_git_fixture(fixture: &DisposableFixture) -> (std::path::PathBuf, String) {
     fixture_git(fixture, &["init", "-b", "fixture"]);
@@ -1048,12 +1048,12 @@ async fn spi017_actual_pi_uses_nested_cwd_and_dirty_only_folder_never_launches(
     std::fs::write(
         bin.join("pi"),
         format!(
-            r#"#!/usr/bin/python3
+            r"#!/usr/bin/python3
 import json, os, sys
 from pathlib import Path
 Path({receipt:?}).write_text(json.dumps({{'cwd': os.getcwd(), 'pid': os.getpid()}}))
 os.execv({pi:?}, [{pi:?}] + sys.argv[1:])
-"#
+"
         ),
     )
     .unwrap();
@@ -1392,13 +1392,13 @@ async fn spi018_broken_git_or_corrupt_head_is_not_an_unborn_shared_repo(cx: &mut
                 std::fs::remove_file(&git).unwrap();
                 // Only substitute Git's executable boundary. All discovery and
                 // HEAD reads use real Git; only actual worktree add is rejected.
-                std::fs::write(&git, r#"#!/usr/bin/python3
+                std::fs::write(&git, r"#!/usr/bin/python3
 import os, sys
 if 'worktree' in sys.argv and 'add' in sys.argv:
     sys.stderr.write('fatal: SPI018 controlled worktree creation error\n' + 'bounded diagnostic\n' * 10000)
     sys.exit(73)
 os.execv('/usr/bin/git', ['/usr/bin/git'] + sys.argv[1:])
-"#).unwrap();
+").unwrap();
                 std::fs::set_permissions(&git, std::fs::Permissions::from_mode(0o755)).unwrap();
                 "fatal: SPI018 controlled worktree creation error"
             }
@@ -1443,11 +1443,11 @@ os.execv('/usr/bin/git', ['/usr/bin/git'] + sys.argv[1:])
 }
 
 #[cfg(feature = "dev-probes")]
-const SPI018_INSPECT: &str = r#"
+const SPI018_INSPECT: &str = r"
 import json, os
 from pathlib import Path
 print('SPI016 snapshot: ' + json.dumps({'cwd': os.getcwd(), 'marker': Path('MARKER.txt').read_text()}))
-"#;
+";
 
 #[gpui::test]
 // SPI-064: probe-dependent actual-Pi check; compiles with the dev-probes
@@ -1526,12 +1526,12 @@ async fn spi018_actual_pi_shared_cases_and_worktree_failure_never_launches(
         std::fs::write(
             bin.join("pi"),
             format!(
-                r#"#!/usr/bin/python3
+                r"#!/usr/bin/python3
 import json, os, sys
 from pathlib import Path
 Path({receipt:?}).write_text(json.dumps({{'cwd': os.getcwd(), 'pid': os.getpid()}}))
 os.execv({pi:?}, [{pi:?}] + sys.argv[1:])
-"#
+"
             ),
         )
         .unwrap();
@@ -1789,7 +1789,11 @@ async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
         vctx.debug_bounds("message-expand-2").is_none(),
         "short bubble must never grow a toggle"
     );
-    let collapsed = vctx.debug_bounds("transcript-message-0").unwrap().size.height;
+    let collapsed = vctx
+        .debug_bounds("transcript-message-0")
+        .unwrap()
+        .size
+        .height;
     let toggle = vctx.debug_bounds("message-expand-0").unwrap();
     vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
@@ -1798,7 +1802,11 @@ async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
         visible.iter().any(|text| text == "Show less"),
         "{visible:?}"
     );
-    let expanded = vctx.debug_bounds("transcript-message-0").unwrap().size.height;
+    let expanded = vctx
+        .debug_bounds("transcript-message-0")
+        .unwrap()
+        .size
+        .height;
     assert!(
         expanded > collapsed,
         "expanded {expanded} must exceed collapsed {collapsed}"
@@ -1807,7 +1815,10 @@ async fn long_message_bubbles_shrink_and_expand(cx: &mut TestAppContext) {
     vctx.simulate_click(toggle.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);
     assert_eq!(
-        vctx.debug_bounds("transcript-message-0").unwrap().size.height,
+        vctx.debug_bounds("transcript-message-0")
+            .unwrap()
+            .size
+            .height,
         collapsed,
         "collapsing again must restore the capped height"
     );

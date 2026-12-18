@@ -833,9 +833,11 @@ async fn composer_grows_then_scrolls_without_consuming_transcript(cx: &mut TestA
         grown.size.height > initial.size.height,
         "composer grows: {initial:?} -> {grown:?}"
     );
-    let long = (0..60)
-        .map(|i| format!("line {i} 🙂\n"))
-        .collect::<String>();
+    let long = (0..60).fold(String::new(), |mut output, i| {
+        use std::fmt::Write as _;
+        writeln!(output, "line {i} 🙂").expect("writing to a String cannot fail");
+        output
+    });
     // Replace the draft through native selection/input callbacks.
     vctx.simulate_keystrokes("cmd-a");
     cx.simulate_input(*window, &long);
@@ -899,7 +901,7 @@ async fn composer_clipboard_and_vertical_arrows_edit_the_draft(cx: &mut TestAppC
 #[gpui::test]
 async fn composer_enter_sends_the_prompt_without_adding_a_newline(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     vctx.simulate_keystrokes("enter");
@@ -915,7 +917,7 @@ async fn composer_enter_sends_the_prompt_without_adding_a_newline(cx: &mut TestA
 #[gpui::test]
 async fn composer_footer_keeps_settings_inside_card_and_popup_above_text(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     let card = vctx.debug_bounds("chat-composer").unwrap();
@@ -947,7 +949,7 @@ async fn folder_icon_opens_working_directory_without_expanding_context_or_touchi
     cx: &mut TestAppContext,
 ) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     assert_eq!(
@@ -994,7 +996,7 @@ async fn composer_pickers_dismiss_outside_without_changing_settings_or_blocking_
     cx: &mut TestAppContext,
 ) {
     let fixture = DisposableFixture::create();
-    install_spi026_profile(&fixture, spi026_profile());
+    install_spi026_profile(&fixture, &spi026_profile());
     let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
     let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
     for (trigger, popup) in [

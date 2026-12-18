@@ -56,7 +56,7 @@
 //!   disposable environment, empty auth, and trust canary. It makes no model
 //!   request and does not verify remote credentials.
 //! - Native macOS window-server/titlebar behavior and real screen-reader
-//!   (VoiceOver) interaction remain separate smoke/manual checks. The a11y assertions here
+//!   (`VoiceOver`) interaction remain separate smoke/manual checks. The a11y assertions here
 //!   use gpui's debug a11y tree, which is the same tree a screen reader
 //!   consumes, but they are not a substitute for a real assistive-technology
 //!   session.
@@ -64,6 +64,12 @@
 //!   test process. State crosses the restart because it is written to disk
 //!   on every insert, not on quit; a full process kill/relaunch of the
 //!   shipped binary is not exercised by these tests.
+
+// Test-harness lint exceptions (strict-lint policy: see the [lints] table
+// in Cargo.toml). This crate is tests only: gpui's TestAppContext is
+// single-threaded (`Rc`-based), so `#[gpui::test]` futures are never `Send`,
+// and behavior scenarios are long by nature.
+#![allow(clippy::future_not_send, clippy::too_many_lines)]
 
 mod support;
 

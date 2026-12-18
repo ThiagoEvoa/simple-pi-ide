@@ -28,6 +28,10 @@
 //! are reused from the SPI-003 probe ([`crate::pi_probe`]) and the
 //! SPI-004 probe ([`crate::session_probe`]).
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -54,7 +58,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -78,7 +82,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),
@@ -93,6 +97,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -115,10 +120,11 @@ pub struct CommandContract {
     pub supported: bool,
 }
 
-/// The integration contract recorded by this probe. Statuses were
-/// established empirically against the installed Pi (see the scenario
-/// functions for the live evidence behind each row); the minimum tested
-/// version is printed by the probe binary at run time.
+/// The integration contract recorded by this probe.
+///
+/// Statuses were established empirically against the installed Pi (see the
+/// scenario functions for the live evidence behind each row); the minimum
+/// tested version is printed by the probe binary at run time.
 pub const CONTRACT: &[CommandContract] = &[
     CommandContract {
         command: "/model",
@@ -184,7 +190,7 @@ pub const CONTRACT: &[CommandContract] = &[
 
 /// The twelve TUI command names paired with the RPC `type` string that a
 /// naive client would send. Used by the `gaps` scenario.
-const TUI_NAME_PROBES: [(&str, &'static str); 12] = [
+const TUI_NAME_PROBES: [(&str, &str); 12] = [
     ("/model", "model"),
     ("/thinking", "thinking"),
     ("/new", "new"),
@@ -200,17 +206,20 @@ const TUI_NAME_PROBES: [(&str, &'static str); 12] = [
 ];
 
 /// Builds the harmless prompt for turn `n` (marker: `SPI-006 TURN <n> OK`).
+#[must_use]
 pub fn turn_prompt(n: u32) -> String {
     format!("Reply with exactly this line and nothing else: {TURN_PROMPT_PREFIX} TURN {n} OK")
 }
 
 /// Creates a disposable probe root under the system temp dir named
 /// `spi-006-<pid>-<nanos>`.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-006-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -254,14 +263,13 @@ fn pick_alt_model(models_response: &Value, state: Option<&Value>) -> Option<(Str
         Some((provider.to_string(), id.to_string()))
     };
     let all: Vec<(String, String)> = candidates.iter().filter_map(extract).collect();
-    if let (Some(cp), Some(ci)) = (current_provider, current_id) {
-        if let Some(pair) = all
+    if let (Some(cp), Some(ci)) = (current_provider, current_id)
+        && let Some(pair) = all
             .iter()
             .find(|(provider, id)| provider == cp && id != ci)
             .cloned()
-        {
-            return Some(pair);
-        }
+    {
+        return Some(pair);
     }
     all.first().cloned()
 }
@@ -277,10 +285,10 @@ fn pick_alt_level(levels_response: &Value, current: Option<&str>) -> Option<Stri
         .filter_map(Value::as_str)
         .map(String::from)
         .collect();
-    if let Some(current) = current {
-        if let Some(level) = names.iter().find(|l| l.as_str() != current) {
-            return Some(level.clone());
-        }
+    if let Some(current) = current
+        && let Some(level) = names.iter().find(|l| l.as_str() != current)
+    {
+        return Some(level.clone());
     }
     names.into_iter().next()
 }
@@ -309,27 +317,31 @@ fn data_bool(response: &Value, key: &str) -> Option<bool> {
 
 /// Truncates `text` to `limit` characters for report details.
 fn truncate_opt(text: Option<&str>, limit: usize) -> String {
-    match text {
-        None => "<none>".to_string(),
-        Some(value) => {
+    text.map_or_else(
+        || "<none>".to_string(),
+        |value| {
             if value.chars().count() <= limit {
                 value.to_string()
             } else {
                 let truncated: String = value.chars().take(limit).collect();
                 format!("{truncated}…")
             }
-        }
-    }
+        },
+    )
 }
 
 // ---------------------------------------------------------------------------
 // Scenario: commands (the main matrix evidence)
 // ---------------------------------------------------------------------------
 
-/// Runs the `commands` scenario: one RPC session inside disposable
-/// fixtures exercising /model, /thinking, /name, /session, /tree (reads),
-/// /copy (data path), /fork, /clone, /new, /resume, persistence on reopen,
-/// and /quit (orderly stdin close).
+/// Runs the `commands` scenario: one RPC session inside disposable fixtures
+/// exercising /model, /thinking, /name, /session, /tree (reads),
+///
+/// /copy (data path), /fork, /clone, /new, /resume, persistence on reopen, and
+/// /quit (orderly stdin close).
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_commands_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -357,8 +369,7 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("models"))
         .and_then(Value::as_array)
-        .map(|items| items.len())
-        .unwrap_or(0);
+        .map_or(0, std::vec::Vec::len);
     report.check(
         "/model: get_available_models lists models",
         models.get("success") == Some(&Value::Bool(true)) && model_count > 0,
@@ -493,16 +504,14 @@ pub fn run_commands_scenario(
         .get("data")
         .and_then(|d| d.get("tree"))
         .and_then(Value::as_array)
-        .map(|items| items.len())
-        .unwrap_or(0);
+        .map_or(0, std::vec::Vec::len);
     let tree_leaf = data_str(&tree, "leafId");
     let entries = session.send(&RpcCommand::new("entries", "get_entries"))?;
     let entry_count = entries
         .get("data")
         .and_then(|d| d.get("entries"))
         .and_then(Value::as_array)
-        .map(|items| items.len())
-        .unwrap_or(0);
+        .map_or(0, std::vec::Vec::len);
     let entries_leaf = data_str(&entries, "leafId");
     report.check(
         "/tree: get_tree + get_entries read the session tree (navigation is the extension API operation, SPI-044)",
@@ -740,10 +749,14 @@ pub fn run_commands_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `cancel` scenario: a disposable extension cancels
-/// `session_before_switch` and `session_before_fork`, and the probe verifies
-/// that `new_session`, `switch_session`, `fork`, and `clone` all respond
-/// with `cancelled: true` — the programmatic cancel behavior the interactive
-/// pickers rely on.
+/// `session_before_switch` and `session_before_fork`,
+///
+/// and the probe verifies that `new_session`, `switch_session`, `fork`, and
+/// `clone` all respond with `cancelled: true` — the programmatic cancel
+/// behavior the interactive pickers rely on.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_cancel_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -820,10 +833,15 @@ pub fn run_cancel_scenario(
 // Scenario: compact
 // ---------------------------------------------------------------------------
 
-/// Runs the `compact` scenario. First verifies `compact` is wired by
-/// observing its honest small-session rejection, then builds a session with
-/// enough context for a real compaction and verifies the success response
-/// (summary, `firstKeptEntryId`, `tokensBefore`).
+/// Runs the `compact` scenario.
+///
+/// First verifies `compact` is wired by observing its honest small-session
+/// rejection, then builds a session with enough context for a real compaction
+/// and verifies the success response (summary, `firstKeptEntryId`,
+/// `tokensBefore`).
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_compact_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -928,7 +946,7 @@ pub fn run_compact_scenario(
             tokens_before.unwrap_or(0) > 0 && first_kept.is_some() && summary.is_some(),
             format!(
                 "tokensBefore = {tokens_before:?}, firstKeptEntryId = {first_kept:?}, summary chars = {}",
-                summary.as_ref().map(|s| s.chars().count()).unwrap_or(0)
+                summary.as_ref().map_or(0, |s| s.chars().count())
             ),
         );
     } else if compact_error.contains("Nothing to compact") {
@@ -957,12 +975,16 @@ pub fn run_compact_scenario(
 // Scenario: gaps (TUI names as RPC types)
 // ---------------------------------------------------------------------------
 
-/// Runs the `gaps` scenario: sends each of the twelve interactive command
-/// names as an RPC `type` and records which Pi accepts. This documents the
-/// contract fact that the TUI command names are not RPC names (except where
-/// a same-named RPC command exists, e.g. `fork`, `clone`, `compact`), so
-/// the IDE must map each command to the operation recorded in
+/// Runs the `gaps` scenario: sends each of the twelve interactive command names
+/// as an RPC `type` and records which Pi accepts.
+///
+/// This documents the contract fact that the TUI command names are not RPC
+/// names (except where a same-named RPC command exists, e.g. `fork`, `clone`,
+/// `compact`), so the IDE must map each command to the operation recorded in
 /// [`CONTRACT`].
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_gaps_scenario(
     pi_bin: &Path,
     root: &Path,

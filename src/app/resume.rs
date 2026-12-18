@@ -77,7 +77,7 @@ impl RootView {
         let opening = cx.background_spawn(async move {
             launch.resume(&project, &state, &row, &checks, &cancelled)
         });
-        self.finish_resume(opening, token, true, window, cx);
+        Self::finish_resume(opening, token, true, window, cx);
         cx.notify();
     }
 
@@ -208,7 +208,7 @@ impl RootView {
         let opening = cx.background_spawn(async move {
             launch.resume(&project, &state, &row, &checks, &cancelled)
         });
-        self.finish_resume(opening, token, false, window, cx);
+        Self::finish_resume(opening, token, false, window, cx);
         cx.notify();
     }
 
@@ -216,12 +216,11 @@ impl RootView {
     /// Keep ownership outside the foreground closure so window/entity loss
     /// cannot implicitly drop a writer and advertise completion before reap.
     fn finish_resume(
-        &mut self,
         opening: gpui::Task<Result<ResumeOutcome, ()>>,
         token: Arc<AtomicBool>,
         sidebar: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        window: &Window,
+        cx: &Context<Self>,
     ) {
         cx.spawn_in(window, async move |this, cx| {
             let mut result = Some(opening.await);
@@ -245,7 +244,8 @@ impl RootView {
                     Ok(resumed) => {
                         // A duplicate may have appeared while opening. Return
                         // its unimported session for background disposal too.
-                        if let Some(discarded) = this.import_resumed(project, resumed, window, cx) {
+                        if let Some(discarded) = this.import_resumed(&project, resumed, window, cx)
+                        {
                             result = Some(Ok(discarded));
                         }
                         if sidebar {
@@ -288,7 +288,7 @@ impl RootView {
 
     pub(super) fn import_resumed(
         &mut self,
-        project: PathBuf,
+        project: &Path,
         resumed: ResumeOutcome,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -361,12 +361,17 @@ impl RootView {
             .and_then(|session| session.session_name.clone())
             .or(Some(saved.title));
         chat.session = session;
-        self.chats.entry(project.clone()).or_default().push(chat);
-        self.select_chat(&project, id, cx);
+        self.chats
+            .entry(project.to_path_buf())
+            .or_default()
+            .push(chat);
+        self.select_chat(project, id, cx);
         self.composer_focus.focus(window, cx);
         None
     }
 
+    // GPUI supplies f32 pixel ratios; Rust’s saturating float-to-usize cast preserves the existing page-step behavior.
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     fn resume_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(chooser) = &mut self.resume_chooser else {
             return;
@@ -414,6 +419,8 @@ impl RootView {
         cx.notify();
     }
 
+    // GPUI element tree for the resume view; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_resume(
         &self,
         window: &mut Window,
@@ -428,7 +435,7 @@ impl RootView {
             chooser.focus.focus(window, cx);
         }
         div().size_full().flex().flex_col().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("resume-dialog").role(gpui::Role::Dialog).aria_label("Resume Pi Session")
             .track_focus(&chooser.focus).tab_group()
             .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
@@ -478,7 +485,7 @@ impl RootView {
                         div().id(format!("resume-session-{index}")).role(gpui::Role::ListItem)
                             .debug_selector(move || format!("resume-session-{index}"))
                             .flex_none().flex().flex_col().gap_1().p_2().mb_3().border_1()
-                            .border_color(rgb(if index == chooser.cursor { TEXT_PRIMARY } else { 0x454851 }))
+                            .border_color(rgb(if index == chooser.cursor { TEXT_PRIMARY } else { 0x0045_4851 }))
                             .child(div().id(format!("open-resume-{index}")).role(gpui::Role::Button)
                                 .aria_label(format!("Open session {}", row.title))
                                 .cursor_pointer().child(text!("Open session"))
@@ -599,7 +606,7 @@ mod tests {
                         if mode == "duplicate" {
                             assert!(
                                 root.import_resumed(
-                                    project.clone(),
+                                    &project,
                                     ResumeOutcome::HistoryOnly(Box::new(crate::pi::HistoryOnly {
                                         saved: saved.clone(),
                                         history: vec![],
@@ -640,7 +647,7 @@ mod tests {
                             });
                         }
                         root.resume_pending = true;
-                        root.finish_resume(
+                        RootView::finish_resume(
                             gpui::Task::ready(Ok(ResumeOutcome::Session(Box::new(
                                 crate::pi::ResumedSession {
                                     session,

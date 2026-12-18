@@ -36,7 +36,7 @@ pub fn collect_a11y_texts(value: &serde_json::Value, out: &mut Vec<String>) {
 /// Scroll only the real sidebar list until the actual target fits inside
 /// its viewport. Never click an offscreen debug bound over a fixed action.
 pub fn click_sidebar_item(
-    cx: &mut TestAppContext,
+    cx: &TestAppContext,
     vctx: &mut VisualTestContext,
     selector: &'static str,
 ) {
@@ -140,7 +140,7 @@ pub fn read_project_state(
 
 /// Drives the executor and refreshes the accessibility tree after a view
 /// state change so the next [`read_a11y_texts`] observes the updated sidebar.
-pub fn settle_for_a11y(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+pub fn settle_for_a11y(cx: &TestAppContext, vctx: &mut VisualTestContext) {
     cx.run_until_parked();
     vctx.simulate_accessibility_activation();
     cx.run_until_parked();
@@ -189,7 +189,7 @@ pub fn install_readiness_pi(fixture: &DisposableFixture, outcome: &str) {
     std::fs::create_dir_all(&bin).unwrap();
     // Synthetic secret used only to prove raw stdout/stderr is never presented.
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, os, sys, time
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -238,7 +238,7 @@ for line in sys.stdin:
     print(json.dumps({{'id': request['id'], 'type': 'response', 'command': kind,
         'success': outcome != 'rpc-error', 'data': data,
         'error': 'synthetic-secret-SPI014'}}), flush=True)
-"#
+"
     );
     let executable = bin.join("pi");
     std::fs::write(&executable, script).unwrap();
@@ -309,7 +309,7 @@ pub fn install_chat_pi(fixture: &DisposableFixture, outcome: &str) {
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, os, sys
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -368,7 +368,7 @@ for line in sys.stdin:
     else:
         sys.exit(4)
     emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
-"#,
+",
         receipt = fixture.root().join("pi-started"),
     );
     std::fs::write(bin.join("pi"), script).unwrap();
@@ -440,7 +440,7 @@ pub fn install_inspecting_pi(fixture: &DisposableFixture, inspection: &str) {
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, sys
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -462,7 +462,7 @@ for line in sys.stdin:
         import contextlib, io
         result = io.StringIO()
         with contextlib.redirect_stdout(result):
-            exec({inspect:?}, {{'mutate': request['message'] == 'mutate A'}})
+            exec({inspection:?}, {{'mutate': request['message'] == 'mutate A'}})
         emit({{'id':request['id'], 'type':'response','command':kind,'success':True,'data':{{'disposition':'started'}}}})
         emit({{'type':'message_end', 'message':{{'role':'assistant','content':[{{'type':'text','text':result.getvalue().strip()}}], 'stopReason':'stop'}}}})
         emit({{'type':'agent_settled','aborted':False}})
@@ -470,8 +470,7 @@ for line in sys.stdin:
     else:
         sys.exit(4)
     emit({{'id':request['id'],'type':'response','command':kind,'success':True,'data':data}})
-"#,
-        inspect = inspection
+"
     );
     std::fs::write(bin.join("pi"), script).unwrap();
     std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -495,13 +494,13 @@ pub fn effective_path(
 
 // SPI-026 substitutes only Pi's executable boundary. All assertions inspect
 // the production composer/a11y tree or the external prompt-delivery inbox.
-pub fn install_spi026_profile(fixture: &DisposableFixture, profile: serde_json::Value) {
+pub fn install_spi026_profile(fixture: &DisposableFixture, profile: &serde_json::Value) {
     use std::os::unix::fs::PermissionsExt;
     std::fs::write(fixture.root().join("profile.json"), profile.to_string()).unwrap();
     let bin = fixture.root().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = format!(
-        r#"#!/usr/bin/python3
+        r"#!/usr/bin/python3
 import json, sys
 import os, uuid
 session_id = str(uuid.uuid4())
@@ -522,7 +521,7 @@ for line in sys.stdin:
         response['data'] = {{'levels': [{{'secret': 'SPI026-private-diagnostic'}}]}}
     print(json.dumps(response), flush=True)
     if kind == 'prompt': print(json.dumps({{'type': 'agent_settled', 'aborted': False}}), flush=True)
-"#,
+",
         root = fixture.root().to_str().unwrap(),
     );
     std::fs::write(bin.join("pi"), script).unwrap();
@@ -615,12 +614,12 @@ pub fn spi030_cli_history(
 
 // Exercise the real session-discovery shortcut without a sidebar button or
 // replacing the current draft with command text.
-pub fn open_session_chooser(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+pub fn open_session_chooser(cx: &TestAppContext, vctx: &mut VisualTestContext) {
     vctx.simulate_keystrokes("cmd-shift-o");
     settle_for_a11y(cx, vctx);
 }
 
-pub fn spi030_click(cx: &mut TestAppContext, vctx: &mut VisualTestContext, selector: &'static str) {
+pub fn spi030_click(cx: &TestAppContext, vctx: &mut VisualTestContext, selector: &'static str) {
     let bounds = vctx
         .debug_bounds(selector)
         .unwrap_or_else(|| panic!("missing control {selector}"));
@@ -656,12 +655,18 @@ pub fn install_spi031_history(fixture: &DisposableFixture) -> std::path::PathBuf
         serde_json::json!({"type":"message", "message":{"role":"toolResult", "toolCallId":"saved-tool", "toolName":"read", "isError":false,
             "content":[{"type":"text", "text":"SPI031 saved tool output"}], "details":{"private":"SPI031 opaque details"}}}),
     ];
-    std::fs::write(
-        &path,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&path, crate::shared::fixture_jsonl(&entries)).unwrap();
     path
+}
+
+/// Serialize fixture values as newline-delimited JSON, including the final newline.
+#[must_use]
+pub fn fixture_jsonl(entries: &[serde_json::Value]) -> String {
+    use std::fmt::Write as _;
+    entries.iter().fold(String::new(), |mut output, entry| {
+        writeln!(output, "{entry}").expect("writing to a String cannot fail");
+        output
+    })
 }
 
 // SPI-045: drive the production slash/selector/send controls. Only Pi's external
@@ -687,11 +692,7 @@ pub fn install_spi045_history(fixture: &DisposableFixture) -> std::path::PathBuf
             serde_json::json!(format!("turn-{}", index - 1))
         };
     }
-    std::fs::write(
-        &history,
-        entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-    )
-    .unwrap();
+    std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
     std::fs::write(
         fixture.root().join("bin/pi"),
         include_str!("../support/spi045_rpc.py"),
@@ -700,7 +701,7 @@ pub fn install_spi045_history(fixture: &DisposableFixture) -> std::path::PathBuf
     history
 }
 
-pub fn spi045_slash(cx: &mut TestAppContext, vctx: &mut VisualTestContext, command: &str) {
+pub fn spi045_slash(cx: &TestAppContext, vctx: &mut VisualTestContext, command: &str) {
     spi030_click(cx, vctx, "chat-composer");
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input(command);

@@ -24,6 +24,10 @@
 //! fixtures) are reused from the SPI-003 probe in [`crate::pi_probe`] and
 //! the SPI-004 probe in [`crate::session_probe`].
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -39,11 +43,12 @@ pub const EVENTS_MARKER: &str = "SPI-005 EVENTS OK";
 /// scenarios (harmless: a `sleep` + `echo` bash call, or a numbered list).
 pub const LONG_RUN_MARKER_PREFIX: &str = "SPI-005 LONG RUN";
 
-/// Session event / record types documented by the installed Pi
-/// (`docs/json.md` of `@earendil-works/pi-coding-agent` 1.8.0). `session` is
-/// the stream header; `bash_execution_update` and `extension_error` are
-/// RPC-only; `response` is the RPC command-response record (not a session
-/// event, but part of the RPC wire protocol).
+/// Session event / record types documented by the installed Pi (`docs/json.md`
+/// of `@earendil-works/pi-coding-agent` 1.8.0).
+///
+/// `session` is the stream header; `bash_execution_update` and
+/// `extension_error` are RPC-only; `response` is the RPC command-response
+/// record (not a session event, but part of the RPC wire protocol).
 pub const DOCUMENTED_RPC_RECORDS: &[&str] = &[
     "session",
     "agent_start",
@@ -111,7 +116,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -135,7 +140,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),
@@ -150,6 +155,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -161,20 +167,23 @@ impl ScenarioReport {
 
 /// Creates a disposable probe root directory under the system temp dir,
 /// named `spi-005-<prefix>-<pid>-<nanos>`.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root(prefix: &str) -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-005-{prefix}-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
 }
 
 /// Builds the harmless prompt for one long run (isolation / stop-confirm).
-/// It asks for a `sleep`-backed bash call so the run stays active long
-/// enough to be stopped, with a text-list fallback if the model does not
-/// use tools.
+///
+/// It asks for a `sleep`-backed bash call so the run stays active long enough
+/// to be stopped, with a text-list fallback if the model does not use tools.
+#[must_use]
 pub fn long_run_prompt(marker: &str) -> String {
     format!(
         "Use the bash tool to run exactly this command: sleep 30 && echo {marker}. \
@@ -186,6 +195,7 @@ pub fn long_run_prompt(marker: &str) -> String {
 
 /// Builds the harmless prompt for the event-coverage scenario: one bash tool
 /// call plus a final marker line.
+#[must_use]
 pub fn events_prompt() -> String {
     format!(
         "Use the bash tool to run exactly this command: echo {EVENTS_MARKER}. \
@@ -198,9 +208,11 @@ pub fn events_prompt() -> String {
 // RPC run driver
 // ---------------------------------------------------------------------------
 
-/// A spawned RPC-mode Pi process driven by JSONL commands, with bounded
-/// waits and continuous event collection. Reuses [`pi_probe::spawn_jsonl`]
-/// so stdout/stderr pipes are drained by reader threads and cannot stall Pi.
+/// A spawned RPC-mode Pi process driven by JSONL commands, with bounded waits
+/// and continuous event collection.
+///
+/// Reuses [`pi_probe::spawn_jsonl`] so stdout/stderr pipes are drained by
+/// reader threads and cannot stall Pi.
 pub struct RunDriver {
     process: pi_probe::JsonlProcess,
     /// Ordered observed record labels (top-level `type`, plus the nested
@@ -234,6 +246,9 @@ pub struct RunDriver {
 impl RunDriver {
     /// Spawns `pi` in RPC mode inside `cwd` with the given launch arguments
     /// (e.g. `--no-session`; tools stay enabled so tool events are exposed).
+    ///
+    /// # Errors
+    /// Starting the Pi process or setting up its pipes fails.
     pub fn spawn(pi_bin: &Path, cwd: &Path, launch_args: &[String]) -> std::io::Result<Self> {
         let mut args: Vec<String> = vec!["--mode".into(), "rpc".into()];
         for arg in launch_args {
@@ -243,7 +258,7 @@ impl RunDriver {
         }
         let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
         let process = pi_probe::spawn_jsonl(pi_bin, cwd, &arg_refs, false)?;
-        Ok(RunDriver {
+        Ok(Self {
             process,
             event_labels: Vec::new(),
             records: Vec::new(),
@@ -260,6 +275,9 @@ impl RunDriver {
     }
 
     /// Writes one JSON command record to the process stdin.
+    ///
+    /// # Errors
+    /// The stdin pipe is closed, or writing or flushing the command fails.
     pub fn send(&mut self, request: &Value) -> std::io::Result<()> {
         if let Some(stdin) = self.process.child.stdin.as_mut() {
             writeln!(stdin, "{request}")?;
@@ -273,12 +291,18 @@ impl RunDriver {
     }
 
     /// Sends a `prompt` command.
+    ///
+    /// # Errors
+    /// The command cannot be written to Pi stdin.
     pub fn send_prompt(&mut self, id: &str, message: &str) -> std::io::Result<()> {
         self.send(&json!({"id": id, "type": "prompt", "message": message}))
     }
 
     /// Sends an `abort` command (docs/rpc-commands.md: aborts the current
     /// operation and waits for the session to become idle before responding).
+    ///
+    /// # Errors
+    /// The command cannot be written to Pi stdin.
     pub fn send_abort(&mut self, id: &str) -> std::io::Result<()> {
         self.send(&json!({"id": id, "type": "abort"}))
     }
@@ -286,6 +310,9 @@ impl RunDriver {
     /// Reads one record, updating the driver state. Returns `Ok(None)` when
     /// the stdout channel disconnects (process exited / pipe closed), and an
     /// IO error when the deadline expires first.
+    ///
+    /// # Errors
+    /// The deadline expires before a record arrives. A disconnected channel returns `Ok(None)`.
     pub fn recv(&mut self, deadline: Instant) -> std::io::Result<Option<Value>> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
@@ -302,22 +329,19 @@ impl RunDriver {
             }
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
         };
-        Ok(Some(self.consume_line(line)))
+        Ok(Some(self.consume_line(&line)))
     }
 
     /// Parses one raw stdout line into driver state (parse + observe),
     /// returning the record value (or `Null` when unparseable). Shared by
     /// [`Self::recv`] and [`Self::drain_quiet`].
-    fn consume_line(&mut self, line: String) -> Value {
-        match serde_json::from_str(&line) {
-            Ok(value) => {
-                self.observe(&value);
-                value
-            }
-            Err(_) => {
-                self.error_notes.push(format!("unparseable record: {line}"));
-                Value::Null
-            }
+    fn consume_line(&mut self, line: &str) -> Value {
+        if let Ok(value) = serde_json::from_str(line) {
+            self.observe(&value);
+            value
+        } else {
+            self.error_notes.push(format!("unparseable record: {line}"));
+            Value::Null
         }
     }
 
@@ -330,6 +354,9 @@ impl RunDriver {
     /// — so growth across the barrier counts post-barrier emissions, not
     /// pre-abort buffered records. Returns true when the channel disconnected
     /// (process exited) during the drain.
+    ///
+    /// # Errors
+    /// This method currently returns no errors; the result type is retained for its existing callers.
     pub fn drain_quiet(&mut self, quiet_duration: Duration) -> std::io::Result<bool> {
         let mut deadline = Instant::now() + quiet_duration;
         loop {
@@ -339,7 +366,7 @@ impl RunDriver {
             }
             match self.process.stdout_lines.recv_timeout(remaining) {
                 Ok(line) => {
-                    self.consume_line(line);
+                    self.consume_line(&line);
                     deadline = Instant::now() + quiet_duration;
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => return Ok(false),
@@ -367,14 +394,13 @@ impl RunDriver {
                     .and_then(|update| update.get("type"))
                     .and_then(Value::as_str)
                     .unwrap_or("<missing>");
-                if nested == "text_delta" {
-                    if let Some(delta) = value
+                if nested == "text_delta"
+                    && let Some(delta) = value
                         .get("assistantMessageEvent")
                         .and_then(|update| update.get("delta"))
                         .and_then(Value::as_str)
-                    {
-                        self.streamed_text.push_str(delta);
-                    }
+                {
+                    self.streamed_text.push_str(delta);
                 }
                 if nested == "error" {
                     self.error_notes.push(format!(
@@ -449,6 +475,9 @@ impl RunDriver {
     /// Reads records until `predicate` holds or the deadline expires.
     /// Returns true when the predicate held, false when the stdout channel
     /// disconnected first (process exited). Propagates deadline expiry.
+    ///
+    /// # Errors
+    /// The record wait reaches its deadline before the predicate holds.
     pub fn wait_until<F>(&mut self, deadline: Instant, mut predicate: F) -> std::io::Result<bool>
     where
         F: FnMut(&Self) -> bool,
@@ -465,7 +494,8 @@ impl RunDriver {
     }
 
     /// True once an `agent_settled` record has been observed.
-    pub fn settled(&self) -> bool {
+    #[must_use]
+    pub const fn settled(&self) -> bool {
         self.settled_at.is_some()
     }
 
@@ -473,12 +503,14 @@ impl RunDriver {
     /// streamed text or tool execution records. Unlike [`Self::activity_observed`]
     /// this excludes a bare `message_start`, so a stop requested after this
     /// predicate holds is guaranteed to have partial output to retain.
-    pub fn user_output(&self) -> bool {
+    #[must_use]
+    pub const fn user_output(&self) -> bool {
         !self.streamed_text.is_empty() || !self.tool_records.is_empty()
     }
 
     /// True when the first activity of the run was observed (streamed text,
     /// tool activity, or any assistant message).
+    #[must_use]
     pub fn activity_observed(&self) -> bool {
         !self.streamed_text.is_empty()
             || !self.tool_records.is_empty()
@@ -491,6 +523,9 @@ impl RunDriver {
     /// Orderly shutdown: closes stdin (docs/rpc.md: requests an orderly
     /// shutdown), waits up to 30s for exit, then collects a bounded stderr
     /// tail. If the process does not exit, it is killed (bounded probe).
+    ///
+    /// # Errors
+    /// Waiting for or terminating the Pi child process fails.
     pub fn shutdown(mut self) -> std::io::Result<ShutdownOutcome> {
         drop(self.process.child.stdin.take());
         let status =
@@ -504,13 +539,14 @@ impl RunDriver {
         }
         Ok(ShutdownOutcome {
             exit_code: status.code(),
-            terminated_by_signal: cfg!(unix).then(|| signal_of(&status)),
+            terminated_by_signal: cfg!(unix).then(|| signal_of(status)),
             stderr_tail,
             error_notes: self.error_notes,
         })
     }
 
     /// The OS process id of the spawned Pi process.
+    #[must_use]
     pub fn pid(&self) -> u32 {
         self.process.child.id()
     }
@@ -518,6 +554,9 @@ impl RunDriver {
     /// Sends SIGKILL to the process (simulates a crashed/unreachable Pi for
     /// the unconfirmed-stop scenario). The stdout channel disconnects, which
     /// the driver reports as `recv -> Ok(None)`.
+    ///
+    /// # Errors
+    /// Sending the kill request to the child process fails.
     pub fn kill(&mut self) -> std::io::Result<()> {
         self.process.child.kill()?;
         Ok(())
@@ -539,14 +578,14 @@ pub struct ShutdownOutcome {
 /// Returns the terminating signal of `status` on Unix, or `None` when the
 /// process exited normally.
 #[cfg(unix)]
-fn signal_of(status: &std::process::ExitStatus) -> Option<i32> {
+fn signal_of(status: std::process::ExitStatus) -> Option<i32> {
     use std::os::unix::process::ExitStatusExt;
     status.signal()
 }
 
 /// Non-Unix fallback: signal termination is not observable.
 #[cfg(not(unix))]
-fn signal_of(_status: &std::process::ExitStatus) -> Option<i32> {
+fn signal_of(_status: std::process::ExitStatus) -> Option<i32> {
     None
 }
 
@@ -571,9 +610,7 @@ fn labels_documented(labels: &[String]) -> (bool, Vec<String>) {
             None => (label.as_str(), None),
         };
         let top_ok = DOCUMENTED_RPC_RECORDS.contains(&top);
-        let nested_ok = nested
-            .map(|nested| DOCUMENTED_NESTED_EVENTS.contains(&nested))
-            .unwrap_or(true);
+        let nested_ok = nested.is_none_or(|nested| DOCUMENTED_NESTED_EVENTS.contains(&nested));
         if !top_ok || !nested_ok {
             unknown.push(label.clone());
         }
@@ -586,11 +623,15 @@ fn labels_documented(labels: &[String]) -> (bool, Vec<String>) {
 // ---------------------------------------------------------------------------
 
 /// Runs the `events` scenario: one RPC run with tools enabled exercises a
-/// harmless bash tool call and streams to `agent_settled`; the same prompt is
-/// then run through the one-shot JSON CLI (`pi --mode json`). The probe
-/// captures every observed record label, verifies all labels are documented,
-/// and compares the user-visible detail (tool arguments, output, errors,
-/// status, progress) between the RPC stream and the CLI.
+/// harmless bash tool call and streams to `agent_settled`;
+///
+/// the same prompt is then run through the one-shot JSON CLI (`pi --mode
+/// json`). The probe captures every observed record label, verifies all labels
+/// are documented, and compares the user-visible detail (tool arguments,
+/// output, errors, status, progress) between the RPC stream and the CLI.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded record wait fails.
 pub fn run_events_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -606,7 +647,7 @@ pub fn run_events_scenario(
     let deadline = Instant::now() + timeout;
     let mut rpc = RunDriver::spawn(pi_bin, &work, &launch)?;
     rpc.send_prompt("events-prompt", &events_prompt())?;
-    let rpc_active = rpc.wait_until(deadline, |driver| driver.settled())?;
+    let rpc_active = rpc.wait_until(deadline, RunDriver::settled)?;
 
     report.notes.push(format!(
         "RPC launch args: --mode rpc {}; elapsed budget {}s",
@@ -623,12 +664,13 @@ pub fn run_events_scenario(
     report.check(
         "RPC: every observed record type is documented",
         rpc_documented,
-        match rpc_unknown.is_empty() {
-            true => format!(
+        if rpc_unknown.is_empty() {
+            format!(
                 "all {} labels covered by docs/json.md",
                 rpc.event_labels.len()
-            ),
-            false => format!("undocumented labels: {rpc_unknown:?}"),
+            )
+        } else {
+            format!("undocumented labels: {rpc_unknown:?}")
         },
     );
     report.check(
@@ -660,28 +702,25 @@ pub fn run_events_scenario(
         .tool_records
         .iter()
         .find(|record| record.get("type").and_then(Value::as_str) == Some("tool_execution_update"));
-    match tool_start {
-        Some(start) => {
-            let args = start.get("args");
-            report.check(
-                "RPC: tool arguments exposed in tool_execution_start",
-                args.is_some_and(|args| !args.is_null()),
-                format!(
-                    "toolName = {:?}, args = {}",
-                    start.get("toolName").and_then(Value::as_str),
-                    truncate(&args.map(Value::to_string).unwrap_or_default(), 300)
-                ),
-            );
-        }
-        None => {
-            report.environment_blocked = true;
-            report.notes.push(
-                "environment blocked: no tool_execution_start observed; the configured \
+    if let Some(start) = tool_start {
+        let args = start.get("args");
+        report.check(
+            "RPC: tool arguments exposed in tool_execution_start",
+            args.is_some_and(|args| !args.is_null()),
+            format!(
+                "toolName = {:?}, args = {}",
+                start.get("toolName").and_then(Value::as_str),
+                truncate(&args.map_or_default(Value::to_string), 300)
+            ),
+        );
+    } else {
+        report.environment_blocked = true;
+        report.notes.push(
+            "environment blocked: no tool_execution_start observed; the configured \
                  model did not exercise a tool call, so tool-argument parity cannot be \
                  compared"
-                    .into(),
-            );
-        }
+                .into(),
+        );
     }
     if let Some(end) = tool_end {
         let result = end.get("result");
@@ -691,7 +730,7 @@ pub fn run_events_scenario(
             format!(
                 "isError = {:?}, result = {}",
                 end.get("isError"),
-                truncate(&result.map(Value::to_string).unwrap_or_default(), 300)
+                truncate(&result.map_or_default(Value::to_string), 300)
             ),
         );
     }
@@ -728,12 +767,13 @@ pub fn run_events_scenario(
     report.check(
         "CLI: every observed record type is documented",
         cli_documented,
-        match cli_unknown.is_empty() {
-            true => format!(
+        if cli_unknown.is_empty() {
+            format!(
                 "all {} labels covered by docs/json.md",
                 cli.event_labels.len()
-            ),
-            false => format!("undocumented labels: {cli_unknown:?}"),
+            )
+        } else {
+            format!("undocumented labels: {cli_unknown:?}")
         },
     );
     report.check(
@@ -840,8 +880,10 @@ fn run_cli_collect(
         }
         let line = match process.stdout_lines.recv_timeout(remaining) {
             Ok(line) => line,
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
+            Err(
+                std::sync::mpsc::RecvTimeoutError::Disconnected
+                | std::sync::mpsc::RecvTimeoutError::Timeout,
+            ) => break,
         };
         let value: Value = match serde_json::from_str(&line) {
             Ok(value) => value,
@@ -863,7 +905,7 @@ fn run_cli_collect(
             }
             "tool_execution_start" | "tool_execution_update" | "tool_execution_end" => {
                 if tool_records.len() < 50 {
-                    tool_records.push(value.clone());
+                    tool_records.push(value);
                 }
                 event_labels.push(record_type);
             }
@@ -905,8 +947,12 @@ fn run_cli_collect(
 
 /// Runs the `isolation` scenario: start two harmless long runs as two RPC
 /// sessions (two Pi processes, each in its own disposable working folder),
+///
 /// stop one with `abort`, and observe that it retains partial output and
 /// terminates while the other continues to completion.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded record wait fails.
 pub fn run_isolation_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1027,8 +1073,7 @@ pub fn run_isolation_scenario(
             truncate(
                 &start
                     .get("args")
-                    .map(|args| args.to_string())
-                    .unwrap_or_else(|| "<none>".to_string()),
+                    .map_or_else(|| "<none>".to_string(), std::string::ToString::to_string),
                 300
             )
         ));
@@ -1054,7 +1099,7 @@ pub fn run_isolation_scenario(
     // B must have continued: it settles on its own, un-aborted, after A's
     // stop was requested (wall-clock ordering is externally observable).
     let b_deadline = Instant::now() + timeout;
-    let b_settled = run_b.wait_until(b_deadline, |driver| driver.settled())?;
+    let b_settled = run_b.wait_until(b_deadline, RunDriver::settled)?;
     // Growth across the post-abort barrier = records emitted after A's stop
     // was requested (pre-abort buffered records were drained into the
     // barrier before counting).
@@ -1100,8 +1145,7 @@ pub fn run_isolation_scenario(
         "B settled {:.1}s after A's abort was sent",
         run_b
             .settled_at
-            .map(|at| at.duration_since(abort_sent_at).as_secs_f64())
-            .unwrap_or(-1.0)
+            .map_or(-1.0, |at| at.duration_since(abort_sent_at).as_secs_f64())
     ));
 
     let outcome_b = run_b.shutdown()?;
@@ -1125,11 +1169,14 @@ pub fn run_isolation_scenario(
 ///    response and `agent_settled` with `aborted: true`;
 /// 2. idle abort: an `abort` on a session with no active run must NOT be
 ///    reported as a confirmed run cancellation (observed Pi 1.8.0: the idle
-///    abort answers with a success response but emits no new agent_settled);
+///    abort answers with a success response but emits no new `agent_settled`);
 /// 3. dead process: a Pi process killed mid-run cannot confirm a stop
 ///    (transport failure / no response), which the probe distinguishes;
 /// 4. termination: SIGTERM on an idle Pi process ends it (orderly shutdown
 ///    per docs/rpc.md), observed via process exit.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded record wait fails.
 pub fn run_stop_confirm_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -1218,8 +1265,7 @@ pub fn run_stop_confirm_scenario(
                     idle_abort_response = run.abort_responses.last().cloned();
                 }
             }
-            Ok(None) => break,
-            Err(_) => break,
+            Ok(None) | Err(_) => break,
         }
     }
     let idle_success = idle_abort_response
@@ -1237,8 +1283,7 @@ pub fn run_stop_confirm_scenario(
              answers the command",
             truncate(
                 &idle_abort_response
-                    .map(|response| response.to_string())
-                    .unwrap_or_else(|| "<none>".to_string()),
+                    .map_or_else(|| "<none>".to_string(), |response| response.to_string()),
                 200
             ),
             run.settled_count
@@ -1268,16 +1313,10 @@ pub fn run_stop_confirm_scenario(
         let mut confirmed_after_death = false;
         if send_result.is_ok() {
             let probe_deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match dying.recv(probe_deadline) {
-                    Ok(Some(_)) => {
-                        if dying.settled_aborted == Some(true) {
-                            confirmed_after_death = true;
-                            break;
-                        }
-                    }
-                    Ok(None) => break,
-                    Err(_) => break,
+            while let Ok(Some(_)) = dying.recv(probe_deadline) {
+                if dying.settled_aborted == Some(true) {
+                    confirmed_after_death = true;
+                    break;
                 }
             }
         }
@@ -1286,7 +1325,7 @@ pub fn run_stop_confirm_scenario(
             send_result.is_err() || !confirmed_after_death,
             match &send_result {
                 Err(err) => format!("abort write failed after process death: {err}"),
-                Ok(_) => format!(
+                Ok(()) => format!(
                     "abort write accepted but no confirmation observed \
                      (confirmed_after_death = {confirmed_after_death}); the probe \
                      must keep the run visible and allow retry rather than report \
@@ -1294,7 +1333,6 @@ pub fn run_stop_confirm_scenario(
                 ),
             },
         );
-        let _ = dying.shutdown();
     } else {
         report.environment_blocked = true;
         report.notes.push(
@@ -1302,8 +1340,8 @@ pub fn run_stop_confirm_scenario(
              run activity"
                 .into(),
         );
-        let _ = dying.shutdown();
     }
+    let _ = dying.shutdown();
 
     // 4. Termination: SIGTERM on an idle Pi process ends it (docs/rpc.md:
     //    SIGTERM and SIGHUP start an orderly shutdown).
@@ -1312,10 +1350,7 @@ pub fn run_stop_confirm_scenario(
     let term = Command::new("kill")
         .args(["-TERM", &pid.to_string()])
         .output();
-    let term_ok = term
-        .as_ref()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
+    let term_ok = term.as_ref().is_ok_and(|output| output.status.success());
     let mut exited = false;
     let mut exit_signal = None;
     if term_ok {
@@ -1324,7 +1359,7 @@ pub fn run_stop_confirm_scenario(
             match idle.process.child.try_wait() {
                 Ok(Some(status)) => {
                     exited = true;
-                    exit_signal = cfg!(unix).then(|| signal_of(&status));
+                    exit_signal = cfg!(unix).then(|| signal_of(status));
                     break;
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(100)),

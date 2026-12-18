@@ -17,7 +17,7 @@ pub(super) struct DeleteDialog {
 }
 
 impl RootView {
-    pub(super) fn delete_control(&self, chat: &Chat, cx: &mut Context<Self>) -> gpui::AnyElement {
+    pub(super) fn delete_control(chat: &Chat, cx: &Context<Self>) -> gpui::AnyElement {
         div().id("delete-session").role(gpui::Role::Button).aria_label("Delete session")
             .aria_description(if chat.history_key.is_some() {
                 "Move only this saved session to macOS Trash after confirmation; running sessions must be stopped first"
@@ -95,10 +95,10 @@ impl RootView {
         }
         self.chats.iter().any(|(project, chats)| {
             chats.iter().any(|chat| {
-                let matches = match &dialog.key {
-                    Some(key) => chat.history_key.as_ref() == Some(key),
-                    None => project == &dialog.project && chat.id == dialog.id,
-                };
+                let matches = dialog.key.as_ref().map_or_else(
+                    || project == &dialog.project && chat.id == dialog.id,
+                    |key| chat.history_key.as_ref() == Some(key),
+                );
                 matches && chat.is_busy()
             })
         })
@@ -314,6 +314,8 @@ impl RootView {
         cx.notify();
     }
 
+    // GPUI element tree for the delete confirmation; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_delete(
         &self,
         window: &mut Window,
@@ -348,9 +350,9 @@ impl RootView {
                 .and_then(|chats| chats.iter().find(|chat| chat.id == dialog.id))
                 .and_then(|chat| chat.session_notice.as_deref())
                 .filter(|notice| notice.starts_with("Could not save draft deletion."));
-            failure.map(str::to_owned).unwrap_or_else(|| format!(
+            failure.map_or_else(|| format!(
                 "This permanently deletes the unsent draft “{}”. Project files, working folders and saved Pi sessions are not deleted.", dialog.name
-            ))
+            ), str::to_owned)
         };
         let popup = div()
             .w(px(550.))
@@ -362,8 +364,8 @@ impl RootView {
             .p_6()
             .rounded_lg()
             .shadow_xl()
-            .bg(rgb(0x2b2b2b))
-            .text_color(rgb(0xf5f5f5))
+            .bg(rgb(0x002b_2b2b))
+            .text_color(rgb(0x00f5_f5f5))
             .debug_selector(|| "delete-popup".to_owned())
             .id("delete-dialog")
             .role(gpui::Role::Dialog)
@@ -371,10 +373,10 @@ impl RootView {
             .track_focus(&dialog.focus)
             .tab_group()
             .on_action(cx.listener(|this, _: &FocusNext, window, cx| {
-                this.cycle_delete_focus(false, window, cx)
+                this.cycle_delete_focus(false, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusPrevious, window, cx| {
-                this.cycle_delete_focus(true, window, cx)
+                this.cycle_delete_focus(true, window, cx);
             }))
             .on_action(cx.listener(|this, _: &StopRun, window, cx| {
                 this.cancel_delete(window, cx);
@@ -407,8 +409,8 @@ impl RootView {
                             .items_center()
                             .justify_center()
                             .rounded_sm()
-                            .text_color(rgb(0xc8c8c8))
-                            .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
+                            .text_color(rgb(0x00c8_c8c8))
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x000a_84ff)))
                             .child(
                                 gpui::svg()
                                     .data(include_bytes!("../../assets/close.svg"))
@@ -418,7 +420,7 @@ impl RootView {
                             .when(!dialog.pending, |v| {
                                 v.cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_delete(window, cx)
+                                        this.cancel_delete(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -440,7 +442,7 @@ impl RootView {
                     .min_h_0()
                     .overflow_y_scroll()
                     .text_size(px(18.))
-                    .text_color(rgb(0x969696))
+                    .text_color(rgb(0x0096_9696))
                     .child(text!(description)),
             )
             .child(
@@ -466,15 +468,15 @@ impl RootView {
                             .text_size(px(19.))
                             .rounded_2xl()
                             .border_1()
-                            .border_color(rgb(0x424242))
-                            .bg(rgb(0x303030))
-                            .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
+                            .border_color(rgb(0x0042_4242))
+                            .bg(rgb(0x0030_3030))
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x000a_84ff)))
                             .child(text!("Cancel"))
                             .debug_selector(|| "cancel-delete".to_owned())
                             .when(!dialog.pending, |v| {
                                 v.cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_delete(window, cx)
+                                        this.cancel_delete(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -505,16 +507,20 @@ impl RootView {
                             .text_size(px(19.))
                             .rounded_2xl()
                             .border_1()
-                            .border_color(rgb(0x583330))
-                            .bg(rgb(0x50302e))
-                            .text_color(rgb(if can_delete { 0xff453a } else { TEXT_DISABLED }))
-                            .focus_visible(|s| s.border_2().border_color(rgb(0x0a84ff)))
+                            .border_color(rgb(0x0058_3330))
+                            .bg(rgb(0x0050_302e))
+                            .text_color(rgb(if can_delete {
+                                0x00ff_453a
+                            } else {
+                                TEXT_DISABLED
+                            }))
+                            .focus_visible(|s| s.border_2().border_color(rgb(0x000a_84ff)))
                             .child(text!("Delete"))
                             .debug_selector(|| "confirm-delete".to_owned())
                             .when(can_delete, |v| {
                                 v.cursor_pointer()
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_delete(window, cx)
+                                        this.confirm_delete(window, cx);
                                     }))
                                     .on_key_down(cx.listener(
                                         |this, event: &gpui::KeyDownEvent, window, cx| {
@@ -541,7 +547,7 @@ impl RootView {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(gpui::rgba(0x00000080))
+                .bg(gpui::rgba(0x0000_0080))
                 .occlude()
                 .child(popup),
         )
@@ -555,7 +561,7 @@ fn move_history_to_trash(path: &Path, id: &str) -> Result<(), ()> {
 }
 
 fn validate_history(path: &Path, id: &str) -> Result<(), ()> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Read};
     // Fail closed on missing/replaced histories, directories and symlinks.
     // Parent stores may be symlinked: history_key is already canonicalized.
     if !path.is_absolute()
@@ -568,7 +574,6 @@ fn validate_history(path: &Path, id: &str) -> Result<(), ()> {
     }
     let file = std::fs::File::open(path).map_err(|_| ())?;
     let mut line = String::new();
-    use std::io::Read;
     std::io::BufReader::new(file)
         .take(64 * 1024)
         .read_line(&mut line)

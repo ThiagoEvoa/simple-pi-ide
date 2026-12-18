@@ -17,10 +17,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// anything malformed so the transcript simply omits the time.
 pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     let (date, rest) = raw.split_once('T')?;
-    let (time, offset) = match rest.find(['Z', 'z', '+', '-']) {
-        Some(index) => rest.split_at(index),
-        None => (rest, ""),
-    };
+    let (time, offset) = rest
+        .find(['Z', 'z', '+', '-'])
+        .map_or((rest, ""), |index| rest.split_at(index));
 
     let mut date_parts = date.split('-');
     let year: i32 = date_parts.next()?.parse().ok()?;
@@ -47,10 +46,9 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
     } else {
         let (sign, digits) = if let Some(digits) = offset.strip_prefix('-') {
             (-1i64, digits)
-        } else if let Some(digits) = offset.strip_prefix('+') {
-            (1i64, digits)
         } else {
-            return None;
+            let digits = offset.strip_prefix('+')?;
+            (1i64, digits)
         };
         let (hours, minutes) = if let Some((hours, minutes)) = digits.split_once(':') {
             (hours, minutes)
@@ -67,48 +65,50 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<SystemTime> {
         if hours > 23 || minutes > 59 {
             return None;
         }
-        sign * (hours as i64 * 3_600 + minutes as i64 * 60)
+        sign * (i64::from(hours) * 3_600 + i64::from(minutes) * 60)
     };
 
-    let days = days_from_civil(year as i64, month as i64, day as i64);
-    let secs =
-        days * 86_400 + hour as i64 * 3_600 + minute as i64 * 60 + second as i64 - offset_secs;
-    if secs < 0 {
-        return None;
-    }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    let days = days_from_civil(i64::from(year), i64::from(month), i64::from(day));
+    let secs = days * 86_400 + i64::from(hour) * 3_600 + i64::from(minute) * 60 + i64::from(second)
+        - offset_secs;
+    let secs = u64::try_from(secs).ok()?;
+    Some(UNIX_EPOCH + Duration::from_secs(secs))
 }
 
 /// The 12-hour local clock label rendered inside a bubble, e.g. `1:44 PM`.
 pub(super) fn clock_label(at: SystemTime) -> Option<String> {
     let local = local_time(at)?;
-    let hour = local.tm_hour as u32 % 12;
+    let hour = u32::try_from(local.tm_hour).ok()? % 12;
     let hour = if hour == 0 { 12 } else { hour };
     let suffix = if local.tm_hour < 12 { "AM" } else { "PM" };
-    Some(format!("{}:{:02} {}", hour, local.tm_min as u32, suffix))
+    Some(format!(
+        "{}:{:02} {}",
+        hour,
+        u32::try_from(local.tm_min).ok()?,
+        suffix
+    ))
 }
 
 /// Howard Hinnant's `days_from_civil`: the continuous civil-day count from
 /// the Unix epoch, so day ordering never depends on month lengths.
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+const fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = if year >= 0 { year } else { year - 399 } / 400;
     let year_of_era = year - era * 400;
     let month_position = (month + 9) % 12;
     let day_of_year = (153 * month_position + 2) / 5 + day - 1;
-    let day_of_era =
-        year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
     era * 146_097 + day_of_era - 719_468
 }
 
 fn local_time(at: SystemTime) -> Option<libc::tm> {
     let secs = match at.duration_since(UNIX_EPOCH) {
-        Ok(duration) => duration.as_secs() as i64,
-        Err(error) => -(error.duration().as_secs() as i64),
+        Ok(duration) => i64::try_from(duration.as_secs()).ok()?,
+        Err(error) => -i64::try_from(error.duration().as_secs()).ok()?,
     };
     let raw = secs as libc::time_t;
     let mut local: libc::tm = unsafe { std::mem::zeroed() };
-    let pointer = unsafe { libc::localtime_r(&raw, &mut local) };
+    let pointer = unsafe { libc::localtime_r(&raw const raw, &raw mut local) };
     (!pointer.is_null()).then_some(local)
 }
 
@@ -128,6 +128,17 @@ mod tests {
             parse_timestamp("2026-12-17T15:37:20Z"),
             Some(UNIX_EPOCH + Duration::from_secs(UTC_2026_12_17_1537))
         );
+    }
+
+    #[test]
+    fn out_of_range_system_time_has_no_local_label() {
+        let seconds = u64::try_from(i64::MAX).unwrap() + 1;
+        if let Some(at) = UNIX_EPOCH.checked_add(Duration::from_secs(seconds)) {
+            assert!(local_time(at).is_none());
+        }
+        if let Some(at) = UNIX_EPOCH.checked_sub(Duration::from_secs(seconds)) {
+            assert!(local_time(at).is_none());
+        }
     }
 
     #[test]

@@ -1,4 +1,4 @@
-//! GPUI 0.3 exposes only a *will*-quit cleanup hook. AppKit's earlier
+//! GPUI 0.3 exposes only a *will*-quit cleanup hook. `AppKit`'s earlier
 //! applicationShouldTerminate: veto is necessary for Dock Quit / OS requests.
 //! Keep the bridge here; all policy/dialog/run ownership stays in quit.rs.
 use gpui::App;
@@ -17,7 +17,7 @@ thread_local! {
 /// Install once on the main thread, after GPUI creates its application delegate.
 /// No delegate replacement or existing method swizzling. Fail closed if a newer
 /// GPUI adds its own hook; that version needs an explicit compatibility review.
-pub(crate) fn install(cx: &App) {
+pub fn install(cx: &App) {
     let async_app = cx.to_async();
     REQUEST.with(|request| {
         *request.borrow_mut() = Some(Box::new(move || {
@@ -53,7 +53,7 @@ pub(crate) fn install(cx: &App) {
         >(should_terminate);
         assert!(
             objc2::ffi::class_addMethod(
-                class as *const _ as *mut _,
+                std::ptr::from_ref(class).cast_mut(),
                 sel!(applicationShouldTerminate:),
                 implementation,
                 c"Q@:@".as_ptr()

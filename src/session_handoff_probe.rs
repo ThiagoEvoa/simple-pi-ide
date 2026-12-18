@@ -39,6 +39,10 @@
 //! the SPI-003 probe ([`crate::pi_probe`]) and the SPI-004 probe
 //! ([`crate::session_probe`]).
 
+// Dev-only probe (strict-lint policy: see the [lints] table in Cargo.toml):
+// probe scenarios are deliberately single long functions.
+#![allow(clippy::too_many_lines)]
+
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -65,7 +69,7 @@ pub struct Check {
 
 impl Check {
     fn new(name: &str, passed: bool, detail: impl Into<String>) -> Self {
-        Check {
+        Self {
             name: name.to_string(),
             passed,
             detail: detail.into(),
@@ -89,7 +93,7 @@ pub struct ScenarioReport {
 
 impl ScenarioReport {
     fn new(name: &str) -> Self {
-        ScenarioReport {
+        Self {
             name: name.to_string(),
             checks: Vec::new(),
             notes: Vec::new(),
@@ -104,6 +108,7 @@ impl ScenarioReport {
     }
 
     /// True when every check passed and the scenario was not blocked.
+    #[must_use]
     pub fn passed(&self) -> bool {
         !self.environment_blocked && self.checks.iter().all(|check| check.passed)
     }
@@ -114,17 +119,20 @@ impl ScenarioReport {
 // ---------------------------------------------------------------------------
 
 /// Builds the harmless prompt for turn `n` (marker: `SPI-007 TURN <n> OK`).
+#[must_use]
 pub fn turn_prompt(n: u32) -> String {
     format!("Reply with exactly this line and nothing else: {TURN_PROMPT_PREFIX} TURN {n} OK")
 }
 
 /// Creates a disposable probe root under the system temp dir named
 /// `spi-007-<pid>-<nanos>`.
+///
+/// # Errors
+/// Creating the probe directory fails.
 pub fn create_probe_root() -> std::io::Result<PathBuf> {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |d| d.as_nanos());
     let dir = std::env::temp_dir().join(format!("spi-007-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -134,7 +142,7 @@ pub fn create_probe_root() -> std::io::Result<PathBuf> {
 /// and subdirectories), sorted for deterministic reporting.
 fn list_entry_names(dir: &Path) -> std::io::Result<Vec<String>> {
     let mut names: Vec<String> = std::fs::read_dir(dir)?
-        .filter_map(|entry| entry.ok())
+        .filter_map(std::result::Result::ok)
         .map(|entry| entry.file_name().to_string_lossy().to_string())
         .collect();
     names.sort();
@@ -158,8 +166,7 @@ fn model_count(models_response: &Value) -> usize {
         Some(Value::Object(map)) => map
             .get("models")
             .and_then(Value::as_array)
-            .map(|items| items.len())
-            .unwrap_or(0),
+            .map_or(0, std::vec::Vec::len),
         _ => 0,
     }
 }
@@ -169,10 +176,8 @@ fn model_count(models_response: &Value) -> usize {
 /// `process`, `owned`). An empty result means `get_state` exposes no
 /// ownership field.
 fn owner_like_fields(state: &Value) -> Vec<String> {
-    match state.as_object() {
-        None => Vec::new(),
-        Some(map) => map
-            .keys()
+    state.as_object().map_or_else(Vec::new, |map| {
+        map.keys()
             .filter(|key| {
                 let lower = key.to_lowercase();
                 lower.contains("owner")
@@ -183,8 +188,8 @@ fn owner_like_fields(state: &Value) -> Vec<String> {
                     || lower.contains("owned")
             })
             .cloned()
-            .collect(),
-    }
+            .collect()
+    })
 }
 
 /// Truncates `text` to `limit` characters for report details.
@@ -214,6 +219,9 @@ fn truncate(text: &str, limit: usize) -> String {
 ///
 /// Together these answer whether the supported Pi interface gives the IDE a
 /// trustworthy indication that another process owns the session.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_owner_detection_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -333,8 +341,7 @@ pub fn run_owner_detection_scenario(
     let owner_fields = owner_like_fields(&state);
     let state_keys: Vec<String> = state
         .as_object()
-        .map(|map| map.keys().cloned().collect())
-        .unwrap_or_default();
+        .map_or_default(|map| map.keys().cloned().collect());
     report.check(
         "owner-open: get_state exposes no owner/pid/lock field",
         owner_fields.is_empty(),
@@ -431,13 +438,17 @@ pub fn run_owner_detection_scenario(
 // ---------------------------------------------------------------------------
 
 /// Runs the `handoff` scenario: the documented **close-one-before-opening**
-/// handoff. The owner records one turn and is closed through its orderly
-/// stdin shutdown; a successor then resumes the same session. The scenario
-/// verifies the successor reports the same session identity, the prior
-/// history is intact, a new sequential turn succeeds, and the on-disk
-/// session file stays intact and valid. The owner is fully closed before
-/// the successor writes, so this is a sequential handoff, never a
-/// concurrent write.
+/// handoff.
+///
+/// The owner records one turn and is closed through its orderly stdin shutdown;
+/// a successor then resumes the same session. The scenario verifies the
+/// successor reports the same session identity, the prior history is intact, a
+/// new sequential turn succeeds, and the on-disk session file stays intact and
+/// valid. The owner is fully closed before the successor writes, so this is a
+/// sequential handoff, never a concurrent write.
+///
+/// # Errors
+/// A filesystem operation, Pi process operation, or bounded command wait fails.
 pub fn run_handoff_scenario(
     pi_bin: &Path,
     root: &Path,
@@ -583,8 +594,8 @@ pub fn run_handoff_scenario(
         turn2.get("success") == Some(&Value::Bool(true)) && successor.settled,
         format!("prompt-2 success = {:?}", turn2.get("success")),
     );
-    let state_r2_resp = successor.send(&RpcCommand::new("state-r2", "get_state"))?;
-    let message_count_2 = state_r2_resp
+    let post_handoff_state_response = successor.send(&RpcCommand::new("state-r2", "get_state"))?;
+    let message_count_2 = post_handoff_state_response
         .get("data")
         .and_then(|data| data.get("messageCount"))
         .and_then(Value::as_i64);
@@ -651,11 +662,12 @@ pub fn run_handoff_scenario(
 // ---------------------------------------------------------------------------
 
 /// Prints the handoff decision this spike records, derived from the observed
-/// `owner-detection` evidence. When every owner-detection check passed, the
-/// supported interface offers no trustworthy "already open" signal, so the
-/// IDE must use the close-one-before-opening handoff. When a check failed,
-/// the observed evidence is printed so the decision can be revisited rather
-/// than assumed.
+/// `owner-detection` evidence.
+///
+/// When every owner-detection check passed, the supported interface offers no
+/// trustworthy "already open" signal, so the IDE must use the close-one-before-
+/// opening handoff. When a check failed, the observed evidence is printed so
+/// the decision can be revisited rather than assumed.
 pub fn print_decision(reports: &[ScenarioReport]) {
     println!("\n== SPI-007 handoff decision ==");
     let detection = reports

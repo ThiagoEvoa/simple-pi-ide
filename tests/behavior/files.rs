@@ -240,9 +240,11 @@ async fn spi035_text_formats_keyboard_and_replaced_or_unsupported_targets(cx: &m
         let path = fixture.project_dir().join(name);
         let outside = fixture.root().join("outside.txt");
         std::fs::write(&outside, "outside symlink content").unwrap();
-        let long = (0..200)
-            .map(|i| format!("SPI035 scrolling line {i}\n"))
-            .collect::<String>();
+        let long = (0..200).fold(String::new(), |mut output, i| {
+            use std::fmt::Write as _;
+            writeln!(output, "SPI035 scrolling line {i}").expect("writing to a String cannot fail");
+            output
+        });
         let (bytes, expected): (&[u8], &str) = match case {
             "long" => (long.as_bytes(), "SPI035 scrolling line 199"),
             "empty" => (b"", "(Empty file)"),
@@ -704,11 +706,7 @@ async fn spi036_saved_successful_tool_targets_use_current_files_and_keyboard_lin
                     serde_json::json!([{"type":"text", "text":"Completed edit"}]);
             }
         }
-        std::fs::write(
-            &history,
-            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-        )
-        .unwrap();
+        std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
         let original = std::fs::read(&history).unwrap();
         std::fs::write(&file, "SPI036 live saved-file contents").unwrap();
         let launch = isolated_pi_environment(&fixture, fixture.root().join("bin").into_os_string());
@@ -788,11 +786,7 @@ async fn spi036_saved_unverified_results_do_not_confirm_file_changes(cx: &mut Te
                 entry
             })
             .collect();
-        std::fs::write(
-            &history,
-            entries.iter().map(|e| format!("{e}\n")).collect::<String>(),
-        )
-        .unwrap();
+        std::fs::write(&history, crate::shared::fixture_jsonl(&entries)).unwrap();
         let original = std::fs::read(&history).unwrap();
         std::fs::write(
             fixture.project_dir().join("marker.txt"),
@@ -1105,9 +1099,11 @@ async fn spi037_literal_paths_newlines_large_baselines_and_unavailable_baselines
 ) {
     let fixture = DisposableFixture::create();
     dirty_git_fixture(&fixture);
-    let large_prefix = (0..6000)
-        .map(|i| format!("retained line {i}\n"))
-        .collect::<String>();
+    let large_prefix = (0..6000).fold(String::new(), |mut output, i| {
+        use std::fmt::Write as _;
+        writeln!(output, "retained line {i}").expect("writing to a String cannot fail");
+        output
+    });
     let cases: Vec<(&str, Vec<u8>, String, &str, bool)> = vec![
         (
             "newline.txt",
@@ -1391,7 +1387,7 @@ async fn spi038_untracked_is_new_and_inapplicable_diffs_show_current_contents(
 
 // SPI-039: external filesystem changes, real Git, same production Open file
 // action and visible a11y assertions. Pi text is scripted, time is controlled.
-fn spi039_tick(cx: &mut TestAppContext, vctx: &mut VisualTestContext) {
+fn spi039_tick(cx: &TestAppContext, vctx: &mut VisualTestContext) {
     cx.executor()
         .advance_clock(std::time::Duration::from_secs(2));
     settle_for_a11y(cx, vctx);

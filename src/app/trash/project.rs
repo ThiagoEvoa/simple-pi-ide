@@ -151,7 +151,7 @@ impl RootView {
         &mut self,
         project: PathBuf,
         rows: Result<Vec<SavedSession>, ()>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if !self.project_deletion_pending() {
@@ -232,7 +232,7 @@ impl RootView {
         cx.spawn_in(window, async move |this, cx| {
             let moved = deleting.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.finish_project_trash(project, keys, moved, window, cx);
+                this.finish_project_trash(project, keys, &moved, window, cx);
             });
         })
         .detach();
@@ -243,8 +243,8 @@ impl RootView {
         &mut self,
         project: PathBuf,
         keys: Vec<HistoryKey>,
-        moved: Vec<HistoryKey>,
-        window: &mut Window,
+        moved: &[HistoryKey],
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         if !self.project_deletion_pending() {
@@ -301,12 +301,7 @@ impl RootView {
         cx.notify();
     }
 
-    fn save_project_removal(
-        &mut self,
-        project: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn save_project_removal(&mut self, project: PathBuf, window: &Window, cx: &mut Context<Self>) {
         if let Some(dialog) = &mut self.delete_dialog {
             dialog.pending = true;
             dialog.error = None;
@@ -457,10 +452,9 @@ mod tests {
         );
         draft_release.send(()).unwrap();
         cx.run_until_parked();
-        assert!(
-            crate::local_state::load_drafts(&state.join("drafts.json"))
-                .unwrap()
-                .is_empty()
+        assert_eq!(
+            crate::local_state::load_drafts(&state.join("drafts.json")).unwrap(),
+            [] as [crate::local_state::StoredDraft; 0]
         );
         window
             .update(cx, |root, _, cx| root.add_project(cx))

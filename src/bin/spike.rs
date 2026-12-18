@@ -32,7 +32,7 @@ fn main() {
                     ..Default::default()
                 },
                 |window, cx| {
-                    let workspace = cx.new(|cx| SpikeWorkspace::new(cx));
+                    let workspace = cx.new(SpikeWorkspace::new);
                     // Seed the initial long transcript, start the scripted
                     // event stream, and focus the composer so typing works
                     // immediately.

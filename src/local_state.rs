@@ -10,14 +10,14 @@ static WRITE_ID: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StoredProject {
+pub struct StoredProject {
     pub path: String,
     pub name: String,
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StoredDraft {
+pub struct StoredDraft {
     pub project: String,
     pub message: String,
     #[serde(default)]
@@ -37,7 +37,7 @@ struct Envelope<T> {
     records: T,
 }
 
-pub(crate) struct ProjectLoad {
+pub struct ProjectLoad {
     pub records: Vec<StoredProject>,
     pub warnings: Vec<String>,
     pub writable: bool,
@@ -58,7 +58,9 @@ fn rows(bytes: &[u8]) -> io::Result<Vec<Value>> {
     Ok(envelope.records)
 }
 
-pub(crate) fn load_projects(path: &Path) -> ProjectLoad {
+// Keep quoted, escaped paths in existing storage warnings, including unusual filenames.
+#[allow(clippy::unnecessary_debug_formatting)]
+pub fn load_projects(path: &Path) -> ProjectLoad {
     let mut result = ProjectLoad {
         records: vec![],
         warnings: vec![],
@@ -109,7 +111,7 @@ pub(crate) fn load_projects(path: &Path) -> ProjectLoad {
     result
 }
 
-pub(crate) fn load_drafts(path: &Path) -> io::Result<Vec<StoredDraft>> {
+pub fn load_drafts(path: &Path) -> io::Result<Vec<StoredDraft>> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(vec![]),
@@ -136,7 +138,7 @@ pub(crate) fn load_drafts(path: &Path) -> io::Result<Vec<StoredDraft>> {
         .collect()
 }
 
-pub(crate) fn encode<T: Serialize>(records: &[T]) -> io::Result<Vec<u8>> {
+pub fn encode<T: Serialize>(records: &[T]) -> io::Result<Vec<u8>> {
     serde_json::to_vec_pretty(&Envelope {
         version: VERSION,
         records,
@@ -144,7 +146,7 @@ pub(crate) fn encode<T: Serialize>(records: &[T]) -> io::Result<Vec<u8>> {
     .map_err(io::Error::other)
 }
 
-pub(crate) fn save_projects(path: &Path, records: &[StoredProject]) -> io::Result<()> {
+pub fn save_projects(path: &Path, records: &[StoredProject]) -> io::Result<()> {
     let loaded = load_projects(path);
     if !loaded.writable {
         return Err(io::Error::other(loaded.warnings.join("; ")));
@@ -154,7 +156,7 @@ pub(crate) fn save_projects(path: &Path, records: &[StoredProject]) -> io::Resul
 
 /// Private same-directory temporary file, synced before atomic replacement.
 /// No multi-process read/modify/write guarantee is implied.
-pub(crate) fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub fn atomic_replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let parent = path
         .parent()
@@ -195,9 +197,9 @@ mod tests {
             std::fs::create_dir(&path).unwrap();
             Self(path)
         }
-        fn put(&self, name: &str, value: Value) -> std::path::PathBuf {
+        fn put(&self, name: &str, value: &Value) -> std::path::PathBuf {
             let path = self.0.join(name);
-            std::fs::write(&path, serde_json::to_vec(&value).unwrap()).unwrap();
+            std::fs::write(&path, serde_json::to_vec(value).unwrap()).unwrap();
             path
         }
     }
@@ -209,11 +211,13 @@ mod tests {
 
     #[test]
     fn legacy_projects_migrate_only_on_save_preserving_order_names_and_missing_paths() {
+        use std::os::unix::fs::PermissionsExt;
+
         let f = Fixture::new();
         let missing = f.0.join("missing/never-create");
         let path = f.put(
             "projects.json",
-            json!([
+            &json!([
                 {"path": missing, "name": "漢🙂\nfirst"},
                 {"path": f.0, "name": "second"}
             ]),
@@ -221,7 +225,7 @@ mod tests {
         let original = std::fs::read(&path).unwrap();
         let loaded = load_projects(&path);
         assert!(loaded.writable);
-        assert!(loaded.warnings.is_empty());
+        assert_eq!(loaded.warnings, [] as [String; 0]);
         assert_eq!(loaded.records[0].name, "漢🙂\nfirst");
         assert_eq!(std::fs::read(&path).unwrap(), original);
         assert!(!missing.exists());
@@ -231,7 +235,6 @@ mod tests {
         assert_eq!(saved["records"].as_array().unwrap().len(), 2);
         assert_eq!(load_projects(&path).records, loaded.records);
         assert!(!missing.exists());
-        use std::os::unix::fs::PermissionsExt;
         assert_eq!(
             std::fs::metadata(path).unwrap().permissions().mode() & 0o777,
             0o600
@@ -241,13 +244,19 @@ mod tests {
     #[test]
     fn legacy_and_versioned_empty_state_and_absent_files_are_supported() {
         let f = Fixture::new();
-        assert!(load_projects(&f.0.join("absent")).records.is_empty());
-        assert!(load_drafts(&f.0.join("absent")).unwrap().is_empty());
+        assert_eq!(
+            load_projects(&f.0.join("absent")).records,
+            [] as [StoredProject; 0]
+        );
+        assert_eq!(
+            load_drafts(&f.0.join("absent")).unwrap(),
+            [] as [StoredDraft; 0]
+        );
         for value in [json!([]), json!({"version":1,"records":[]})] {
-            let path = f.put("state.json", value);
-            assert!(load_projects(&path).records.is_empty());
+            let path = f.put("state.json", &value);
+            assert_eq!(load_projects(&path).records, [] as [StoredProject; 0]);
             assert!(load_projects(&path).writable);
-            assert!(load_drafts(&path).unwrap().is_empty());
+            assert_eq!(load_drafts(&path).unwrap(), [] as [StoredDraft; 0]);
             save_projects(&path, &[]).unwrap();
             assert_eq!(
                 serde_json::from_slice::<Value>(&std::fs::read(path).unwrap()).unwrap(),
@@ -261,7 +270,7 @@ mod tests {
         let f = Fixture::new();
         let standalone = f.0.join("chat-workspace");
         let missing = f.0.join("missing-cwd");
-        let path = f.put("drafts.json", json!([
+        let path = f.put("drafts.json", &json!([
             {"order":91,"project":standalone,"message":"line one\n漢🙂","title":"自分","cwd":missing},
             {"order":0,"project":f.0,"message":"project draft"}
         ]));
@@ -292,7 +301,7 @@ mod tests {
         let f = Fixture::new();
         let path = f.put(
             "projects.json",
-            json!([
+            &json!([
                 {"path":"/valid","name":"first"}, {"path":42,"name":"bad"},
                 {"name":"missing"}, null, {"path":"/last","name":"last"}
             ]),
@@ -316,11 +325,11 @@ mod tests {
             json!([{"path":"/valid","name":"name","extension":"keep"}]),
             json!({"not":"a schema"}),
         ] {
-            let path = f.put("projects.json", value);
+            let path = f.put("projects.json", &value);
             let original = std::fs::read(&path).unwrap();
             let loaded = load_projects(&path);
             assert!(!loaded.writable);
-            assert!(!loaded.warnings.is_empty());
+            assert_ne!(loaded.warnings, [] as [String; 0]);
             assert!(save_projects(&path, &[]).is_err());
             assert_eq!(std::fs::read(&path).unwrap(), original);
         }
@@ -342,7 +351,7 @@ mod tests {
             json!([{"project":"/valid","message":"keep","cwd":"relative"}]),
             json!([{"project":"/valid","message":"keep","extension":"unknown"}]),
         ] {
-            let path = f.put("drafts.json", value);
+            let path = f.put("drafts.json", &value);
             let original = std::fs::read(&path).unwrap();
             assert!(load_drafts(&path).is_err());
             assert_eq!(std::fs::read(path).unwrap(), original);
@@ -361,7 +370,7 @@ mod tests {
         assert!(atomic_replace(&directory, b"replacement").is_err());
         assert_eq!(std::fs::read(directory.join("sentinel")).unwrap(), b"keep");
         assert_eq!(std::fs::read_dir(&f.0).unwrap().count(), 1);
-        let path = f.put("projects.json", json!([]));
+        let path = f.put("projects.json", &json!([]));
         let original = std::fs::read(&path).unwrap();
         // A parent that is a file deterministically rejects preparation.
         let blocked = path.join("blocked.json");

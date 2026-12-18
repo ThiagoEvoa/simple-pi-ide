@@ -173,6 +173,8 @@ impl RootView {
     /// before confirmation never creates a session. A reservation for the
     /// working folder precedes the fork so an active run in the same folder
     /// surfaces the concurrency warning instead of racing it.
+    // Fork confirmation sequence (reservation, concurrency warning, session creation) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn confirm_fork(&mut self, approved: bool, cx: &mut Context<Self>) {
         let Some((project, id, entry_id, cloning)) = self.fork_dialog.as_ref().and_then(|dialog| {
             if dialog.confirming {
@@ -234,7 +236,7 @@ impl RootView {
             } else {
                 ForkRequest::Fork(entry_id)
             };
-            chat_runtime::fork_session(session, request, checks, approved, &cwd, &state, &owner)
+            chat_runtime::fork_session(session, request, &checks, approved, &cwd, &state, &owner)
         });
         cx.spawn(async move |this, cx| {
             let (mut session, guard) = fork.await;
@@ -264,8 +266,8 @@ impl RootView {
                     chat.title = chat.session.as_ref().and_then(|s| s.session_name.clone());
                     if let Some(session) = &chat.session {
                         let selections = session.selections().clone();
-                        chat.next_model = selections.model.clone();
-                        chat.next_thinking = selections.thinking.clone();
+                        chat.next_model.clone_from(&selections.model);
+                        chat.next_thinking.clone_from(&selections.thinking);
                         chat.record_selections(selections);
                     }
                     chat.messages = history
@@ -296,7 +298,7 @@ impl RootView {
                     && dialog.token == Some(token)
                 {
                     dialog.confirming = false;
-                    dialog.notice = chat.session_notice.clone();
+                    dialog.notice.clone_from(&chat.session_notice);
                     if let ForkGuard::NeedsApproval(cwd) = guard {
                         dialog.warning = Some(cwd);
                     }
@@ -324,9 +326,7 @@ impl RootView {
         if count == 0 {
             return;
         }
-        dialog.cursor = (dialog.cursor as isize)
-            .saturating_add(delta)
-            .clamp(0, count as isize - 1) as usize;
+        dialog.cursor = dialog.cursor.saturating_add_signed(delta).min(count - 1);
         dialog.scroll.scroll_to_item(dialog.cursor);
         cx.notify();
     }
@@ -339,6 +339,8 @@ impl RootView {
         }
     }
 
+    // GPUI element tree for the fork dialog; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     pub(super) fn render_fork(
         &self,
         window: &mut Window,
@@ -398,12 +400,12 @@ impl RootView {
                             .pr_2()
                             .py_1()
                             .bg(if selected {
-                                rgb(0x33465e)
+                                rgb(0x0033_465e)
                             } else {
-                                rgb(0x26272b)
+                                rgb(0x0026_272b)
                             })
                             .when(selected, |d| {
-                                d.border_l_2().border_color(rgb(0x6c8cff))
+                                d.border_l_2().border_color(rgb(0x006c_8cff))
                             })
                             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(text!(format!("Row {}: {}", index + 1, message.text)))
@@ -451,7 +453,7 @@ impl RootView {
                     .when(dialog.clone && !dialog.confirming && dialog.warning.is_none(), |d| d.child(
                         div().id("confirm-clone").debug_selector(|| "confirm-clone".to_owned())
                             .role(gpui::Role::Button).aria_label("Clone session now")
-                            .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x454851))
+                            .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().bg(rgb(0x0045_4851))
                             .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                             .child(text!("Clone session now"))
                             .on_click(cx.listener(|this, _, _, cx| this.confirm_fork(false, cx)))
@@ -465,13 +467,13 @@ impl RootView {
                         div().id("fork-shared-run-warning").role(gpui::Role::Alert)
                             .debug_selector(|| "fork-shared-run-warning".to_string())
                             .flex_none().w_full().flex().flex_col().gap_2().p_2()
-                            .bg(rgb(0x383126)).text_sm().text_color(rgb(TEXT_PRIMARY))
+                            .bg(rgb(0x0038_3126)).text_sm().text_color(rgb(TEXT_PRIMARY))
                             .child(text!(format!("Another IDE run is active in this working folder: {}. Concurrent runs can change the same files. Continue with the {operation}, or Cancel without creating a session.", cwd.display())))
                             .child(div().flex().gap_3().children([(false, "Cancel"), (true, "Continue")].map(|(proceed, label)| {
                                 div().id(if proceed { "fork-shared-run-continue" } else { "fork-shared-run-cancel" })
                                     .role(gpui::Role::Button).aria_label(label)
                                     .aria_description(if proceed { "Allow this operation to start concurrently in the same working folder" } else { "Do not start; keep the source session and dialog unchanged" })
-                                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x454851))
+                                    .tab_index(0).tab_stop(true).cursor_pointer().px_3().py_1().rounded_sm().bg(rgb(0x0045_4851))
                                     .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                                     .child(text!(label))
                                     .debug_selector(move || if proceed { "fork-shared-run-continue".to_string() } else { "fork-shared-run-cancel".to_string() })
@@ -494,7 +496,7 @@ impl RootView {
             }
         };
         div().size_full().flex().flex_col().justify_center().gap_3().p_4()
-            .bg(rgb(0x1e1f22)).text_color(rgb(TEXT_PRIMARY))
+            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
             .id("fork-dialog").role(gpui::Role::Dialog).aria_label(title)
             .aria_description("Confirming creates a distinct Pi session in the same working folder; the source session and its history are never changed.")
             .track_focus(&dialog.focus).tab_group()
@@ -515,7 +517,7 @@ impl RootView {
             .child(text!(title))
             .child(body)
             .child(div().id("close-fork").role(gpui::Role::Button).aria_label(if dialog.clone { "Close clone session" } else { "Close fork session" })
-                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x454851))
+                .tab_index(0).tab_stop(true).px_3().py_1().bg(rgb(0x0045_4851))
                 .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
                 .child(text!("Close")).debug_selector(|| "close-fork".to_owned())
                 .cursor_pointer()

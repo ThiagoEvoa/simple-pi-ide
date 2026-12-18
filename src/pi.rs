@@ -38,7 +38,7 @@ pub(crate) use resume::HistoryOnly;
 pub(crate) use resume::ResumeOutcome;
 #[cfg(test)]
 pub(crate) use resume::ResumedSession;
-pub(crate) use tree::{SessionTree, TreeFailure};
+pub(crate) use tree::{SessionTree, TreeFailure, TreeNode};
 
 /// SPI-044: the IDE's internal navigation extension, bundled with the app.
 /// Pi's RPC surface has no tree-navigation command; the supported operation
@@ -52,12 +52,12 @@ pub(crate) const TREE_EXTENSION: &str = include_str!("../extensions/ide-tree-nav
 /// the file cannot be prepared; the tree selector then reports the missing
 /// supported operation honestly instead of emulating it.
 fn tree_extension_path() -> Option<PathBuf> {
-    let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
-    std::fs::create_dir_all(&directory).ok()?;
-    let path = directory.join("ide-tree-navigate.js");
     // Launches run concurrently within one process. A PID-only staging path
     // lets one launch rename another's file and silently lose its extension.
     static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let directory = std::env::temp_dir().join("simple-pi-ide-extensions");
+    std::fs::create_dir_all(&directory).ok()?;
+    let path = directory.join("ide-tree-navigate.js");
     let temporary = directory.join(format!(
         "ide-tree-navigate-{}-{}.tmp",
         std::process::id(),
@@ -69,9 +69,11 @@ fn tree_extension_path() -> Option<PathBuf> {
 }
 
 /// How the Pi child inherits its environment. Normal app launches inherit all
-/// configuration unchanged. Isolated launches let integration tests supply a
-/// disposable HOME/agent directory without changing process-global environment.
-/// The same environment is used for Git context preparation in that window.
+/// configuration unchanged.
+///
+/// Isolated launches let integration tests supply a disposable HOME/agent
+/// directory without changing process-global environment. The same environment
+/// is used for Git context preparation in that window.
 #[derive(Clone, Default)]
 pub struct PiLaunch {
     environment: Option<Vec<(OsString, OsString)>>,
@@ -79,7 +81,8 @@ pub struct PiLaunch {
 
 impl PiLaunch {
     /// A completely isolated environment, with no inherited credentials.
-    pub fn isolated(environment: Vec<(OsString, OsString)>) -> Self {
+    #[must_use]
+    pub const fn isolated(environment: Vec<(OsString, OsString)>) -> Self {
         Self {
             environment: Some(environment),
         }
@@ -94,13 +97,14 @@ impl PiLaunch {
     }
 
     pub(crate) fn search_path(&self) -> Option<OsString> {
-        match &self.environment {
-            Some(env) => env
-                .iter()
-                .find(|(key, _)| key == "PATH")
-                .map(|(_, value)| value.clone()),
-            None => std::env::var_os("PATH"),
-        }
+        self.environment.as_ref().map_or_else(
+            || std::env::var_os("PATH"),
+            |env| {
+                env.iter()
+                    .find(|(key, _)| key == "PATH")
+                    .map(|(_, value)| value.clone())
+            },
+        )
     }
 
     fn executable(&self) -> Option<PathBuf> {
@@ -193,7 +197,7 @@ impl PiLaunch {
     }
 
     /// Discover thinking support for a future model in a disposable child,
-    /// never the active conversation. RPC set_model does not persist defaults.
+    /// never the active conversation. RPC `set_model` does not persist defaults.
     pub(crate) fn inspect_model(
         &self,
         cwd: &Path,
@@ -311,7 +315,7 @@ pub(crate) enum Readiness {
 }
 
 impl Readiness {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::WorkingFolderUnavailable => {
                 "Working folder unavailable. Choose an existing absolute project folder; the app never falls back to its own working directory. Your draft is unchanged."
@@ -563,7 +567,7 @@ impl PiSession {
     pub(crate) fn tree(&mut self) -> Result<SessionTree, TreeFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let data = self.tree_command("get_tree", json!({}), deadline)?;
-        tree::parse_tree(&data).map_err(|_| TreeFailure::Unavailable)
+        tree::parse_tree(&data).map_err(|()| TreeFailure::Unavailable)
     }
 
     /// SPI-044: confirm a tree selection through Pi's supported operation.
@@ -665,7 +669,7 @@ impl PiSession {
                     .get("tokensBefore")
                     .and_then(Value::as_u64)
                     .ok_or(uncertain)?;
-                return Ok((summary.to_owned(), tokens));
+                Ok((summary.to_owned(), tokens))
             }
             Ok(RequestReply::Rejected(error)) => {
                 // Do not surface arbitrary provider/extension diagnostics. A
@@ -684,12 +688,12 @@ impl PiSession {
                         "Pi could not compact. No success was confirmed. Inspect this session in Pi before retrying."
                     }
                 };
-                return Err((false, message));
+                Err((false, message))
             }
             // A lost, malformed or partially delivered compaction exchange is
             // uncertain; the transport deadline never looks like cancellation
             // or rollback.
-            Err(_) => return Err(uncertain),
+            Err(_) => Err(uncertain),
         }
     }
 
@@ -731,9 +735,7 @@ impl PiSession {
     /// A fork replaces Pi's runtime. Refresh its distinct identity, effective
     /// model/thinking and visible transcript together, never displaying the
     /// source's later turns as if they belonged to the fork.
-    pub(crate) fn refresh_forked_identity(
-        &mut self,
-    ) -> Result<Vec<HistoryMessage>, ForkFailure> {
+    pub(crate) fn refresh_forked_identity(&mut self) -> Result<Vec<HistoryMessage>, ForkFailure> {
         let deadline = Instant::now() + Duration::from_secs(15);
         let state = self
             .fork_command("get_state", json!({}), deadline)
@@ -762,7 +764,7 @@ impl PiSession {
             .map_err(|_| ForkFailure::Unconfirmed)?;
         let history = self
             .resume_messages(deadline)
-            .map_err(|_| ForkFailure::Unconfirmed)?;
+            .map_err(|()| ForkFailure::Unconfirmed)?;
         // Identity/history validation can outlive a folder move. Never bind a
         // newly forked runtime to a replacement at the advertised effective cwd.
         if !self.working_folder_is_current() {
@@ -848,54 +850,53 @@ impl PiSession {
         let request = stop.requests();
         let id = format!("ide-abort-{}", self.next_request);
         self.next_request += 1;
-        self.write(json!({"id": id, "type": "abort"}), deadline)?;
+        self.write(&json!({"id": id, "type": "abort"}), deadline)?;
         stop.begin_attempt(request);
         Ok(Some(id))
     }
 
-    pub(crate) fn selections(&self) -> &PiSelections {
+    pub(crate) const fn selections(&self) -> &PiSelections {
         self.selections
             .as_ref()
             .expect("validated session selections")
     }
 
     /// Called only at the idle Send boundary, with that click's model snapshot.
-    /// Never issue set_model while run() owns this session's stream.
+    /// Never issue `set_model` while `run()` owns this session's stream.
     ///
     /// SPI-062: retained outside the request primitive. This readiness loop
     /// maps a transport failure onto the Readiness state machine
-    /// (TimedOut vs CheckFailed) and re-validates selections as a
-    /// post-condition; the primitive's RequestFailure does not carry that
+    /// (`TimedOut` vs `CheckFailed`) and re-validates selections as a
+    /// post-condition; the primitive's `RequestFailure` does not carry that
     /// distinction.
     fn select_model(&mut self, model: &PiModel, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.models.contains(model) {
             return Err(Readiness::ProviderUnavailable);
         }
-        if current.model.as_ref() != Some(model) {
-            let id = format!("ide-set-model-{}", self.next_request);
-            self.next_request += 1;
-            self.write(
-                json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
-                deadline,
-            )
-            .map_err(readiness_error)?;
-            loop {
-                let record = self.read(deadline).map_err(readiness_error)?;
-                if record.get("id").and_then(Value::as_str) != Some(&id) {
-                    continue;
-                }
-                if record.get("type").and_then(Value::as_str) != Some("response")
-                    || record.get("command").and_then(Value::as_str) != Some("set_model")
-                    || record.get("success").and_then(Value::as_bool) != Some(true)
-                    || record.get("data").and_then(PiModel::parse).as_ref() != Some(model)
-                {
-                    return Err(Readiness::ProviderUnavailable);
-                }
-                break;
-            }
-        } else {
+        if current.model.as_ref() == Some(model) {
             return Ok(());
+        }
+        let id = format!("ide-set-model-{}", self.next_request);
+        self.next_request += 1;
+        self.write(
+            &json!({"id":id,"type":"set_model","provider":model.provider,"modelId":model.id}),
+            deadline,
+        )
+        .map_err(readiness_error)?;
+        loop {
+            let record = self.read(deadline).map_err(readiness_error)?;
+            if record.get("id").and_then(Value::as_str) != Some(&id) {
+                continue;
+            }
+            if record.get("type").and_then(Value::as_str) != Some("response")
+                || record.get("command").and_then(Value::as_str) != Some("set_model")
+                || record.get("success").and_then(Value::as_bool) != Some(true)
+                || record.get("data").and_then(PiModel::parse).as_ref() != Some(model)
+            {
+                return Err(Readiness::ProviderUnavailable);
+            }
+            break;
         }
         // Pi may adjust thinking support with the model. Read its effective
         // values rather than invent a level or carry stale availability.
@@ -911,7 +912,7 @@ impl PiSession {
     /// Apply only the captured Send intent. Pi can report success while
     /// clamping a level, so support and effective state both must agree.
     /// SPI-062: retained for the same readiness-mapping reason as
-    /// select_model; see there.
+    /// `select_model`; see there.
     fn select_thinking(&mut self, thinking: &str, deadline: Instant) -> Result<(), Readiness> {
         let current = self.selections();
         if !current.levels.iter().any(|level| level == thinking) {
@@ -924,7 +925,7 @@ impl PiSession {
         let id = format!("ide-set-thinking-{}", self.next_request);
         self.next_request += 1;
         self.write(
-            json!({"id": id, "type": "set_thinking_level", "level": thinking}),
+            &json!({"id": id, "type": "set_thinking_level", "level": thinking}),
             deadline,
         )
         .map_err(readiness_error)?;
@@ -955,13 +956,15 @@ impl PiSession {
     /// SPI-062: retained. A batched three-request readiness probe with fixed
     /// ids, interleaved response collection and identity validation; the
     /// request primitive correlates one request at a time.
+    // Batched readiness probe kept as one request sequence. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn read_selections(&mut self, deadline: Instant) -> Result<PiSelections, Readiness> {
         for (id, command) in [
             ("ide-state", "get_state"),
             ("ide-models", "get_available_models"),
             ("ide-levels", "get_available_thinking_levels"),
         ] {
-            self.write(json!({"id":id,"type":command}), deadline)
+            self.write(&json!({"id":id,"type":command}), deadline)
                 .map_err(readiness_error)?;
         }
         let mut state = None;
@@ -1111,6 +1114,8 @@ impl PiSession {
         result
     }
 
+    // Prompt-run sequence (request, streaming, error mapping) kept whole. (strict-lint policy: [lints] in Cargo.toml).
+    #[allow(clippy::too_many_lines)]
     fn run_inner(
         &mut self,
         prompt: &str,
@@ -1124,7 +1129,7 @@ impl PiSession {
         let deadline = Instant::now() + Duration::from_secs(300);
         let id = format!("ide-prompt-{}", self.next_request);
         self.next_request += 1;
-        self.write(json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
+        self.write(&json!({"id":id,"type":"prompt","message":prompt}), deadline)?;
         let mut settled = false;
         let mut aborted_settled = false;
         let mut last_message_failed = false;
@@ -1251,7 +1256,7 @@ impl PiSession {
                 // Both records must belong to this run, in either order. Until
                 // then keep reading/polling so Stopping, timeout and retry stay
                 // active; normal completion must not unlock draft sending.
-                if stop.is_some_and(|stop| stop.accept_abort_settle()) {
+                if stop.is_some_and(StopControl::accept_abort_settle) {
                     result.stopped = true;
                     result.finish_incomplete_tools();
                     return Ok(());
@@ -1353,7 +1358,7 @@ pub(crate) struct HistoryMessage {
 }
 
 /// Ordered user-facing content only. Opaque result.details, provider errors,
-/// thinking and speculative toolcall_delta arguments never enter this model.
+/// thinking and speculative `toolcall_delta` arguments never enter this model.
 #[derive(Clone, PartialEq)]
 pub(crate) enum TranscriptEntry {
     Text(String),
@@ -1420,7 +1425,7 @@ pub(crate) enum ToolStatus {
 }
 
 impl ToolStatus {
-    pub fn label(self) -> &'static str {
+    pub const fn label(self) -> &'static str {
         match self {
             Self::Running => "Running",
             Self::Completed => "Completed",
@@ -1639,7 +1644,7 @@ pub(crate) enum TurnError {
 }
 
 impl TurnError {
-    pub(crate) fn message(self) -> &'static str {
+    pub(crate) const fn message(self) -> &'static str {
         match self {
             Self::WorkingFolderChanged => {
                 "The working folder moved or changed. No prompt was sent. Open New Chat in an existing project folder to retry; your unsent prompt and newer draft edits are retained."
@@ -1663,7 +1668,7 @@ impl TurnError {
     }
 }
 
-fn readiness_error(error: TurnError) -> Readiness {
+const fn readiness_error(error: TurnError) -> Readiness {
     if matches!(error, TurnError::TimedOut) {
         Readiness::TimedOut
     } else {
@@ -1765,7 +1770,7 @@ pub(crate) fn set_nonblocking<T>(_: &T) -> std::io::Result<()> {
     ))
 }
 
-/// RAII ownership of one active IDE turn (readiness through agent_settled,
+/// RAII ownership of one active IDE turn (readiness through `agent_settled`,
 /// or until a failed child's termination/reap). Idle RPC sessions own no claim.
 /// Runtime-only: no stale on-disk markers survive app termination.
 pub(crate) struct PiRun {
