@@ -639,6 +639,25 @@ impl Chat {
         self.chat_runtime.activity().is_active()
     }
 
+    /// `WhatsApp` typing semantics: the working bubble shows while Pi is busy
+    /// and this turn has not started writing yet. Any Pi text entry after the
+    /// newest user message means the response is being written, so the
+    /// indicator gets out of the way before the bot starts writing; tool-only
+    /// work keeps showing it, and settlement always clears it via `is_busy`.
+    fn show_working_indicator(&self) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        let turn_start = self
+            .messages
+            .iter()
+            .rposition(ChatMessage::is_outgoing)
+            .map_or(0, |index| index + 1);
+        !self.messages[turn_start..]
+            .iter()
+            .any(|message| matches!(message.entry, TranscriptEntry::Text(_)))
+    }
+
     fn send_activity_reason(&self) -> Option<&'static str> {
         if self.delete_failed {
             return Some(
@@ -3975,10 +3994,11 @@ impl RootView {
                     .into_any_element(),
             );
         }
-        // While Pi works, the transcript tail carries the WhatsApp-style
-        // processing bubble with the same sender-group spacing a Pi message
-        // would get; it clears when the activity settles.
-        if chat.is_busy() {
+        // While Pi works before writing starts, the transcript tail carries
+        // the WhatsApp-style processing bubble with the same sender-group
+        // spacing a Pi message would get; it clears once the assistant writes
+        // or the activity settles.
+        if chat.show_working_indicator() {
             let margin = match previous_sender {
                 None => px(8.0),
                 Some(false) => px(2.0),

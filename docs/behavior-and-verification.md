@@ -1042,10 +1042,12 @@ Each shows **Running**, **Completed**, or **Error** independently of the overall
 turn. Disconnected/invalid unfinished calls show **Incomplete (no final tool
 result)**, not a forever-running or falsely completed action. Pi may recover
 from a tool error and still complete its turn normally. Tool history renders
-inside compact incoming bubbles; while a chat is busy, the transcript tail also
-shows a WhatsApp-style incoming bubble pulsing the vendored message-processing
-icon with the accessible label **Pi is working** until settlement, rendered
-static under reduced motion.
+inside compact incoming bubbles; while a chat is busy and the turn has not
+started writing, the transcript tail also shows a WhatsApp-style incoming
+bubble pulsing the vendored message-processing icon with the accessible label
+**Pi is working**. It disappears as soon as the assistant starts writing this
+turn — tool-only work keeps showing it — and settlement always clears it;
+reduced motion renders the pulse static.
 
 Details start **collapsed** inside the compact bubble. Click the **Show
 details** / **Hide details** disclosure (its accessible name keeps the tool
