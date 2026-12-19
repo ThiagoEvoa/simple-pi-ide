@@ -961,7 +961,7 @@ async fn folder_icon_opens_working_directory_without_expanding_context_or_touchi
     );
     let folder = vctx.debug_bounds("open-working-folder").unwrap();
     let rename = vctx.debug_bounds("rename-chat").unwrap();
-    assert!(folder.right() <= rename.left(), "folder sits beside rename");
+    assert!(rename.right() <= folder.left(), "rename sits beside folder");
     assert!((folder.center().y - rename.center().y).abs() <= gpui::px(2.));
     vctx.simulate_click(folder.center(), gpui::Modifiers::none());
     settle_for_a11y(cx, &mut vctx);

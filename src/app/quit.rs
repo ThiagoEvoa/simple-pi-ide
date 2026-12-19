@@ -176,12 +176,17 @@ impl RootView {
         self.quit_generation += 1;
         self.quit_dialog = None;
         // A retained Resume chooser restores its own focus when rendered.
-        // Never focus a composer that is absent behind that modal.
+        // Never focus a composer that is absent behind that modal. A live
+        // inline rename draft keeps its own field focused instead.
         if self.resume_chooser.is_none()
-            && self.rename_dialog.is_none()
+            && self.rename_edit.is_none()
             && self.delete_dialog.is_none()
         {
             self.composer_focus.focus(window, cx);
+        } else if let Some(edit) = &self.rename_edit
+            && !edit.pending
+        {
+            edit.input.read(cx).focus.clone().focus(window, cx);
         }
         cx.notify();
     }
