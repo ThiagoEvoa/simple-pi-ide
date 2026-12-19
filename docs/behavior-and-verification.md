@@ -1041,10 +1041,16 @@ lifecycle, correlated by `toolCallId`, in call-start order among assistant text.
 Each shows **Running**, **Completed**, or **Error** independently of the overall
 turn. Disconnected/invalid unfinished calls show **Incomplete (no final tool
 result)**, not a forever-running or falsely completed action. Pi may recover
-from a tool error and still complete its turn normally.
+from a tool error and still complete its turn normally. Tool history renders
+inside compact incoming bubbles; while a chat is busy, the transcript tail also
+shows a WhatsApp-style incoming bubble pulsing the vendored message-processing
+icon with the accessible label **Pi is working** until settlement, rendered
+static under reduced motion.
 
-Details start **collapsed**. Click the labelled disclosure or focus it with Tab
-and press Enter/Space to inspect complete Pi-reported arguments, each distinct
+Details start **collapsed** inside the compact bubble. Click the **Show
+details** / **Hide details** disclosure (its accessible name keeps the tool
+identity) or focus it with Tab and press Enter/Space to inspect complete
+Pi-reported arguments, each distinct
 exposed `partialResult.content` progress update, and final `result.content`
 (including tool error text). Expanded regions scroll with the pointer or, when
 focused, arrows, Page Up/Down, Home/End. No UI string truncation is applied;
