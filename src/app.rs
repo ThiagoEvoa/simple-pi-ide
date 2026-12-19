@@ -65,7 +65,7 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use unicode_segmentation::UnicodeSegmentation;
 
 // GPUI supplies text insertion, but editing/selection commands belong to the
@@ -233,6 +233,12 @@ const CLOSE_ICON_SVG: &[u8] = include_bytes!("../assets/close.svg");
 
 /// User-supplied stop icon embedded in the binary for the active-run control.
 const STOP_ICON_SVG: &[u8] = include_bytes!("../assets/stop-circle.svg");
+
+/// WhatsApp-style "Pi is working" glyph (vendored from the user-supplied
+/// message-processing-outline.svg); GPUI tints it with the element's text
+/// color and pulses it while the selected chat is busy.
+const MESSAGE_PROCESSING_ICON_SVG: &[u8] =
+    include_bytes!("../assets/message-processing-outline.svg");
 
 /// The pencil icon drawn as the chat header's Rename chat action (vendored
 /// from the user-supplied pencil.svg); GPUI tints it with the element's text
@@ -631,6 +637,25 @@ impl Chat {
     /// Idle and Closed are not.
     const fn is_busy(&self) -> bool {
         self.chat_runtime.activity().is_active()
+    }
+
+    /// `WhatsApp` typing semantics: the working bubble shows while Pi is busy
+    /// and this turn has not started writing yet. Any Pi text entry after the
+    /// newest user message means the response is being written, so the
+    /// indicator gets out of the way before the bot starts writing; tool-only
+    /// work keeps showing it, and settlement always clears it via `is_busy`.
+    fn show_working_indicator(&self) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        let turn_start = self
+            .messages
+            .iter()
+            .rposition(ChatMessage::is_outgoing)
+            .map_or(0, |index| index + 1);
+        !self.messages[turn_start..]
+            .iter()
+            .any(|message| matches!(message.entry, TranscriptEntry::Text(_)))
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
@@ -3969,7 +3994,52 @@ impl RootView {
                     .into_any_element(),
             );
         }
+        // While Pi works before writing starts, the transcript tail carries
+        // the WhatsApp-style processing bubble with the same sender-group
+        // spacing a Pi message would get; it clears once the assistant writes
+        // or the activity settles.
+        if chat.show_working_indicator() {
+            let margin = match previous_sender {
+                None => px(8.0),
+                Some(false) => px(2.0),
+                Some(true) => px(12.0),
+            };
+            items.push(Self::render_typing_indicator(margin).into_any_element());
+        }
         items
+    }
+
+    /// The incoming bubble pulsing the vendored message-processing icon while
+    /// the chat is busy. The pulse is a scene-side sprite animation: later
+    /// frames move the already-painted sprite instead of re-rendering this
+    /// view, and GPUI renders the static start pose when motion is reduced.
+    fn render_typing_indicator(margin: gpui::Pixels) -> gpui::Stateful<Div> {
+        div()
+            .id("chat-typing-indicator")
+            .debug_selector(|| "chat-typing-indicator".to_string())
+            .flex_none()
+            .self_start()
+            .mt(margin)
+            .px_3()
+            .py_2()
+            .bg(rgb(0x002f_3138))
+            .rounded_lg()
+            .rounded_bl_sm()
+            .role(gpui::Role::Status)
+            .aria_label("Pi is working")
+            .child(
+                gpui::svg()
+                    .data(MESSAGE_PROCESSING_ICON_SVG)
+                    .size(px(24.))
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .with_timed_transformation(
+                        gpui::TimedTransformation::new(Duration::from_millis(1200))
+                            .from(gpui::Transformation::alpha(1.0))
+                            .to(gpui::Transformation::alpha(0.35))
+                            .with_alpha_easing(gpui::Easing::Heartbeat)
+                            .with_max_fps(30.),
+                    ),
+            )
     }
 
     /// One transcript row: the sender bubble aligned to the outgoing (right)
@@ -4101,33 +4171,44 @@ impl RootView {
                     .get(&index)
                     .filter(|details| details.expanded);
                 let expanded = details.is_some();
-                let label = format!(
+                // The internal tool identity stays in the accessible label;
+                // the painted disclosure is plain WhatsApp-language text.
+                let aria_label = format!(
                     "{} {} tool {}",
                     if expanded { "Collapse" } else { "Expand" },
                     tool.name,
                     tool.id
                 );
-                row.border_1()
-                    .border_color(rgb(0x0044_464d))
+                // Tool history keeps the chat language: one compact incoming
+                // bubble instead of a full-width developer panel.
+                let mut bubble = div()
+                    .max_w(px(640.))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .bg(rgb(0x002f_3138))
                     .rounded_lg()
-                    .p_2()
-                    .gap_1()
+                    .self_start();
+                bubble = bubble
                     .child(div().id(format!("tool-toggle-{index}"))
                         .debug_selector(move || format!("tool-toggle-{index}"))
-                        .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
+                        .role(gpui::Role::Button).aria_label(aria_label).aria_expanded(expanded)
                         .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
-                        .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
+                        .tab_index(0).tab_stop(true).cursor_pointer().px_1().rounded_sm().self_start()
+                        .text_sm()
+                        .text_color(rgb(ACCENT_BLUE))
                         .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                        .child(text!(label))
+                        .child(text!(if expanded { "Hide details" } else { "Show details" }))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
                     .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
                         .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
                     .children(Self::tool_file_links(chat, tool, index, cx))
                     .when_some(
                         message.sent_at.and_then(timestamps::clock_label),
-                        |row, clock| {
-                            row.child(
+                        |bubble, clock| {
+                            bubble.child(
                                 div()
                                     .w_full()
                                     .flex()
@@ -4137,8 +4218,8 @@ impl RootView {
                                     .child(text!(clock)),
                             )
                         },
-                    )
-                    .when_some(details, |row, details| row.child(
+                    );
+                row.child(bubble.when_some(details, |bubble, details| bubble.child(
                         div().id(format!("tool-details-{index}"))
                             .debug_selector(move || format!("tool-details-{index}"))
                             .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
@@ -4169,7 +4250,7 @@ impl RootView {
                                 .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
                                 .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
                                 .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
-                    ))
+                    )))
             }
         }
     }

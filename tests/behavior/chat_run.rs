@@ -314,6 +314,72 @@ async fn spi021_send_expands_full_tool_arguments_output_error_and_exposed_progre
 }
 
 #[gpui::test]
+async fn spi021_busy_transcript_shows_processing_indicator_until_settlement(
+    cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = DisposableFixture::create();
+    let bin = fixture.root().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let script = include_str!("../support/spi021_rpc.py").replace(
+        "os.environ['SPI021_CONTROL_DIR']",
+        &format!("{:?}", fixture.root().to_str().unwrap()),
+    );
+    std::fs::write(bin.join("pi"), script).unwrap();
+    std::fs::set_permissions(bin.join("pi"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    // The settle gate stays closed: the scripted Pi emits its tools and then
+    // blocks before `agent_settled`, holding the chat busy deterministically.
+    for gate in ["progress", "finish"] {
+        std::fs::write(fixture.root().join(gate), "").unwrap();
+    }
+    let launch = isolated_pi_environment(&fixture, bin.into_os_string());
+    let (window, mut vctx) = open_readiness_composer(cx, &fixture, launch).await;
+    // Queue Send through the focused composer without draining the live RPC's
+    // background tasks; the deterministic executor would otherwise park until
+    // the scripted Pi's gate deadline. The busy indicator is foreground state,
+    // so a foreground-only poll observes it while the run stays held.
+    vctx.update(|window, cx| {
+        window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx)
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    let mut visible;
+    loop {
+        cx.dispatcher.tick(false);
+        visible = read_a11y_texts(cx, *window);
+        if visible.iter().any(|t| t == "Pi is working") {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the busy transcript never showed the processing indicator: {visible:?}"
+        );
+    }
+    assert!(
+        visible.iter().any(|t| t == "Pi is working"),
+        "busy transcript must show the processing indicator: {visible:?}"
+    );
+    assert!(
+        !visible.iter().any(|t| t == "Pi response complete."),
+        "{visible:?}"
+    );
+    std::fs::write(fixture.root().join("settle"), "").unwrap();
+    settle_for_a11y(cx, &mut vctx);
+    let visible = read_a11y_texts(cx, *window);
+    assert!(
+        visible.iter().any(|t| t == "Pi response complete."),
+        "{visible:?}"
+    );
+    assert!(
+        !visible.iter().any(|t| t == "Pi is working"),
+        "settled transcript must clear the indicator: {visible:?}"
+    );
+    window
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui::test]
 async fn spi021_interrupted_invalid_or_oversized_tool_keeps_inspectable_partial_content(
     cx: &mut TestAppContext,
 ) {
@@ -355,6 +421,7 @@ async fn spi021_interrupted_invalid_or_oversized_tool_keeps_inspectable_partial_
         );
         assert!(!visible.iter().any(|t| t == "Running…"
             || t == "Pi response complete."
+            || t == "Pi is working"
             || t.contains("UNVALIDATED-SPI021")));
         let transcript = vctx.debug_bounds("chat-transcript").unwrap();
         vctx.simulate_event(gpui::ScrollEvent {
