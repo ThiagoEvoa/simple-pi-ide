@@ -3219,6 +3219,7 @@ impl RootView {
                                 .child(text!(chat.name()))
                                 .into_any_element(),
                         })
+                        .child(Self::rename_control(chat, cx))
                         .child(div().id("open-working-folder").role(gpui::Role::Button)
                             .aria_label("Open working folder in Finder")
                             .aria_description(if context_ready && !context_missing { format!("Open this session’s effective working folder in Finder: {effective_path}") } else { "Unavailable: the session working folder is not ready or is missing".to_owned() })
@@ -3233,7 +3234,6 @@ impl RootView {
                                     this.open_working_folder(cx); cx.stop_propagation();
                                 }
                             })))
-                        .child(Self::rename_control(chat, cx))
                         .child(Self::delete_control(chat, cx)),
                 )
                 // The folder icon opens Finder instead of expanding routine
