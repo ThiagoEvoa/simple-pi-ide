@@ -359,10 +359,17 @@ impl Render for NameInput {
             } else {
                 0x0044_464d
             }))
-            // A pending save disables the field; dim it inline so the
-            // disabled state is visible without a separate control.
-            .when(self.inline && !self.enabled, |style| {
-                style.text_color(rgb(TEXT_DISABLED))
+            // Inline edits have no ancestor text color to inherit (the old
+            // modal dialog set one on its container), so the field paints its
+            // own text in the same color as the static chat title; a pending
+            // save dims it instead. Dialog-mode inputs keep inheriting their
+            // dialog container's color.
+            .when(self.inline, |style| {
+                style.text_color(rgb(if self.enabled {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_DISABLED
+                }))
             })
             .track_focus(&self.focus)
             .key_context("RenameInput")
