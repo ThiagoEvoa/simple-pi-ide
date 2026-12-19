@@ -53,7 +53,7 @@
 
 use crate::pi::{
     PiChecks, PiLaunch, PiModel, PiSelections, PiSession, Readiness, StopControl, StopOutcome,
-    TranscriptEntry, TurnError,
+    ToolStatus, TranscriptEntry, TurnError,
 };
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
@@ -65,7 +65,7 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 use unicode_segmentation::UnicodeSegmentation;
 
 // GPUI supplies text insertion, but editing/selection commands belong to the
@@ -234,6 +234,17 @@ const CLOSE_ICON_SVG: &[u8] = include_bytes!("../assets/close.svg");
 /// User-supplied stop icon embedded in the binary for the active-run control.
 const STOP_ICON_SVG: &[u8] = include_bytes!("../assets/stop-circle.svg");
 
+/// WhatsApp-style "Pi is working" glyph (vendored from the user-supplied
+/// message-processing-outline.svg); GPUI tints it with the element's text
+/// color and pulses it while the selected chat is busy.
+const MESSAGE_PROCESSING_ICON_SVG: &[u8] =
+    include_bytes!("../assets/message-processing-outline.svg");
+
+/// Busy spinner glyph (vendored from the user-supplied loading.svg): a single
+/// arc that GPUI tints with the element's text color and rotates continuously
+/// in place of literal "Running" text while work is active.
+const LOADING_SPINNER_ICON_SVG: &[u8] = include_bytes!("../assets/loading.svg");
+
 /// The pencil icon drawn as the chat header's Rename chat action (vendored
 /// from the user-supplied pencil.svg); GPUI tints it with the element's text
 /// color, so the disabled state dims it like the other controls.
@@ -249,8 +260,8 @@ const ACCENT_BLUE: u32 = 0x004f_8cff;
 /// unavailable (e.g. Rename/Delete on an unsent chat).
 const TEXT_DISABLED: u32 = 0x0062_666e;
 /// Quieter than `TEXT_SECONDARY`: transient guidance and status hints (e.g. the
-/// sidebar's " · Running…" indicator) that must stay readable without drawing
-/// the eye.
+/// sidebar's busy spinner tint and the transcript clock labels) that must stay
+/// readable without drawing the eye.
 const TEXT_QUIET: u32 = 0x006b_7078;
 
 /// The app-local state directory (SPI-010).
@@ -393,7 +404,11 @@ pub struct RootView {
     resume_chooser: Option<resume::ResumeChooser>,
     resume_pending: bool,
     sidebar_resume: Option<resume::SidebarResume>,
-    rename_dialog: Option<rename::RenameDialog>,
+    // SPI-033: the chat header's inline rename draft, targeted at one saved
+    // session. Blur or navigating away discards it unless a save is pending;
+    // a pending save always settles and reports through this edit or, when the
+    // draft was already discarded, the affected chat's session notice.
+    rename_edit: Option<rename::RenameEdit>,
     session_info_dialog: Option<session_info::SessionInfoDialog>,
     // SPI-044: the graphical selector over Pi's validated session tree.
     tree_dialog: Option<tree::TreeDialog>,
@@ -456,7 +471,8 @@ struct Chat {
     chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
-    session_notice: Option<String>,
+    // Also carries an inline rename failure whose draft was already discarded.
+    pub(super) session_notice: Option<String>,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -631,6 +647,25 @@ impl Chat {
     /// Idle and Closed are not.
     const fn is_busy(&self) -> bool {
         self.chat_runtime.activity().is_active()
+    }
+
+    /// `WhatsApp` typing semantics: the working bubble shows while Pi is busy
+    /// and this turn has not started writing yet. Any Pi text entry after the
+    /// newest user message means the response is being written, so the
+    /// indicator gets out of the way before the bot starts writing; tool-only
+    /// work keeps showing it, and settlement always clears it via `is_busy`.
+    fn show_working_indicator(&self) -> bool {
+        if !self.is_busy() {
+            return false;
+        }
+        let turn_start = self
+            .messages
+            .iter()
+            .rposition(ChatMessage::is_outgoing)
+            .map_or(0, |index| index + 1);
+        !self.messages[turn_start..]
+            .iter()
+            .any(|message| matches!(message.entry, TranscriptEntry::Text(_)))
     }
 
     fn send_activity_reason(&self) -> Option<&'static str> {
@@ -1605,7 +1640,7 @@ impl RootView {
             resume_chooser: None,
             resume_pending: false,
             sidebar_resume: None,
-            rename_dialog: None,
+            rename_edit: None,
             session_info_dialog: None,
             tree_dialog: None,
             fork_dialog: None,
@@ -3061,6 +3096,9 @@ impl RootView {
                 .and_then(|context| context.shared_reason);
             let context_failed = matches!(chat.working_context, Some(Err(_)));
             let busy = chat.is_busy();
+            // These labels are never painted: the Send control shows the ↑ or
+            // Stop glyph, and this string only names that control for screen
+            // readers, so the busy states stay text here rather than icons.
             let send_label = match chat.chat_runtime.activity() {
                 chat_runtime::Activity::Preparing => "Checking Pi…",
                 chat_runtime::Activity::Running => "Running…",
@@ -3106,6 +3144,16 @@ impl RootView {
                 // SPI-032: a missing saved working folder disables sending.
                 && !context_missing;
             let is_empty = message.is_empty();
+            // SPI-033: while an inline rename draft targets this chat, its
+            // header title is replaced by the focused field. Error and pending
+            // guidance render beside the field, never in a dialog.
+            let rename_state = self
+                .rename_edit
+                .as_ref()
+                .filter(|edit| {
+                    self.selected_chat.as_ref() == Some(&(edit.project.clone(), edit.id))
+                })
+                .map(|edit| (edit.input.clone(), edit.error, edit.pending));
             let selection = self.composer_selection.clone();
             let cursor = self.composer_cursor();
             let text = gpui::StyledText::new(if is_empty {
@@ -3131,8 +3179,47 @@ impl RootView {
                 .p_4()
                 .child(
                     div().flex().flex_none().items_center().gap_2()
-                        .child(div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
-                            .child(text!(chat.name())))
+                        .child(match rename_state {
+                            Some((input, error, pending)) => div()
+                                .id("rename-edit")
+                                .debug_selector(|| "rename-edit".to_owned())
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                // Enter saves; Escape (StopRun) cancels. This
+                                // wrapper shadows the root StopRun handler
+                                // while its field is in the dispatch path,
+                                // mirroring the former modal rename dialog.
+                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        this.confirm_rename(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .on_action(cx.listener(|this, _: &StopRun, window, cx| {
+                                    this.cancel_rename(window, cx);
+                                }))
+                                .child(input)
+                                .children(pending.then(|| div()
+                                    .id("rename-saving")
+                                    .role(gpui::Role::Status)
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(text!("Saving name… Wait for Pi to confirm; cancellation is unavailable once saving begins."))))
+                                .children(error.map(|error| div()
+                                    .id("rename-error")
+                                    .role(gpui::Role::Status)
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(text!(error))))
+                                .into_any_element(),
+                            None => div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
+                                .child(text!(chat.name()))
+                                .into_any_element(),
+                        })
+                        .child(Self::rename_control(chat, cx))
                         .child(div().id("open-working-folder").role(gpui::Role::Button)
                             .aria_label("Open working folder in Finder")
                             .aria_description(if context_ready && !context_missing { format!("Open this session’s effective working folder in Finder: {effective_path}") } else { "Unavailable: the session working folder is not ready or is missing".to_owned() })
@@ -3147,7 +3234,6 @@ impl RootView {
                                     this.open_working_folder(cx); cx.stop_propagation();
                                 }
                             })))
-                        .child(Self::rename_control(chat, cx))
                         .child(Self::delete_control(chat, cx)),
                 )
                 // The folder icon opens Finder instead of expanding routine
@@ -3848,6 +3934,11 @@ impl RootView {
                                             }
                                             activity => activity.run_label(),
                                         };
+                                        // Running paints the continuously rotating busy spinner
+                                        // instead of literal "Running" text; the other run phases
+                                        // keep their quiet text labels.
+                                        let running = chat.chat_runtime.activity()
+                                            == chat_runtime::Activity::Running;
                                         div()
                                             .flex_none()
                                             .w_full()
@@ -3855,7 +3946,7 @@ impl RootView {
                                             .py(px(2.))
                                             .flex()
                                             // The name and the activity indicator
-                                            // mix two font sizes on one row; centering
+                                            // mix two sizes on one row; centering
                                             // the cross axis keeps the smaller
                                             // indicator on the name's center line
                                             // instead of stretching it to the row and
@@ -3881,8 +3972,16 @@ impl RootView {
                                                     .id(format!("chat-activity-{id}"))
                                                     .debug_selector(move || format!("chat-activity-{id}"))
                                                     .role(gpui::Role::Group)
+                                                    // The accessible name keeps conveying the
+                                                    // run state now that Running paints an icon.
                                                     .aria_label(format!("{activity} · {title}"))
-                                                    .child(text!(format!(" · {activity}…")))
+                                                    .when(running, |indicator| indicator
+                                                        .child(Self::render_busy_spinner(
+                                                            px(10.),
+                                                            TEXT_QUIET,
+                                                        )))
+                                                    .when(!running, |indicator| indicator
+                                                        .child(text!(format!(" · {activity}…"))))
                                             ))
                                             .id(format!("unsent-chat-{id}"))
                                             .role(gpui::accesskit::Role::Tab)
@@ -3969,7 +4068,75 @@ impl RootView {
                     .into_any_element(),
             );
         }
+        // While Pi works before writing starts, the transcript tail carries
+        // the WhatsApp-style processing bubble with the same sender-group
+        // spacing a Pi message would get; it clears once the assistant writes
+        // or the activity settles.
+        if chat.show_working_indicator() {
+            let margin = match previous_sender {
+                None => px(8.0),
+                Some(false) => px(2.0),
+                Some(true) => px(12.0),
+            };
+            items.push(Self::render_typing_indicator(margin).into_any_element());
+        }
         items
+    }
+
+    /// The incoming bubble pulsing the vendored message-processing icon while
+    /// the chat is busy. The pulse is a scene-side sprite animation: later
+    /// frames move the already-painted sprite instead of re-rendering this
+    /// view, and GPUI renders the static start pose when motion is reduced.
+    fn render_typing_indicator(margin: gpui::Pixels) -> gpui::Stateful<Div> {
+        div()
+            .id("chat-typing-indicator")
+            .debug_selector(|| "chat-typing-indicator".to_string())
+            .flex_none()
+            .self_start()
+            .mt(margin)
+            .px_3()
+            .py_2()
+            .bg(rgb(0x002f_3138))
+            .rounded_lg()
+            .rounded_bl_sm()
+            .role(gpui::Role::Status)
+            .aria_label("Pi is working")
+            .child(
+                gpui::svg()
+                    .data(MESSAGE_PROCESSING_ICON_SVG)
+                    .size(px(24.))
+                    .text_color(rgb(TEXT_SECONDARY))
+                    .with_timed_transformation(
+                        gpui::TimedTransformation::new(Duration::from_millis(1200))
+                            .from(gpui::Transformation::alpha(1.0))
+                            .to(gpui::Transformation::alpha(0.35))
+                            .with_alpha_easing(gpui::Easing::Heartbeat)
+                            .with_max_fps(30.),
+                    ),
+            )
+    }
+
+    /// The busy spinner drawn from the vendored loading icon: a single arc that
+    /// rotates continuously while shown, in place of literal "Running" text.
+    /// The rotation is a scene-side sprite animation
+    /// (`TimedTransformation::rotation`): later frames move the already-painted
+    /// sprite instead of re-rendering this view, and GPUI renders the static
+    /// start pose when motion is reduced — the same handling as the typing
+    /// indicator's pulse. One full clockwise turn per period, at a constant
+    /// rate.
+    fn render_busy_spinner(size: gpui::Pixels, color: u32) -> impl IntoElement {
+        gpui::svg()
+            .data(LOADING_SPINNER_ICON_SVG)
+            .size(size)
+            .text_color(rgb(color))
+            .flex_none()
+            .with_timed_transformation(
+                gpui::TimedTransformation::rotation(
+                    Duration::from_millis(900),
+                    gpui::Transformation::default(),
+                )
+                .with_max_fps(30.),
+            )
     }
 
     /// One transcript row: the sender bubble aligned to the outgoing (right)
@@ -4101,33 +4268,61 @@ impl RootView {
                     .get(&index)
                     .filter(|details| details.expanded);
                 let expanded = details.is_some();
-                let label = format!(
+                // The internal tool identity stays in the accessible label;
+                // the painted disclosure is plain WhatsApp-language text.
+                let aria_label = format!(
                     "{} {} tool {}",
                     if expanded { "Collapse" } else { "Expand" },
                     tool.name,
                     tool.id
                 );
-                row.border_1()
-                    .border_color(rgb(0x0044_464d))
+                // Tool history keeps the chat language: one compact incoming
+                // bubble instead of a full-width developer panel.
+                let mut bubble = div()
+                    .max_w(px(640.))
+                    .px_3()
+                    .py_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
                     .bg(rgb(0x002f_3138))
                     .rounded_lg()
-                    .p_2()
-                    .gap_1()
+                    .self_start();
+                bubble = bubble
                     .child(div().id(format!("tool-toggle-{index}"))
                         .debug_selector(move || format!("tool-toggle-{index}"))
-                        .role(gpui::Role::Button).aria_label(label.clone()).aria_expanded(expanded)
+                        .role(gpui::Role::Button).aria_label(aria_label).aria_expanded(expanded)
                         .aria_description("Show or hide the complete Pi-reported arguments, exposed progress updates, and final output. Enter or Space toggles details.")
-                        .tab_index(0).tab_stop(true).cursor_pointer().px_2().py_1()
+                        .tab_index(0).tab_stop(true).cursor_pointer().px_1().rounded_sm().self_start()
+                        .text_sm()
+                        .text_color(rgb(ACCENT_BLUE))
                         .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
-                        .child(text!(label))
+                        .child(text!(if expanded { "Hide details" } else { "Show details" }))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
-                    .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
-                        .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
+                    // A running tool paints the rotating busy spinner beside its
+                    // name instead of literal "Running" text; other statuses keep
+                    // their text labels. The aria label keeps conveying the status
+                    // to screen readers now that the indicator is an icon.
+                    .child(match tool.status {
+                        ToolStatus::Running => div()
+                            .id(format!("tool-status-{index}"))
+                            .role(gpui::Role::Status)
+                            .aria_label(format!("{} running", tool.name))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(text!(tool.name.clone()))
+                            .child(Self::render_busy_spinner(px(12.), TEXT_SECONDARY)),
+                        status => div()
+                            .id(format!("tool-status-{index}"))
+                            .role(gpui::Role::Status)
+                            .child(text!(format!("{} · {}", tool.name, status.label()))),
+                    })
                     .children(Self::tool_file_links(chat, tool, index, cx))
                     .when_some(
                         message.sent_at.and_then(timestamps::clock_label),
-                        |row, clock| {
-                            row.child(
+                        |bubble, clock| {
+                            bubble.child(
                                 div()
                                     .w_full()
                                     .flex()
@@ -4137,8 +4332,8 @@ impl RootView {
                                     .child(text!(clock)),
                             )
                         },
-                    )
-                    .when_some(details, |row, details| row.child(
+                    );
+                row.child(bubble.when_some(details, |bubble, details| bubble.child(
                         div().id(format!("tool-details-{index}"))
                             .debug_selector(move || format!("tool-details-{index}"))
                             .role(gpui::Role::Group).aria_label(format!("Details for {} tool {}", tool.name, tool.id))
@@ -4169,7 +4364,7 @@ impl RootView {
                                 .child(div().flex_none().child(text!(if tool.status == crate::pi::ToolStatus::Error { "Error output" } else { "Output" })))
                                 .when(blocks.is_empty(), |details| details.child(div().flex_none().child(text!("(No content returned by Pi)"))))
                                 .children(blocks.iter().enumerate().map(|(block_index, block)| div().id(format!("content-{block_index}")).flex_none().child(text!(block.clone())))))
-                    ))
+                    )))
             }
         }
     }
@@ -4188,9 +4383,6 @@ impl Render for RootView {
         if self.resume_chooser.is_some() {
             return self.render_resume(window, cx);
         }
-        if self.rename_dialog.is_some() {
-            return self.render_rename(window, cx);
-        }
         if self.session_info_dialog.is_some() {
             return self.render_session_info(window, cx);
         }
@@ -4202,6 +4394,26 @@ impl Render for RootView {
         }
         if self.fork_dialog.is_some() {
             return self.render_fork(window, cx);
+        }
+        // The inline rename draft is focus-local: losing its field or moving
+        // selection away discards it. A pending save settles on its own chat
+        // regardless; the quit flow owns recovery rather than stealing the
+        // draft, and the delete overlay keeps the draft until it closes.
+        if let Some(edit) = &self.rename_edit
+            && !edit.pending
+            && self.delete_dialog.is_none()
+        {
+            let still_selected =
+                self.selected_chat.as_ref() == Some(&(edit.project.clone(), edit.id));
+            if !still_selected || !edit.input.read(cx).focus.contains_focused(window, cx) {
+                self.rename_edit = None;
+                // Refocus the composer only when the draft's own chat is
+                // still selected; never move focus across a chat change.
+                if still_selected {
+                    self.composer_focus.focus(window, cx);
+                }
+                cx.notify();
+            }
         }
         // The discovery shortcut must also work before any chat is selected,
         // when there is no composer focus node in the rendered tree.

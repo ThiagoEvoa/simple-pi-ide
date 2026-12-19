@@ -1398,16 +1398,23 @@ async fn spi033_rename_confirm_cancel_and_failure_retain_confirmed_name(cx: &mut
     spi030_click(cx, &mut vctx, "open-resume-0");
     spi030_click(cx, &mut vctx, "confirm-resume");
     spi030_click(cx, &mut vctx, "rename-chat");
+    // The pencil click turns the header title into a focused inline field;
+    // no dialog or overlay appears and the confirmed name stays visible.
+    assert!(vctx.debug_bounds("rename-edit").is_some());
+    let texts = read_a11y_texts(cx, *window);
     assert!(
-        read_a11y_texts(cx, *window)
-            .iter()
-            .any(|t| t == "Resume fixture")
+        texts.iter().any(|t| t == "Resume fixture")
+            && !texts.iter().any(|t| t == "Rename Pi session"),
+        "{texts:?}"
     );
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input("  SPI033 renamed 🦀  ");
-    spi030_click(cx, &mut vctx, "confirm-rename");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(texts.iter().any(|t| t == "SPI033 renamed 🦀"), "{texts:?}");
+    // A confirmed save closes the inline field and keeps the new name.
+    assert!(vctx.debug_bounds("rename-edit").is_none());
     let confirmed = std::fs::read(&history).unwrap();
     assert!(String::from_utf8_lossy(&confirmed).contains("SPI033 renamed 🦀"));
     spi030_click(cx, &mut vctx, "rename-chat");
@@ -1421,33 +1428,48 @@ async fn spi033_rename_confirm_cancel_and_failure_retain_confirmed_name(cx: &mut
             .iter()
             .any(|t| t == "SPI033 renamed 🦀")
     );
+    // Escape discards the draft and restores the static title.
+    assert!(vctx.debug_bounds("rename-edit").is_none());
     spi030_click(cx, &mut vctx, "rename-chat");
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input("   ");
-    spi030_click(cx, &mut vctx, "confirm-rename");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
     assert_eq!(std::fs::read(&history).unwrap(), confirmed);
+    // Whitespace-only names are rejected inline; the field stays open.
+    assert!(
+        read_a11y_texts(cx, *window)
+            .iter()
+            .any(|t| t.contains("Enter a non-empty, single-line name"))
+    );
+    assert!(vctx.debug_bounds("rename-edit").is_some());
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input(&"x".repeat(1025));
-    spi030_click(cx, &mut vctx, "confirm-rename");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
     assert_eq!(std::fs::read(&history).unwrap(), confirmed);
-    let save = vctx.debug_bounds("confirm-rename").unwrap();
+    let save = vctx.debug_bounds("rename-edit").unwrap();
     assert!(save.origin.y >= gpui::px(0.) && save.bottom() <= gpui::px(640.));
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input("Failed replacement");
     std::fs::write(fixture.root().join("rename-fail"), "").unwrap();
-    spi030_click(cx, &mut vctx, "confirm-rename");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
             .any(|t| t.contains("Pi could not save the name"))
     );
     assert_eq!(std::fs::read(&history).unwrap(), confirmed);
-    spi030_click(cx, &mut vctx, "cancel-rename");
+    // Escape cancels the failed draft; the confirmed name is restored.
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
             .iter()
             .any(|t| t == "SPI033 renamed 🦀")
     );
+    assert!(vctx.debug_bounds("rename-edit").is_none());
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
 }
 
@@ -1498,7 +1520,11 @@ async fn spi033_unconfirmed_or_changed_identity_requires_reopen_without_optimist
                 .unwrap()
                 .contains("SPI033 possibly saved")
         );
-        spi030_click(cx, &mut vctx, "cancel-rename");
+        // The inline field reports the unconfirmed write; Escape discards it.
+        assert!(vctx.debug_bounds("rename-edit").is_some());
+        vctx.simulate_keystrokes("escape");
+        settle_for_a11y(cx, &mut vctx);
+        assert!(vctx.debug_bounds("rename-edit").is_none());
         let texts = read_a11y_texts(cx, *window);
         assert!(
             texts
@@ -1526,6 +1552,8 @@ async fn spi033_unconfirmed_or_changed_identity_requires_reopen_without_optimist
     }
 }
 
+/// SPI-033: keyboard cancel and a rejected save followed by a successful
+/// retry keep the sidebar's confirmed title and history honest.
 #[gpui::test]
 async fn spi033_keyboard_cancel_and_rejected_save_retry_preserve_confirmed_title(
     cx: &mut TestAppContext,
@@ -1546,14 +1574,10 @@ async fn spi033_keyboard_cancel_and_rejected_save_retry_preserve_confirmed_title
     spi030_click(cx, &mut vctx, "rename-chat");
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input("SPI033 cancelled by keyboard");
-    // Input -> Save -> Cancel; Enter on Cancel must not bubble into Save.
-    vctx.simulate_keystrokes("tab tab enter");
+    // Escape cancels the inline draft; nothing is written to history.
+    vctx.simulate_keystrokes("escape");
     settle_for_a11y(cx, &mut vctx);
-    assert!(
-        !read_a11y_texts(cx, *window)
-            .iter()
-            .any(|t| t == "Rename Pi session")
-    );
+    assert!(vctx.debug_bounds("rename-edit").is_none());
     assert_eq!(std::fs::read(&history).unwrap(), original);
     spi030_click(cx, &mut vctx, "rename-chat");
     vctx.simulate_keystrokes("cmd-a");
@@ -1563,8 +1587,10 @@ async fn spi033_keyboard_cancel_and_rejected_save_retry_preserve_confirmed_title
     settle_for_a11y(cx, &mut vctx);
     assert_eq!(std::fs::read(&history).unwrap(), original);
     std::fs::remove_file(fixture.root().join("rename-fail")).unwrap();
-    // Error recovery returns focus to the same intact rename draft.
-    vctx.simulate_keystrokes("tab space");
+    // Error recovery returns focus to the same intact inline draft; Enter
+    // retries without retyping and the confirmed name appears.
+    assert!(vctx.debug_bounds("rename-edit").is_some());
+    vctx.simulate_keystrokes("enter");
     settle_for_a11y(cx, &mut vctx);
     assert!(
         read_a11y_texts(cx, *window)
@@ -1731,7 +1757,8 @@ async fn spi034_full_length_name_keeps_confirmation_and_cancel_reachable(cx: &mu
     vctx.simulate_keystrokes("cmd-a");
     let name = "x".repeat(1024);
     vctx.simulate_input(&name);
-    spi030_click(cx, &mut vctx, "confirm-rename");
+    vctx.simulate_keystrokes("enter");
+    settle_for_a11y(cx, &mut vctx);
     let original = std::fs::read(&history).unwrap();
     spi030_click(cx, &mut vctx, "delete-session");
     assert!(read_a11y_texts(cx, *window).iter().any(|t| t

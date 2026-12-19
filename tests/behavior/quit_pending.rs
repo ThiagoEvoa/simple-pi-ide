@@ -605,7 +605,9 @@ async fn spi054_pending_unconfirmed_rename_quit_retains_reopen_guidance(cx: &mut
     assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Could not confirm the rename. Stay Open to see recovery details.")));
     spi053_click_quit(cx, &mut vctx, "Stay Open");
     assert!(read_a11y_texts(cx, *window).iter().any(|t| t.contains("Could not confirm the rename. The displayed name was not changed")));
-    spi030_click(cx, &mut vctx, "cancel-rename");
+    // Escape cancels the live inline edit; the confirmed title stays intact.
+    vctx.simulate_keystrokes("escape");
+    settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
         texts
