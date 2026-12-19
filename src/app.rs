@@ -53,7 +53,7 @@
 
 use crate::pi::{
     PiChecks, PiLaunch, PiModel, PiSelections, PiSession, Readiness, StopControl, StopOutcome,
-    TranscriptEntry, TurnError,
+    ToolStatus, TranscriptEntry, TurnError,
 };
 use crate::worktree::WorkingContext;
 use futures::StreamExt;
@@ -240,6 +240,11 @@ const STOP_ICON_SVG: &[u8] = include_bytes!("../assets/stop-circle.svg");
 const MESSAGE_PROCESSING_ICON_SVG: &[u8] =
     include_bytes!("../assets/message-processing-outline.svg");
 
+/// Busy spinner glyph (vendored from the user-supplied loading.svg): a single
+/// arc that GPUI tints with the element's text color and rotates continuously
+/// in place of literal "Running" text while work is active.
+const LOADING_SPINNER_ICON_SVG: &[u8] = include_bytes!("../assets/loading.svg");
+
 /// The pencil icon drawn as the chat header's Rename chat action (vendored
 /// from the user-supplied pencil.svg); GPUI tints it with the element's text
 /// color, so the disabled state dims it like the other controls.
@@ -255,8 +260,8 @@ const ACCENT_BLUE: u32 = 0x004f_8cff;
 /// unavailable (e.g. Rename/Delete on an unsent chat).
 const TEXT_DISABLED: u32 = 0x0062_666e;
 /// Quieter than `TEXT_SECONDARY`: transient guidance and status hints (e.g. the
-/// sidebar's " · Running…" indicator) that must stay readable without drawing
-/// the eye.
+/// sidebar's busy spinner tint and the transcript clock labels) that must stay
+/// readable without drawing the eye.
 const TEXT_QUIET: u32 = 0x006b_7078;
 
 /// The app-local state directory (SPI-010).
@@ -3086,6 +3091,9 @@ impl RootView {
                 .and_then(|context| context.shared_reason);
             let context_failed = matches!(chat.working_context, Some(Err(_)));
             let busy = chat.is_busy();
+            // These labels are never painted: the Send control shows the ↑ or
+            // Stop glyph, and this string only names that control for screen
+            // readers, so the busy states stay text here rather than icons.
             let send_label = match chat.chat_runtime.activity() {
                 chat_runtime::Activity::Preparing => "Checking Pi…",
                 chat_runtime::Activity::Running => "Running…",
@@ -3873,6 +3881,11 @@ impl RootView {
                                             }
                                             activity => activity.run_label(),
                                         };
+                                        // Running paints the continuously rotating busy spinner
+                                        // instead of literal "Running" text; the other run phases
+                                        // keep their quiet text labels.
+                                        let running = chat.chat_runtime.activity()
+                                            == chat_runtime::Activity::Running;
                                         div()
                                             .flex_none()
                                             .w_full()
@@ -3880,7 +3893,7 @@ impl RootView {
                                             .py(px(2.))
                                             .flex()
                                             // The name and the activity indicator
-                                            // mix two font sizes on one row; centering
+                                            // mix two sizes on one row; centering
                                             // the cross axis keeps the smaller
                                             // indicator on the name's center line
                                             // instead of stretching it to the row and
@@ -3906,8 +3919,16 @@ impl RootView {
                                                     .id(format!("chat-activity-{id}"))
                                                     .debug_selector(move || format!("chat-activity-{id}"))
                                                     .role(gpui::Role::Group)
+                                                    // The accessible name keeps conveying the
+                                                    // run state now that Running paints an icon.
                                                     .aria_label(format!("{activity} · {title}"))
-                                                    .child(text!(format!(" · {activity}…")))
+                                                    .when(running, |indicator| indicator
+                                                        .child(Self::render_busy_spinner(
+                                                            px(10.),
+                                                            TEXT_QUIET,
+                                                        )))
+                                                    .when(!running, |indicator| indicator
+                                                        .child(text!(format!(" · {activity}…"))))
                                             ))
                                             .id(format!("unsent-chat-{id}"))
                                             .role(gpui::accesskit::Role::Tab)
@@ -4039,6 +4060,29 @@ impl RootView {
                             .with_alpha_easing(gpui::Easing::Heartbeat)
                             .with_max_fps(30.),
                     ),
+            )
+    }
+
+    /// The busy spinner drawn from the vendored loading icon: a single arc that
+    /// rotates continuously while shown, in place of literal "Running" text.
+    /// The rotation is a scene-side sprite animation
+    /// (`TimedTransformation::rotation`): later frames move the already-painted
+    /// sprite instead of re-rendering this view, and GPUI renders the static
+    /// start pose when motion is reduced — the same handling as the typing
+    /// indicator's pulse. One full clockwise turn per period, at a constant
+    /// rate.
+    fn render_busy_spinner(size: gpui::Pixels, color: u32) -> impl IntoElement {
+        gpui::svg()
+            .data(LOADING_SPINNER_ICON_SVG)
+            .size(size)
+            .text_color(rgb(color))
+            .flex_none()
+            .with_timed_transformation(
+                gpui::TimedTransformation::rotation(
+                    Duration::from_millis(900),
+                    gpui::Transformation::default(),
+                )
+                .with_max_fps(30.),
             )
     }
 
@@ -4202,8 +4246,25 @@ impl RootView {
                         .focus_visible(|style| style.border_1().border_color(rgb(TEXT_PRIMARY)))
                         .child(text!(if expanded { "Hide details" } else { "Show details" }))
                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_tool(index, cx))))
-                    .child(div().id(format!("tool-status-{index}")).role(gpui::Role::Status)
-                        .child(text!(format!("{} · {}", tool.name, tool.status.label()))))
+                    // A running tool paints the rotating busy spinner beside its
+                    // name instead of literal "Running" text; other statuses keep
+                    // their text labels. The aria label keeps conveying the status
+                    // to screen readers now that the indicator is an icon.
+                    .child(match tool.status {
+                        ToolStatus::Running => div()
+                            .id(format!("tool-status-{index}"))
+                            .role(gpui::Role::Status)
+                            .aria_label(format!("{} running", tool.name))
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(text!(tool.name.clone()))
+                            .child(Self::render_busy_spinner(px(12.), TEXT_SECONDARY)),
+                        status => div()
+                            .id(format!("tool-status-{index}"))
+                            .role(gpui::Role::Status)
+                            .child(text!(format!("{} · {}", tool.name, status.label()))),
+                    })
                     .children(Self::tool_file_links(chat, tool, index, cx))
                     .when_some(
                         message.sent_at.and_then(timestamps::clock_label),
