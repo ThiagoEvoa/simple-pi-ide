@@ -404,7 +404,11 @@ pub struct RootView {
     resume_chooser: Option<resume::ResumeChooser>,
     resume_pending: bool,
     sidebar_resume: Option<resume::SidebarResume>,
-    rename_dialog: Option<rename::RenameDialog>,
+    // SPI-033: the chat header's inline rename draft, targeted at one saved
+    // session. Blur or navigating away discards it unless a save is pending;
+    // a pending save always settles and reports through this edit or, when the
+    // draft was already discarded, the affected chat's session notice.
+    rename_edit: Option<rename::RenameEdit>,
     session_info_dialog: Option<session_info::SessionInfoDialog>,
     // SPI-044: the graphical selector over Pi's validated session tree.
     tree_dialog: Option<tree::TreeDialog>,
@@ -467,7 +471,8 @@ struct Chat {
     chat_runtime: chat_runtime::ChatRuntime,
     // Session-operation outcomes outlive their dialog, especially when Pi may
     // have created a session but identity/history/binding could not be verified.
-    session_notice: Option<String>,
+    // Also carries an inline rename failure whose draft was already discarded.
+    pub(super) session_notice: Option<String>,
     // A validated catalog survives selection/readiness failures. The error
     // marks intent unverified; it must never remove the user's alternatives.
     pi_selections: Option<PiSelections>,
@@ -1635,7 +1640,7 @@ impl RootView {
             resume_chooser: None,
             resume_pending: false,
             sidebar_resume: None,
-            rename_dialog: None,
+            rename_edit: None,
             session_info_dialog: None,
             tree_dialog: None,
             fork_dialog: None,
@@ -3139,6 +3144,16 @@ impl RootView {
                 // SPI-032: a missing saved working folder disables sending.
                 && !context_missing;
             let is_empty = message.is_empty();
+            // SPI-033: while an inline rename draft targets this chat, its
+            // header title is replaced by the focused field. Error and pending
+            // guidance render beside the field, never in a dialog.
+            let rename_state = self
+                .rename_edit
+                .as_ref()
+                .filter(|edit| {
+                    self.selected_chat.as_ref() == Some(&(edit.project.clone(), edit.id))
+                })
+                .map(|edit| (edit.input.clone(), edit.error, edit.pending));
             let selection = self.composer_selection.clone();
             let cursor = self.composer_cursor();
             let text = gpui::StyledText::new(if is_empty {
@@ -3164,8 +3179,46 @@ impl RootView {
                 .p_4()
                 .child(
                     div().flex().flex_none().items_center().gap_2()
-                        .child(div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
-                            .child(text!(chat.name())))
+                        .child(match rename_state {
+                            Some((input, error, pending)) => div()
+                                .id("rename-edit")
+                                .debug_selector(|| "rename-edit".to_owned())
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap_1()
+                                // Enter saves; Escape (StopRun) cancels. This
+                                // wrapper shadows the root StopRun handler
+                                // while its field is in the dispatch path,
+                                // mirroring the former modal rename dialog.
+                                .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+                                    if event.keystroke.key == "enter" {
+                                        this.confirm_rename(window, cx);
+                                        cx.stop_propagation();
+                                    }
+                                }))
+                                .on_action(cx.listener(|this, _: &StopRun, window, cx| {
+                                    this.cancel_rename(window, cx);
+                                }))
+                                .child(input)
+                                .children(pending.then(|| div()
+                                    .id("rename-saving")
+                                    .role(gpui::Role::Status)
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_SECONDARY))
+                                    .child(text!("Saving name… Wait for Pi to confirm; cancellation is unavailable once saving begins."))))
+                                .children(error.map(|error| div()
+                                    .id("rename-error")
+                                    .role(gpui::Role::Status)
+                                    .text_sm()
+                                    .text_color(rgb(TEXT_PRIMARY))
+                                    .child(text!(error))))
+                                .into_any_element(),
+                            None => div().flex_1().min_w_0().truncate().text_lg().text_color(rgb(TEXT_PRIMARY))
+                                .child(text!(chat.name()))
+                                .into_any_element(),
+                        })
                         .child(div().id("open-working-folder").role(gpui::Role::Button)
                             .aria_label("Open working folder in Finder")
                             .aria_description(if context_ready && !context_missing { format!("Open this session’s effective working folder in Finder: {effective_path}") } else { "Unavailable: the session working folder is not ready or is missing".to_owned() })
@@ -4330,9 +4383,6 @@ impl Render for RootView {
         if self.resume_chooser.is_some() {
             return self.render_resume(window, cx);
         }
-        if self.rename_dialog.is_some() {
-            return self.render_rename(window, cx);
-        }
         if self.session_info_dialog.is_some() {
             return self.render_session_info(window, cx);
         }
@@ -4344,6 +4394,26 @@ impl Render for RootView {
         }
         if self.fork_dialog.is_some() {
             return self.render_fork(window, cx);
+        }
+        // The inline rename draft is focus-local: losing its field or moving
+        // selection away discards it. A pending save settles on its own chat
+        // regardless; the quit flow owns recovery rather than stealing the
+        // draft, and the delete overlay keeps the draft until it closes.
+        if let Some(edit) = &self.rename_edit
+            && !edit.pending
+            && self.delete_dialog.is_none()
+        {
+            let still_selected =
+                self.selected_chat.as_ref() == Some(&(edit.project.clone(), edit.id));
+            if !still_selected || !edit.input.read(cx).focus.contains_focused(window, cx) {
+                self.rename_edit = None;
+                // Refocus the composer only when the draft's own chat is
+                // still selected; never move focus across a chat change.
+                if still_selected {
+                    self.composer_focus.focus(window, cx);
+                }
+                cx.notify();
+            }
         }
         // The discovery shortcut must also work before any chat is selected,
         // when there is no composer focus node in the rendered tree.

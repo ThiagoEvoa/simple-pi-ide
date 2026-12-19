@@ -574,17 +574,17 @@ async fn spi043_slash_name_and_session_map_verified_stats_and_dismiss_without_hi
     vctx.simulate_keystrokes("enter");
     settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
-    assert!(texts.iter().any(|t| t == "Rename Pi session"), "{texts:?}");
+    assert!(vctx.debug_bounds("rename-edit").is_some(), "{texts:?}");
     vctx.simulate_keystrokes("cmd-a");
     vctx.simulate_input("SPI043 slash renamed");
-    spi030_click(cx, &mut vctx, "confirm-rename");
+    vctx.simulate_keystrokes("enter");
     settle_for_a11y(cx, &mut vctx);
     let texts = read_a11y_texts(cx, *window);
     assert!(
         texts.iter().any(|t| t == "SPI043 slash renamed"),
         "{texts:?}"
     );
-    // The dialog closed and the consumed command draft left the composer empty.
+    // The inline field closed and the consumed command draft left the composer empty.
     assert_composer_text_and_caret(cx, &mut vctx, &window, "", 0);
     // The rename persists in the saved history, not just the sidebar.
     let confirmed = std::fs::read(&history).unwrap();
@@ -717,6 +717,7 @@ async fn spi043_slash_session_actions_without_open_session_are_honest_notices(
                 .any(|t| t == "Rename Pi session" || t == "Session information"),
             "{texts:?}"
         );
+        assert!(vctx.debug_bounds("rename-edit").is_none(), "{texts:?}");
         // The unavailable explanation follows the existing unwired-command
         // pattern: the command draft stays visible and can never be sent.
         assert_composer_text_and_caret(cx, &mut vctx, &window, command, command.len());

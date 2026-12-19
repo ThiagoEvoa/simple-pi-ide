@@ -1,17 +1,20 @@
 //! SPI-033: rename the idle Pi-owned session; never rename history ourselves.
+//! The edit lives inline in the chat header: Enter saves, Escape cancels, and
+//! losing focus or the selected chat without confirming discards the draft.
+//! A pending save always runs to settlement and updates the owner only on a
+//! confirmed success.
 use super::chat_runtime::{OperationKind, OperationToken};
 use super::*;
 use crate::pi::{RenameFailure, valid_session_name};
 
-pub(super) struct RenameDialog {
-    project: PathBuf,
-    id: u64,
-    input: gpui::Entity<NameInput>,
-    // UI pending/focus state only; the runtime owns exclusivity.
-    token: Option<OperationToken>,
-    pending: bool,
-    error: Option<&'static str>,
-    focus: FocusHandle,
+pub(super) struct RenameEdit {
+    pub(super) project: PathBuf,
+    pub(super) id: u64,
+    pub(super) input: gpui::Entity<NameInput>,
+    // UI pending state only; the runtime owns exclusivity.
+    pub(super) token: Option<OperationToken>,
+    pub(super) pending: bool,
+    pub(super) error: Option<&'static str>,
 }
 
 impl RootView {
@@ -46,10 +49,22 @@ impl RootView {
                 }))).into_any_element()
     }
 
+    /// Start the inline header edit for the selected chat, or cancel a live
+    /// draft when its own pencil is clicked again. A pending save owns the
+    /// screen edge and cannot be toggled away.
     pub(super) fn show_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some((project, id)) = self.selected_chat.clone() else {
             return;
         };
+        if let Some(edit) = &self.rename_edit
+            && edit.project == project
+            && edit.id == id
+        {
+            if !edit.pending {
+                self.cancel_rename(window, cx);
+            }
+            return;
+        }
         let Some(chat) = self
             .chats
             .get(&project)
@@ -68,49 +83,47 @@ impl RootView {
             .title
             .clone()
             .unwrap_or_else(|| format!("Chat {}", id + 1));
-        let input = cx.new(|cx| NameInput::new(name, cx));
+        let input = cx.new(|cx| NameInput::new_inline(name, cx));
         input.read(cx).focus.clone().focus(window, cx);
-        self.rename_dialog = Some(RenameDialog {
+        self.rename_edit = Some(RenameEdit {
             project,
             id,
             input,
             token: None,
             pending: false,
             error: None,
-            focus: cx.focus_handle(),
         });
         cx.notify();
     }
 
-    fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self
-            .rename_dialog
-            .as_ref()
-            .is_some_and(|dialog| !dialog.pending)
-        {
-            self.rename_dialog = None;
+    pub(super) fn cancel_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.rename_edit.as_ref().is_some_and(|edit| !edit.pending) {
+            self.rename_edit = None;
             self.composer_focus.focus(window, cx);
             cx.notify();
         }
     }
 
-    fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(dialog) = &mut self.rename_dialog else {
+    pub(super) fn confirm_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.rename_edit else {
             return;
         };
-        if dialog.pending || dialog.input.read(cx).marked.is_some() {
+        if edit.pending || edit.input.read(cx).marked.is_some() {
             return;
         }
-        let Some(name) = valid_session_name(&dialog.input.read(cx).text).map(str::to_owned) else {
-            dialog.error = Some(
+        let Some(name) = valid_session_name(&edit.input.read(cx).text).map(str::to_owned) else {
+            let Some(edit) = &mut self.rename_edit else {
+                return;
+            };
+            edit.error = Some(
                 "Enter a non-empty, single-line name (up to 1024 UTF-8 bytes). No control characters.",
             );
-            dialog.input.read(cx).focus.clone().focus(window, cx);
+            edit.input.read(cx).focus.clone().focus(window, cx);
             cx.notify();
             return;
         };
-        let project = dialog.project.clone();
-        let id = dialog.id;
+        let project = edit.project.clone();
+        let id = edit.id;
         let Some(chat) = self
             .chats
             .get_mut(&project)
@@ -127,14 +140,16 @@ impl RootView {
         else {
             return;
         };
-        dialog.token = Some(token);
-        dialog.pending = true;
-        dialog.error = None;
-        dialog.focus.focus(window, cx);
-        dialog.input.update(cx, |input, cx| {
-            input.enabled = false;
-            cx.notify();
-        });
+        // Drop the validation error before the exclusive save begins.
+        if let Some(edit) = &mut self.rename_edit {
+            edit.token = Some(token);
+            edit.pending = true;
+            edit.error = None;
+            edit.input.update(cx, |input, cx| {
+                input.enabled = false;
+                cx.notify();
+            });
+        }
         let rename = cx.background_spawn(async move {
             let result = session.rename(&name);
             // Reaping can wait for Pi's EOF shutdown. Keep it off the UI
@@ -156,28 +171,36 @@ impl RootView {
                 if matches!(result, Err(RenameFailure::Unconfirmed)) {
                     chat.rename_unconfirmed = true;
                 }
-                // Update the owner even after selection changes, but never close
-                // or populate a replacement dialog or steal another chat's focus.
-                let same_dialog = this.rename_dialog.as_ref().is_some_and(|dialog| dialog.token == Some(token));
+                // Update the owner even after selection changes, but never
+                // close a replacement edit or steal another chat's focus.
+                let same_edit = this.rename_edit.as_ref().is_some_and(|edit| edit.token == Some(token));
                 let selected = this.selected_chat.as_ref() == Some(&(project.clone(), id));
                 match result {
                     Ok(name) => {
                         chat.title = Some(name);
-                        if same_dialog {
-                            this.rename_dialog = None;
+                        if same_edit {
+                            this.rename_edit = None;
                             if selected && this.quit_dialog.is_none() { this.composer_focus.focus(window, cx); }
                         }
                     }
                     Err(failure) => {
-                        if let Some(dialog) = &mut this.rename_dialog
-                            && dialog.token == Some(token) {
-                            dialog.pending = false;
-                            dialog.error = Some(match failure {
-                                RenameFailure::Rejected => "Pi could not save the name. The previous name is retained. Fix session storage and try again, or Cancel.",
-                                RenameFailure::Unconfirmed => "Could not confirm the rename. The displayed name was not changed; Pi may have saved it. Cancel, close the IDE and reopen the saved session to verify before retrying.",
-                            });
-                            dialog.input.update(cx, |input, cx| { input.enabled = true; cx.notify(); });
-                            if selected && this.quit_dialog.is_none() { dialog.input.read(cx).focus.clone().focus(window, cx); }
+                        let message = match failure {
+                            RenameFailure::Rejected => "Pi could not save the name. The previous name is retained. Fix session storage and try again, or press Escape to cancel.",
+                            RenameFailure::Unconfirmed => "Could not confirm the rename. The displayed name was not changed; Pi may have saved it. Press Escape to cancel, close the IDE and reopen the saved session to verify before retrying.",
+                        };
+                        if let Some(edit) = &mut this.rename_edit
+                            && edit.token == Some(token)
+                        {
+                            edit.pending = false;
+                            edit.error = Some(message);
+                            edit.input.update(cx, |input, cx| { input.enabled = true; cx.notify(); });
+                            if selected && this.quit_dialog.is_none() { edit.input.read(cx).focus.clone().focus(window, cx); }
+                        } else {
+                            // The inline draft was discarded (navigation away
+                            // from the chat, or the quit flow owns the screen).
+                            // Surface the outcome on the affected chat instead
+                            // of dropping it silently.
+                            chat.session_notice = Some(message.to_owned());
                         }
                     }
                 }
@@ -188,62 +211,6 @@ impl RootView {
             cx.background_executor().spawn(async move { drop(session) }).await;
         }).detach();
         cx.notify();
-    }
-
-    pub(super) fn render_rename(
-        &self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
-        let dialog = self.rename_dialog.as_ref().unwrap();
-        let pending = dialog.pending;
-        let can_save = !pending
-            && self
-                .chats
-                .get(&dialog.project)
-                .and_then(|chats| chats.iter().find(|chat| chat.id == dialog.id))
-                .is_some_and(|chat| chat.session.is_some());
-        if !dialog.focus.contains_focused(window, cx) {
-            if pending {
-                dialog.focus.focus(window, cx);
-            } else {
-                dialog.input.read(cx).focus.clone().focus(window, cx);
-            }
-        }
-        div().size_full().flex().flex_col().justify_center().gap_3().p_4()
-            .bg(rgb(0x001e_1f22)).text_color(rgb(TEXT_PRIMARY))
-            .id("rename-dialog").role(gpui::Role::Dialog).aria_label("Rename Pi session")
-            .track_focus(&dialog.focus).tab_group()
-            .on_action(cx.listener(|_, _: &FocusNext, window, cx| window.focus_next(cx)))
-            .on_action(cx.listener(|_, _: &FocusPrevious, window, cx| window.focus_prev(cx)))
-            .on_action(cx.listener(|this, _: &StopRun, window, cx| this.cancel_rename(window, cx)))
-            .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" { this.confirm_rename(window, cx); cx.stop_propagation(); }
-            }))
-            .child(text!("Rename Pi session"))
-            .child(text!("The sidebar changes only after Pi confirms the saved name. Your message draft is not changed."))
-            .child(dialog.input.clone())
-            .when_some(dialog.error, |view, error| view.child(div().id("rename-error").role(gpui::Role::Status).child(text!(error))))
-            .when(pending, |view| view.child(div().id("rename-saving").role(gpui::Role::Status).child(text!("Saving name… Wait for Pi to confirm; cancellation is unavailable once saving begins."))))
-            .child(div().flex().gap_3()
-                .child(div().id("confirm-rename").role(gpui::Role::Button).aria_label("Save name")
-                    .tab_index(0).tab_stop(can_save).px_3().py_1().bg(rgb(0x0045_4851))
-                    .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                    .child(text!("Save name")).debug_selector(|| "confirm-rename".to_owned())
-                    .when(can_save, |button| button.cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.confirm_rename(window, cx)))
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.confirm_rename(window, cx); cx.stop_propagation(); }
-                        }))))
-                .child(div().id("cancel-rename").role(gpui::Role::Button).aria_label("Cancel rename")
-                    .tab_index(0).tab_stop(!pending).px_3().py_1().bg(rgb(0x0045_4851))
-                    .focus_visible(|s| s.border_1().border_color(rgb(TEXT_PRIMARY)))
-                    .child(text!("Cancel rename")).debug_selector(|| "cancel-rename".to_owned())
-                    .when(!pending, |button| button.cursor_pointer()
-                        .on_click(cx.listener(|this, _, window, cx| this.cancel_rename(window, cx)))
-                        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
-                            if matches!(event.keystroke.key.as_str(), "enter" | "space") { this.cancel_rename(window, cx); cx.stop_propagation(); }
-                        }))))).into_any_element()
     }
 }
 
@@ -257,12 +224,21 @@ pub(super) struct NameInput {
     pub(super) marked: Option<std::ops::Range<usize>>,
     pub(super) focus: FocusHandle,
     pub(super) enabled: bool,
+    // Inline header edits use a compact presentation; dialogs keep the
+    // larger default styling.
+    inline: bool,
     layout: Option<(Bounds<gpui::Pixels>, gpui::Font, gpui::Pixels, gpui::Pixels)>,
 }
 
 impl NameInput {
     fn new(text: String, cx: &Context<Self>) -> Self {
         Self::with_label(text, "Session name", cx)
+    }
+    /// Compact inline-edit presentation for the chat header rename field.
+    fn new_inline(text: String, cx: &Context<Self>) -> Self {
+        let mut input = Self::new(text, cx);
+        input.inline = true;
+        input
     }
     pub(super) fn with_label(text: String, label: &'static str, cx: &Context<Self>) -> Self {
         Self {
@@ -273,6 +249,7 @@ impl NameInput {
             marked: None,
             focus: cx.focus_handle().tab_index(0).tab_stop(true),
             enabled: true,
+            inline: false,
             layout: None,
         }
     }
@@ -343,7 +320,7 @@ impl NameInput {
 impl Render for NameInput {
     // GPUI element tree for the name input; splitting would fragment the tree. (strict-lint policy: [lints] in Cargo.toml).
     #[allow(clippy::too_many_lines)]
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let selection = self.selection();
         let text = gpui::StyledText::new(self.text.clone()).with_highlights(
             (!selection.is_empty()).then_some((
@@ -359,6 +336,7 @@ impl Render for NameInput {
         let focus = self.focus.clone();
         let view = cx.entity();
         let layout_view = view.clone();
+        let focused = self.focus.is_focused(window);
         div()
             .id("rename-name")
             .role(gpui::Role::TextInput)
@@ -366,14 +344,26 @@ impl Render for NameInput {
             .debug_selector(|| "rename-name".to_owned())
             .relative()
             .w_full()
-            .min_h(px(44.))
-            .max_h(px(120.))
+            .when(self.inline, |style| {
+                style.min_h(px(30.)).max_h(px(96.)).px_2().py_1()
+            })
+            .when(!self.inline, |style| {
+                style.min_h(px(44.)).max_h(px(120.)).p_3()
+            })
             .overflow_y_scroll()
             .flex_none()
-            .p_3()
             .bg(rgb(0x0024_252a))
             .border_1()
-            .border_color(rgb(0x0044_464d))
+            .border_color(rgb(if self.inline && focused {
+                ACCENT_BLUE
+            } else {
+                0x0044_464d
+            }))
+            // A pending save disables the field; dim it inline so the
+            // disabled state is visible without a separate control.
+            .when(self.inline && !self.enabled, |style| {
+                style.text_color(rgb(TEXT_DISABLED))
+            })
             .track_focus(&self.focus)
             .key_context("RenameInput")
             .cursor(gpui::CursorStyle::IBeam)
