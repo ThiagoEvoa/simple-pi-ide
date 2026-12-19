@@ -256,7 +256,9 @@ impl Activity {
         matches!(self, Self::Running | Self::Stopping)
     }
 
-    /// The run label rendered by the sidebar/composer, if this is run activity.
+    /// The run-state label shown by the sidebar's activity indicator, if this
+    /// is run activity; Running paints an animated spinner instead of its
+    /// label, while the label still names that state for screen readers.
     pub(super) const fn run_label(self) -> Option<&'static str> {
         match self {
             Self::Running => Some("Running"),

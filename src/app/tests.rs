@@ -848,12 +848,14 @@ async fn project_delete_blocks_busy_sessions_and_cancel_keeps_the_project(cx: &m
     }
 }
 
-/// SPI-022 sidebar regression: while a chat runs, its activity indicator
-/// (" · Running…") must sit on the session name's center line. The row is a
-/// flex row mixing two font sizes; without cross-axis centering the smaller
-/// indicator box is stretched to the row and its text is drawn top-aligned
-/// above the name. A stretched indicator is exactly as tall as the name box,
-/// so the height comparison below fails on the misaligned layout.
+/// SPI-022 sidebar regression: while a chat runs, its activity indicator (now
+/// the animated busy spinner that replaced the old " · Running…" text) must sit
+/// on the session name's center line. The row is a flex row mixing two sizes;
+/// without cross-axis centering the smaller indicator box is stretched to the
+/// row and drawn top-aligned above the name. A stretched indicator is exactly
+/// as tall as the name box, so the height comparison below fails on the
+/// misaligned layout. The test also pins that the literal busy text is gone
+/// while the accessible name still conveys "Running".
 #[gpui::test]
 async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAppContext) {
     let fixture = DisposableFixture::create();
@@ -907,6 +909,20 @@ async fn sidebar_activity_indicator_aligns_with_the_session_name(cx: &mut TestAp
         "activity indicator must be centered on the session name: {name:?} vs {activity:?}"
     );
     assert!(row.contains(&activity.center()));
+    // The spinner replaces the painted text; the run state stays conveyed via
+    // the indicator's accessible name.
+    let rendered = tree(cx, *window);
+    assert!(
+        !contains_text(&rendered, " · Running…"),
+        "the literal busy text must be gone while a chat runs: {rendered}"
+    );
+    let a11y: serde_json::Value = serde_json::from_str(&rendered).unwrap();
+    assert!(a11y["nodes"].as_object().unwrap().values().any(|node| {
+        node["element_id"] == "Name(\"chat-activity-0\")"
+            && node["aria"]["label"]
+                .as_str()
+                .is_some_and(|label| label.starts_with("Running · "))
+    }));
     window.update(cx, |_, w, _| w.remove_window()).unwrap();
     cx.run_until_parked();
 }
